@@ -31,17 +31,22 @@ type RuntimeEntry struct {
 }
 
 type RuntimeCapacity struct {
-	WorkerLimit        int  `json:"worker_limit"`
-	WorkersActive      int  `json:"workers_active"`
-	RootLimit          int  `json:"root_limit"`
-	RootActive         int  `json:"root_active"`
-	TaskLimit          int  `json:"task_limit"`
-	ServiceLimit       int  `json:"service_limit"`
-	SessionLimit       int  `json:"session_limit"`
-	TasksActive        int  `json:"tasks_active"`
-	ServicesActive     int  `json:"services_active"`
-	UnclassifiedActive int  `json:"unclassified_active"`
-	StateReliable      bool `json:"state_reliable"`
+	WorkerLimit                int    `json:"worker_limit"`
+	WorkersActive              int    `json:"workers_active"`
+	WorkersWaiting             int    `json:"workers_waiting"`
+	WorkerWaitLimit            int    `json:"worker_wait_limit"`
+	WorkerAdmissionWaitSeconds int    `json:"worker_admission_wait_seconds"`
+	WorkerWaitedTotal          uint64 `json:"worker_waited_total"`
+	WorkerBusyTotal            uint64 `json:"worker_busy_total"`
+	RootLimit                  int    `json:"root_limit"`
+	RootActive                 int    `json:"root_active"`
+	TaskLimit                  int    `json:"task_limit"`
+	ServiceLimit               int    `json:"service_limit"`
+	SessionLimit               int    `json:"session_limit"`
+	TasksActive                int    `json:"tasks_active"`
+	ServicesActive             int    `json:"services_active"`
+	UnclassifiedActive         int    `json:"unclassified_active"`
+	StateReliable              bool   `json:"state_reliable"`
 }
 
 func runtimeRank(s string) int {
@@ -94,6 +99,13 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 	if s.runs != nil {
 		capacity.WorkerLimit = cap(s.runs.worker)
 		capacity.WorkersActive = len(s.runs.worker)
+		capacity.WorkersWaiting = len(s.runs.workerWaiters)
+		capacity.WorkerAdmissionWaitSeconds = s.cfg.EffectiveRuntime().WorkerAdmissionWaitSeconds
+		if capacity.WorkerAdmissionWaitSeconds > 0 {
+			capacity.WorkerWaitLimit = cap(s.runs.workerWaiters)
+		}
+		capacity.WorkerWaitedTotal = s.runs.workerWaited.Load()
+		capacity.WorkerBusyTotal = s.runs.workerBusy.Load()
 		capacity.RootLimit = cap(s.runs.root)
 		capacity.RootActive = len(s.runs.root)
 	}

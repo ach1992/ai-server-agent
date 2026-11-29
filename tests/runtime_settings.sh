@@ -187,6 +187,16 @@ for key in worker_command_slots persistent_task_slots persistent_service_slots s
   grep -Fq "$key=1 " <(runtime_show) || fail "$key minimum override not visible"
   runtime_apply reset "$key" >/dev/null
 done
+for value in 0 60; do
+  runtime_apply set worker_admission_wait_seconds "$value" >/dev/null
+  [ "$(jq -r '.runtime.worker_admission_wait_seconds' "$CONFIG_FILE")" = "$value" ] ||
+    fail 'worker admission wait override was not persisted'
+done
+before="$(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)"
+if (runtime_apply set worker_admission_wait_seconds 61 >/dev/null 2>&1); then fail 'invalid worker wait accepted'; fi
+[ "$(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)" = "$before" ] || fail 'invalid worker wait changed config'
+runtime_apply reset worker_admission_wait_seconds >/dev/null
+grep -Fq 'worker_admission_wait_seconds=2 seconds' <(runtime_show) || fail 'worker wait default not restored'
 grep -Fq 'worker_command_slots=0 slots' <(runtime_show) || fail 'worker default not restored'
 grep -Fq 'persistent_task_slots=6 tasks' <(runtime_show) || fail 'task default not restored'
 grep -Fq 'persistent_service_slots=3 services' <(runtime_show) || fail 'service default not restored'

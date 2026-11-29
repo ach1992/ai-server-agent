@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -34,6 +35,11 @@ const (
 type runLimiter struct {
 	worker chan struct{}
 	root   chan struct{}
+	// The number of parked requests scales with configured worker capacity.
+	// This bounds retained request frames without a second execution pool.
+	workerWaiters chan struct{}
+	workerWaited  atomic.Uint64
+	workerBusy    atomic.Uint64
 }
 
 func newRunLimiter() *runLimiter {
@@ -73,8 +79,9 @@ func newRunLimiterWith(workerLimit, rootLimit int) *runLimiter {
 		rootLimit = 1
 	}
 	return &runLimiter{
-		worker: make(chan struct{}, workerLimit),
-		root:   make(chan struct{}, rootLimit),
+		worker:        make(chan struct{}, workerLimit),
+		root:          make(chan struct{}, rootLimit),
+		workerWaiters: make(chan struct{}, workerLimit),
 	}
 }
 
@@ -134,7 +141,7 @@ func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 		case "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop":
 			return s.debugAction(ctx, req)
 		case "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search":
-			return s.workerWorkspaceFile(ctx, req)
+			return s.clientWorkspaceFile(ctx, req)
 		case "workspace_search":
 			return s.workspaceSearchContext(ctx, req)
 		case "repository_environment":
@@ -389,11 +396,24 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 	} else if req.BrowserProfileMode != "" {
 		return fileError("invalid_browser_profile_mode", "validation", errors.New("Browser profile mode belongs only to managed Browser runs"))
 	}
-	release, ok := s.runs.acquire(req.Root)
-	if !ok {
-		resp := runCapacityResponse(req.Root)
-		resp.DurationMS = time.Since(started).Milliseconds()
-		return resp
+	var release func()
+	// Root commands and Browser reservations retain their immediate admission
+	// behavior. Do not hold a separate protected reservation while waiting.
+	if req.Root || browserReservation != "" {
+		var ok bool
+		release, ok = s.runs.acquire(req.Root)
+		if !ok {
+			resp := runCapacityResponse(req.Root)
+			resp.DurationMS = time.Since(started).Milliseconds()
+			return resp
+		}
+	} else {
+		var blocked *Response
+		release, blocked = s.admitWorker(ctx)
+		if blocked != nil {
+			blocked.DurationMS = time.Since(started).Milliseconds()
+			return *blocked
+		}
 	}
 	defer release()
 	if blocked := s.beginActionAudit(req, "run", auditMode(req.Root), req.Command, dec.Category); blocked != nil {
@@ -612,6 +632,17 @@ func encodeExecutorResponse(resp Response) []byte {
 	return append(payload, '\n')
 }
 
+// CallTransportError records whether the request could have reached the executor.
+// A transport failure after writing starts cannot prove an operation did not run.
+type CallTransportError struct {
+	Stage      string
+	NotStarted bool
+	Err        error
+}
+
+func (e *CallTransportError) Error() string { return e.Err.Error() }
+func (e *CallTransportError) Unwrap() error { return e.Err }
+
 func ClientCallContext(ctx context.Context, socket, token string, req Request) (Response, error) {
 	req.PrincipalID = ""
 	req.PrincipalClass = ""
@@ -627,7 +658,7 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 		}
 	}
 	if err := ensureRequestCorrelation(&req); err != nil {
-		return Response{}, err
+		return Response{}, &CallTransportError{Stage: "prepare", NotStarted: true, Err: err}
 	}
 	req.Token = token
 	// The internal executor socket also has an 8 MiB request-frame limit.
@@ -647,30 +678,36 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	c, err := dialer.DialContext(ctx, "unix", socket)
 	if err != nil {
-		return Response{}, err
+		return Response{}, &CallTransportError{Stage: "connect", NotStarted: true, Err: err}
 	}
 	defer c.Close()
 
 	stopCancel := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stopCancel()
 
+	if err := ctx.Err(); err != nil {
+		return Response{}, &CallTransportError{Stage: "send", NotStarted: true, Err: err}
+	}
 	if err := json.NewEncoder(c).Encode(req); err != nil {
-		return Response{}, err
+		return Response{}, &CallTransportError{Stage: "send", Err: err}
 	}
 	payload, err := io.ReadAll(io.LimitReader(c, maxExecutorResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
-			return Response{}, ctx.Err()
+			return Response{}, &CallTransportError{Stage: "receive", Err: ctx.Err()}
 		}
-		return Response{}, err
+		return Response{}, &CallTransportError{Stage: "receive", Err: err}
 	}
 	if len(payload) > maxExecutorResponseBytes {
-		return Response{}, fmt.Errorf("executor response exceeds %d bytes", maxExecutorResponseBytes)
+		return Response{}, &CallTransportError{Stage: "receive", Err: fmt.Errorf("executor response exceeds %d bytes", maxExecutorResponseBytes)}
 	}
 
 	var resp Response
 	if err := json.Unmarshal(payload, &resp); err != nil {
-		return Response{}, err
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return Response{}, &CallTransportError{Stage: "decode", Err: err}
 	}
 	return resp, nil
 }

@@ -813,9 +813,9 @@ func (s *Server) repositoryDiscoverContext(parent context.Context, req Request) 
 	if _, err := exec.LookPath("git"); err != nil {
 		return repositoryError("git_unavailable", "environment", errGitUnavailable.Error(), false)
 	}
-	release, ok := s.runs.acquire(false)
-	if !ok {
-		return runCapacityResponse(false)
+	release, blocked := s.admitWorker(parent)
+	if blocked != nil {
+		return *blocked
 	}
 	defer release()
 	ctx, cancel := context.WithTimeout(parent, repositoryOperationTimeout)
@@ -867,9 +867,9 @@ func (s *Server) repositoryDiscoverContext(parent context.Context, req Request) 
 }
 
 func (s *Server) repositoryInspectContext(parent context.Context, req Request) Response {
-	release, ok := s.runs.acquire(false)
-	if !ok {
-		return runCapacityResponse(false)
+	release, blocked := s.admitWorker(parent)
+	if blocked != nil {
+		return *blocked
 	}
 	defer release()
 	ctx, cancel := context.WithTimeout(parent, repositoryOperationTimeout)

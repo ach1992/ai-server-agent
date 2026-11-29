@@ -154,11 +154,10 @@ func (s *Server) workspaceSearchContext(parent context.Context, req Request) Res
 		return resp
 	}
 
-	release, ok := s.runs.acquire(false)
-	if !ok {
-		resp := runCapacityResponse(false)
-		resp.DurationMS = time.Since(started).Milliseconds()
-		return resp
+	release, blocked := s.admitWorker(parent)
+	if blocked != nil {
+		blocked.DurationMS = time.Since(started).Milliseconds()
+		return *blocked
 	}
 	defer release()
 
