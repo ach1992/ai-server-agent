@@ -141,7 +141,7 @@ func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 		case "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop":
 			return s.debugAction(ctx, req)
 		case "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search":
-			return s.workerWorkspaceFile(ctx, req)
+			return s.clientWorkspaceFile(ctx, req)
 		case "workspace_search":
 			return s.workspaceSearchContext(ctx, req)
 		case "repository_environment":

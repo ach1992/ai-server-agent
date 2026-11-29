@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ach1992/ai-server-agent/internal/config"
 )
 
 // Use the actual authenticated executor transport, not the live Agent socket.
@@ -216,5 +218,59 @@ func TestWorkerAdmissionCanceledMutationDoesNotStart(t *testing.T) {
 	resp, err = ClientCallContext(context.Background(), socket, s.token, req)
 	if err != nil || !resp.OK || resp.Status != "already_exists" {
 		t.Fatalf("idempotent recovery: %+v %v", resp, err)
+	}
+}
+
+// Opt-in subprocess fixture for the MCP memory probe. The actual Executor
+// server/decoder/worker helper path runs in its own process. Occupy precisely
+// two existing slots without starting privileged or host workload processes.
+func TestWorkerAdmissionMemoryExecutorFixture(t *testing.T) {
+	path := os.Getenv("ASA_ADMISSION_FIXTURE_CONFIG")
+	if path == "" {
+		t.Skip("memory probe subprocess only")
+	}
+	if os.Geteuid() == 0 {
+		t.Fatal("fixture must be unprivileged")
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := os.ReadFile(cfg.ExecutorToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(cfg, string(token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.workspaceHelperBinary = os.Getenv("ASA_ADMISSION_FIXTURE_BINARY")
+	if s.workspaceHelperBinary == "" || cap(s.runs.worker) != 2 {
+		t.Fatal("invalid fixture")
+	}
+	var release []func()
+	for i := 0; i < 2; i++ {
+		r, ok := s.runs.acquire(false)
+		if !ok {
+			t.Fatal("fixture failed to reserve slot")
+		}
+		release = append(release, r)
+	}
+	go func() {
+		// The parent owns this fixture; a finite watchdog avoids an
+		// indefinite reservation if it fails to create the release marker.
+		deadline := time.Now().Add(30 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(filepath.Join(cfg.WorkspaceDir, "release")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		for _, r := range release {
+			r()
+		}
+	}()
+	if err := s.Serve(); err != nil {
+		t.Fatal(err)
 	}
 }
