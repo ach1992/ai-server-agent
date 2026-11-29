@@ -210,22 +210,34 @@ func (e *NativeCommandError) Error() string {
 
 func (e *NativeCommandError) Unwrap() error { return e.Cause }
 
+// Keep the same bounded, sanitized native diagnostic contract for discovery,
+// launch and a failed start. Raw provider text never enters the Go error.
+func nativeCommandFailure(stage, out string, code int, truncated bool, seen int64, timedOut bool, cause error) *NativeCommandError {
+	// Count the actual native bytes separately from presentation size:
+	// redaction can expand or contract the bounded diagnostic.
+	safe, clipped := secretoutput.BoundedDiagnosticText(out, maxOutput)
+	return &NativeCommandError{
+		Stage: stage, ExitCode: code, Diagnostic: safe,
+		BytesSeen: seen, OmittedBytes: seen - int64(len(out)) + clipped,
+		Truncated: truncated || clipped > 0, TimedOut: timedOut, Cause: cause,
+	}
+}
+
+func (r *Result) recordNativeFailure(native *NativeCommandError) {
+	r.Output = native.Diagnostic
+	r.ExitCode = native.ExitCode
+	r.OutputBytesSeen = native.BytesSeen
+	r.OutputOmittedBytes = native.OmittedBytes
+	r.OutputTruncated = native.Truncated
+	r.TimedOut = native.TimedOut
+}
+
 func (b Backend) command(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	out, code, truncated, seen, err := b.cliProtected(runCtx, nil, false, "", args...)
 	if err != nil {
-		// A failed native command may also have returned partial stdout.
-		// Keep actual captured-native bytes separate from presentation size:
-		// redaction can expand or contract the bounded diagnostic.
-		safe, clipped := secretoutput.BoundedDiagnosticText(out, maxOutput)
-		return "", &NativeCommandError{
-			Stage: args[0], ExitCode: code, Diagnostic: safe,
-			BytesSeen: seen, OmittedBytes: seen - int64(len(out)) + clipped,
-			Truncated: truncated || clipped > 0,
-			TimedOut:  errors.Is(runCtx.Err(), context.DeadlineExceeded),
-			Cause:     err,
-		}
+		return "", nativeCommandFailure(args[0], out, code, truncated, seen, errors.Is(runCtx.Err(), context.DeadlineExceeded), err)
 	}
 	if truncated {
 		return "", errors.New("incus output exceeded bounded response")
@@ -416,12 +428,7 @@ func (b Backend) Ready(ctx context.Context) Result {
 		r.Diagnostic = "incus_unready: native daemon/socket/project not initialized or unavailable; inspect incus query /1.0 or incus info"
 		var native *NativeCommandError
 		if errors.As(err, &native) {
-			r.ExitCode = native.ExitCode
-			r.Output = native.Diagnostic
-			r.OutputBytesSeen = native.BytesSeen
-			r.OutputOmittedBytes = native.OmittedBytes
-			r.OutputTruncated = native.Truncated
-			r.TimedOut = native.TimedOut
+			r.recordNativeFailure(native)
 		}
 		return r
 	}
@@ -702,12 +709,7 @@ func (b Backend) Run(ctx context.Context, req Request, approval bool, secret str
 					base.Status = "created_but_launch_reported_error"
 					var native *NativeCommandError
 					if errors.As(launchErr, &native) {
-						base.Output = native.Diagnostic
-						base.ExitCode = native.ExitCode
-						base.OutputBytesSeen = native.BytesSeen
-						base.OutputOmittedBytes = native.OmittedBytes
-						base.OutputTruncated = native.Truncated
-						base.TimedOut = native.TimedOut
+						base.recordNativeFailure(native)
 					}
 				}
 				return base, nil
@@ -820,6 +822,13 @@ func (b Backend) Run(ctx context.Context, req Request, approval bool, secret str
 			base.OutputTruncated = trunc
 			base.OutputBytesSeen = seen
 			if runErr != nil {
+				if req.Operation == "start" {
+					// Native start may fail after dispatch. Retain the existing
+					// failure semantics; no automatic retry or identity claim.
+					native := nativeCommandFailure(args[0], out, code, trunc, seen, base.TimedOut, runErr)
+					base.recordNativeFailure(native)
+					return base, native
+				}
 				if req.Operation == "exec" && x.Type == "virtual-machine" && strings.Contains(strings.ToLower(out), "agent") {
 					return base, errors.New("guest_agent_unavailable: Incus VM guest agent is required for native exec")
 				}

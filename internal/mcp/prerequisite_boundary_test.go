@@ -109,3 +109,30 @@ func TestNativeUncertainOperationIdentitySurvivesMCPFallback(t *testing.T) {
 		t.Fatalf("text-only MCP client lost safe reconciliation key: %s", fallback)
 	}
 }
+
+// A confirmed creation can carry a native launch failure advisory without
+// changing the successful observation into an MCP error or hiding its JSON.
+func TestConfirmedNativeLaunchPrerequisiteSurvivesMCPFallback(t *testing.T) {
+	for _, size := range []int{32, 8192} {
+		output := `{"status":"created_but_launch_reported_error","output":"` + strings.Repeat("D", size) + `","exit_code":45}`
+		input := executor.Response{
+			OK: true, Status: "observed", Output: output, OutputEncoding: "json",
+			BytesSeen: int64(len(output)), BytesReturned: int64(len(output)),
+			PrerequisiteCode: "qemu_spice_option_unavailable",
+			OperatorHint:     "Guest creation is confirmed; startup is not established by this result. Do not submit another create. Inspect the existing guest and its UUID before any further action.",
+		}
+		wire, structured, err := responseResultWithLimit(input, 4096)
+		if err != nil || wire == nil || wire.IsError || !structured.OK || structured.Status != input.Status || structured.Output != output || structured.PrerequisiteCode != input.PrerequisiteCode || structured.OperatorHint != input.OperatorHint {
+			t.Fatalf("confirmed launch observation lost status or guidance, output size=%d: %v", size, err)
+		}
+		text := wire.Content[0].(*mcpsdk.TextContent).Text
+		for _, marker := range []string{input.PrerequisiteCode, "Do not submit another create", "startup is not established"} {
+			if !strings.Contains(text, marker) {
+				t.Fatalf("text response lost %q: %s", marker, text)
+			}
+		}
+		if len(text) > 4096 {
+			t.Fatalf("text response exceeded budget: %d", len(text))
+		}
+	}
+}
