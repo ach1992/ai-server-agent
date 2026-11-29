@@ -21,6 +21,7 @@ type RuntimeSettings struct {
 	TransferSessionTTLSeconds    int `json:"transfer_session_ttl_seconds"`
 	TransferActiveSessions       int `json:"transfer_active_sessions"`
 	WorkerCommandSlots           int `json:"worker_command_slots"`
+	WorkerAdmissionWaitSeconds   int `json:"worker_admission_wait_seconds"`
 	PersistentTaskSlots          int `json:"persistent_task_slots"`
 	PersistentServiceSlots       int `json:"persistent_service_slots"`
 	StdioSessionSlots            int `json:"stdio_session_slots"`
@@ -47,6 +48,7 @@ var runtimeSettingSpecs = []RuntimeSettingSpec{
 	{Key: "transfer_session_ttl_seconds", Default: 3600, Minimum: 60, Maximum: 86400, Unit: "seconds", Description: "Idle lifetime for resumable worker transfers, including final status receipts"},
 	{Key: "transfer_active_sessions", Default: 8, Minimum: 1, Maximum: 64, Unit: "sessions", Description: "Maximum simultaneous durable worker transfer sessions"},
 	{Key: "worker_command_slots", Default: 0, Minimum: 0, Maximum: 64, Unit: "slots", Description: "Parallel unprivileged run_command capacity; 0=automatic min(effective CPUs,64), 1..64=operator override; root stays at one slot"},
+	{Key: "worker_admission_wait_seconds", Default: 2, Minimum: 0, Maximum: 60, Unit: "seconds", Description: "Bounded wait for ordinary worker capacity; 0=immediate busy. Pending requests are bounded by worker slots; root and protected operations remain fail-fast"},
 	{Key: "persistent_task_slots", Default: 6, Minimum: 1, Maximum: 64, Unit: "tasks", Description: "Simultaneous persistent task jobs; independent from service and worker command slots"},
 	{Key: "persistent_service_slots", Default: 3, Minimum: 1, Maximum: 64, Unit: "services", Description: "Simultaneous persistent service jobs; independent from task and worker command slots"},
 	{Key: "stdio_session_slots", Default: 8, Minimum: 1, Maximum: 64, Unit: "sessions", Description: "Shared private LSP/DAP/terminal/browser process-session admission; Browser has its own concurrency budget"},
@@ -71,6 +73,7 @@ func DefaultRuntimeSettings() RuntimeSettings {
 		TransferSessionTTLSeconds:    3600,
 		TransferActiveSessions:       8,
 		WorkerCommandSlots:           0,
+		WorkerAdmissionWaitSeconds:   2,
 		PersistentTaskSlots:          6,
 		PersistentServiceSlots:       3,
 		StdioSessionSlots:            8,
@@ -90,6 +93,7 @@ func (r RuntimeSettings) Validate() error {
 		"transfer_session_ttl_seconds":     r.TransferSessionTTLSeconds,
 		"transfer_active_sessions":         r.TransferActiveSessions,
 		"worker_command_slots":             r.WorkerCommandSlots,
+		"worker_admission_wait_seconds":    r.WorkerAdmissionWaitSeconds,
 		"persistent_task_slots":            r.PersistentTaskSlots,
 		"persistent_service_slots":         r.PersistentServiceSlots,
 		"stdio_session_slots":              r.StdioSessionSlots,

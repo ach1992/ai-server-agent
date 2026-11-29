@@ -109,6 +109,8 @@ type Response struct {
 	ErrorCode           string                     `json:"error_code"`
 	ErrorClass          string                     `json:"error_class"`
 	Retryable           bool                       `json:"retryable,omitempty"`
+	AdmissionReason     string                     `json:"admission_reason,omitempty"`
+	AdmissionWaitMS     int64                      `json:"admission_wait_ms,omitempty"`
 	AuditDegraded       bool                       `json:"audit_degraded,omitempty"`
 	AuditError          string                     `json:"audit_error,omitempty"`
 	RequestID           string                     `json:"request_id,omitempty"`

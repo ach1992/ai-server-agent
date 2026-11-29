@@ -141,9 +141,20 @@ func (s *Server) workerWorkspaceFile(parent context.Context, req Request) (resp 
 	// Acquire the existing worker slot BEFORE serializing a potentially
 	// multi-megabyte request: do not let concurrent authenticated calls consume
 	// unbounded executor memory bypassing the command capacity limiter.
-	release, admitted := s.runs.acquire(false)
-	if !admitted {
-		return runCapacityResponse(false)
+	var release func()
+	if req.Action == "workspace_transfer_gc" {
+		// Internal periodic cleanup is opportunistic, not a queued client.
+		var admitted bool
+		release, admitted = s.runs.acquire(false)
+		if !admitted {
+			return runCapacityResponse(false)
+		}
+	} else {
+		var blocked *Response
+		release, blocked = s.admitWorker(parent)
+		if blocked != nil {
+			return *blocked
+		}
 	}
 	defer release()
 	// Validate the exact serialized helper frame BEFORE required intent audit

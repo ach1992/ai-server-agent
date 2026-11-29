@@ -93,9 +93,9 @@ func (s *Server) commitUsesCheckoutFilter(ctx context.Context, repositoryPath, c
 }
 
 func (s *Server) worktreeCreateContext(parent context.Context, req Request) (resp Response) {
-	release, ok := s.runs.acquire(false)
-	if !ok {
-		return runCapacityResponse(false)
+	release, blocked := s.admitWorker(parent)
+	if blocked != nil {
+		return *blocked
 	}
 	defer release()
 	ctx, cancel := context.WithTimeout(parent, repositoryOperationTimeout)
@@ -227,9 +227,9 @@ func (s *Server) worktreeCreateContext(parent context.Context, req Request) (res
 }
 
 func (s *Server) worktreeRemoveContext(parent context.Context, req Request) (resp Response) {
-	release, ok := s.runs.acquire(false)
-	if !ok {
-		return runCapacityResponse(false)
+	release, blocked := s.admitWorker(parent)
+	if blocked != nil {
+		return *blocked
 	}
 	defer release()
 	ctx, cancel := context.WithTimeout(parent, repositoryOperationTimeout)

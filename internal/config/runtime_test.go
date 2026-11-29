@@ -195,6 +195,8 @@ func override(t *testing.T, r *RuntimeSettings, key string, value int) {
 		r.TransferActiveSessions = value
 	case "worker_command_slots":
 		r.WorkerCommandSlots = value
+	case "worker_admission_wait_seconds":
+		r.WorkerAdmissionWaitSeconds = value
 	case "persistent_task_slots":
 		r.PersistentTaskSlots = value
 	case "persistent_service_slots":
