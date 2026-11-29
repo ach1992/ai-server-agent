@@ -86,3 +86,38 @@ func TestNativeIncusReadinessDistinguishesMissingBinaryAndDaemon(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeQEMUSPICEFailurePreservesRecovery(t *testing.T) {
+	raw := "qemu-system-x86_64: There is no option group 'spice'"
+	for _, tc := range []struct {
+		stage, outer, code string
+		hint               bool
+	}{
+		{"launch", "create_outcome_uncertain: native launch not reconciled", "outcome_uncertain", true},
+		{"start", "", "native_command_failed", true},
+		{"list", "", "native_command_failed", false},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
+			native := &managedincus.NativeCommandError{Stage: tc.stage, ExitCode: 45, Diagnostic: raw, BytesSeen: int64(len(raw)), Cause: errors.New("exit status 45")}
+			var err error = native
+			if tc.outer != "" {
+				err = fmt.Errorf("%s: %w", tc.outer, native)
+			}
+			got := managedErr(err)
+			if got.OK || got.ErrorCode != tc.code || got.ExitCode != 45 || got.Output != raw || got.BytesSeen != int64(len(raw)) || got.Retryable {
+				t.Fatalf("native diagnostic or recovery changed: %+v", got)
+			}
+			if tc.hint {
+				if got.PrerequisiteCode != "qemu_spice_option_unavailable" || !strings.Contains(got.OperatorHint, "qemu-system-modules-spice") || !strings.Contains(got.OperatorHint, "pending_creates") || !strings.Contains(got.OperatorHint, "For start, inspect the existing guest") {
+					t.Fatalf("missing actionable SPICE hint: %+v", got)
+				}
+			} else if got.PrerequisiteCode != "" || got.OperatorHint != "" {
+				t.Fatalf("unrelated native stage mislabeled: %+v", got)
+			}
+		})
+	}
+	other := &managedincus.NativeCommandError{Stage: "launch", ExitCode: 45, Diagnostic: "SPICE connection timed out", Cause: errors.New("exit status 45")}
+	if got := managedErr(other); got.PrerequisiteCode != "" || got.OperatorHint != "" {
+		t.Fatalf("generic SPICE error mislabeled: %+v", got)
+	}
+}

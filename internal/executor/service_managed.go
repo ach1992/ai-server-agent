@@ -100,11 +100,19 @@ func managedErr(err error) Response {
 		}
 		resp.BytesReturned = int64(len(resp.Output))
 		for _, native := range natives {
-			if managedincus.IsUEFIFirmwareFailure(native.Diagnostic) {
+			var observation, repair string
+			switch {
+			case managedincus.IsUEFIFirmwareFailure(native.Diagnostic):
 				resp.PrerequisiteCode = "uefi_firmware_not_located"
-				resp.OperatorHint = "Incus reported a UEFI issue. For uncertain create, inspect managed_environment(operation=pending_creates) and native guest state before retrying. For start, inspect the existing guest; never blindly retry. " + managedincus.UEFIRepairHint
-				break
+				observation, repair = "Incus reported a UEFI issue.", managedincus.UEFIRepairHint
+			case (native.Stage == "launch" || native.Stage == "start") && managedincus.IsQEMUSPICEOptionFailure(native.Diagnostic):
+				resp.PrerequisiteCode = "qemu_spice_option_unavailable"
+				observation, repair = "Incus reported an unavailable QEMU SPICE option group.", managedincus.SPICERepairHint
+			default:
+				continue
 			}
+			resp.OperatorHint = observation + " For uncertain create, inspect managed_environment(operation=pending_creates) and native guest state before retrying. For start, inspect the existing guest; never blindly retry. " + repair
+			break
 		}
 	}
 	return resp

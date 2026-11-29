@@ -29,6 +29,18 @@ func IsUEFIFirmwareFailure(diagnostic string) bool {
 		strings.Contains(text, "couldn't find one of the required uefi firmware files")
 }
 
+// SPICE module packaging varies by distribution. The native error proves
+// that the option group is unavailable, not that a specific package is absent.
+const SPICERepairHint = "Inspect the QEMU build and its installed SPICE modules if a VM is needed. On Debian the optional qemu-system-modules-spice package may supply them; verify the actual distribution, QEMU version and native configuration before an authorized repair. Recheck Incus readiness after host changes."
+
+// IsQEMUSPICEOptionFailure matches the native QEMU diagnostic recorded during
+// fresh-host VM launch, not arbitrary SPICE connection or display failures.
+func IsQEMUSPICEOptionFailure(diagnostic string) bool {
+	text := strings.ToLower(diagnostic)
+	return strings.Contains(text, "there is no option group 'spice'") ||
+		strings.Contains(text, "there is no option group \"spice\"")
+}
+
 // This narrow helper is kept separate from the Incus backend's native
 // operations so status never installs packages, changes services or reserves
 // guest creation intent.
