@@ -106,7 +106,7 @@ func TestRunCapacityResponseIsStructured(t *testing.T) {
 	defer release()
 
 	resp := s.runContext(context.Background(), Request{Command: "printf should-not-run"})
-	if resp.OK || resp.Status != "busy" || resp.ReasonCode != "resource_limit" || !resp.Retryable {
+	if resp.OK || resp.Status != "busy" || resp.ReasonCode != "resource_limit" || !resp.Retryable || resp.AdmissionReason != "wait_expired" || resp.AdmissionWaitMS < 1000 {
 		t.Fatalf("unexpected busy response: %+v", resp)
 	}
 }
@@ -448,5 +448,13 @@ func TestClientCallContextClearsPrincipalWithoutAuthenticatedContext(t *testing.
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for executor request")
+	}
+}
+
+func TestClientCallContextConnectFailureIsNotStarted(t *testing.T) {
+	_, err := ClientCallContext(context.Background(), filepath.Join(t.TempDir(), "missing.sock"), "test-token", Request{Action: "run", Command: "printf sentinel"})
+	var transport *CallTransportError
+	if !errors.As(err, &transport) || !transport.NotStarted || transport.Stage != "connect" {
+		t.Fatalf("connect failure did not prove no dispatch: %v", err)
 	}
 }

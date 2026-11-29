@@ -50,9 +50,9 @@ func environmentError(code, class, message string, retryable bool) Response {
 }
 
 func (s *Server) repositoryEnvironmentContext(parent context.Context, req Request) Response {
-	release, ok := s.runs.acquire(false)
-	if !ok {
-		return runCapacityResponse(false)
+	release, blocked := s.admitWorker(parent)
+	if blocked != nil {
+		return *blocked
 	}
 	defer release()
 

@@ -44,7 +44,7 @@ check_limit(){
     "$scratch/response" >/dev/null || fail "Missing resource_limit denial: $1"
 }
 cleanup(){
-  sudo touch "$fixture/go" 2>/dev/null || true
+  sudo touch "$fixture/go" "$fixture/go-admission" 2>/dev/null || true
   for job_id in "${job_ids[@]}"; do
     if [[ "$job_id" =~ ^[0-9]+$ ]]; then
       body="$(jq -cn --arg job_id "$job_id" '{job_id:$job_id}')"
@@ -123,6 +123,72 @@ grep -Fq 'persistent_service_slots=3 services' "$scratch/defaults" || fail 'Defa
 mcp_request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci-runtime-acceptance","version":"1"}}}' "$scratch/initialize"
 jq -e '.result.serverInfo.name=="ai-server-agent"' "$scratch/initialize" >/dev/null || fail 'Initialize failed'
 capacity 6 0 0 3
+
+# Compare fail-fast and bounded waiting on real mixed worker commands, using
+# the same two-slot profile and authenticated MCP clients. The controlled gate
+# is fixture-local; it is not a production scheduler or host tuning.
+set_runtime worker_command_slots 2
+for wait_seconds in 0 5; do
+  set_runtime worker_admission_wait_seconds "$wait_seconds"
+  sudo rm -f -- "$fixture/go-admission" "$fixture/hold-cpu" "$fixture/hold-io"
+  holders=()
+  for kind in cpu io; do
+    if [ "$kind" = cpu ]; then
+      command='touch hold-cpu; while test ! -e go-admission && test "$SECONDS" -lt 20; do :; done; test -e go-admission'
+    else
+      command='touch hold-io; while test ! -e go-admission && test "$SECONDS" -lt 20; do sleep 0.05; done; test -e go-admission'
+    fi
+    body="$(jq -cn --arg workspace "$fixture" --arg command "$command" '{workspace:$workspace,command:$command}')"
+    payload="$(jq -cn --argjson args "$body" '{jsonrpc:"2.0",id:6,method:"tools/call",params:{name:"run_command",arguments:$args}}')"
+    mcp_request "$payload" "$scratch/holder-$kind" &
+    holders+=("$!")
+  done
+  for attempt in $(seq 1 60); do
+    if sudo test -f "$fixture/hold-cpu" && sudo test -f "$fixture/hold-io"; then break; fi
+    sleep 0.1
+  done
+  sudo test -f "$fixture/hold-cpu" && sudo test -f "$fixture/hold-io" || fail 'mixed worker holders did not start'
+  body="$(jq -cn --arg workspace "$fixture" '{workspace:$workspace,path:"hold-io"}')"
+  payload="$(jq -cn --argjson args "$body" '{jsonrpc:"2.0",id:7,method:"tools/call",params:{name:"workspace_stat",arguments:$args}}')"
+  start_ms="$(date +%s%3N)"
+  mcp_request "$payload" "$scratch/short-$wait_seconds" &
+  short_pid=$!
+  if [ "$wait_seconds" -eq 0 ]; then
+    wait "$short_pid" || fail 'fail-fast request transport failed'
+    jq -e '.result.structuredContent | .error_code=="resource_limit" and .admission_reason=="wait_disabled"' "$scratch/short-$wait_seconds" >/dev/null ||
+      fail 'disabled waiting did not reproduce definite busy'
+    end_ms="$(date +%s%3N)"
+  else
+    observed=false
+    for attempt in $(seq 1 25); do
+      mcp_call runtime_list '{}'
+      check_ok 'runtime_list during saturation'
+      if jq -e '.result.structuredContent.runtime_capacity | .worker_limit==2 and .workers_active==2 and .workers_waiting==1 and .worker_wait_limit==2' "$scratch/response" >/dev/null; then
+        observed=true
+        break
+      fi
+      sleep 0.05
+    done
+    [ "$observed" = true ] || fail 'pending worker admission was not observable'
+  fi
+  sudo touch "$fixture/go-admission"
+  for pid in "${holders[@]}"; do wait "$pid" || fail 'mixed worker holder transport failed'; done
+  for kind in cpu io; do
+    jq -e '.result.structuredContent.ok==true' "$scratch/holder-$kind" >/dev/null || fail "mixed holder failed: $kind"
+  done
+  if [ "$wait_seconds" -ne 0 ]; then
+    wait "$short_pid" || fail 'waiting request transport failed'
+    end_ms="$(date +%s%3N)"
+    jq -e '.result.structuredContent.ok==true' "$scratch/short-$wait_seconds" >/dev/null || fail 'short worker operation did not recover without retry'
+  fi
+  mcp_call runtime_list '{}'
+  check_ok 'runtime_list after saturation'
+  jq -e --argjson wait "$wait_seconds" '.result.structuredContent.runtime_capacity | .worker_limit==2 and .workers_active==0 and .workers_waiting==0 and .worker_admission_wait_seconds==$wait and (if $wait==0 then .worker_wait_limit==0 and .worker_busy_total>=1 else .worker_wait_limit==2 and .worker_waited_total>=1 end)' "$scratch/response" >/dev/null ||
+    fail 'worker admission counters or recovery inconsistent'
+  printf 'MIXED_WORKER_ADMISSION wait_seconds=%s short_request_ms=%s result=%s
+' "$wait_seconds" "$((end_ms-start_ms))" "$(jq -r '.result.structuredContent.ok' "$scratch/short-$wait_seconds")"
+done
+reset_runtime worker_admission_wait_seconds
 
 # Genuine eight-at-once worker command admission, not just configuration text.
 set_runtime worker_command_slots 8

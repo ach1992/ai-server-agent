@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/ach1992/ai-server-agent/internal/config"
 	"github.com/ach1992/ai-server-agent/internal/credential"
+	"github.com/ach1992/ai-server-agent/internal/executor"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -987,5 +989,31 @@ func TestAuthenticatedAgentEnvironmentIncludesStableInstanceID(t *testing.T) {
 	}
 	if environment.InstanceID != cfg.InstanceID {
 		t.Fatalf("authenticated instance_id = %q, want %q", environment.InstanceID, cfg.InstanceID)
+	}
+}
+
+func TestExecutorTransportFailureClassifiesReplaySafety(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		status    string
+		retryable bool
+	}{
+		{"connect", &executor.CallTransportError{Stage: "connect", NotStarted: true, Err: errors.New("dial failed")}, "not_started", true},
+		{"prepare", &executor.CallTransportError{Stage: "prepare", NotStarted: true, Err: errors.New("invalid request")}, "not_started", false},
+		{"canceled before send", &executor.CallTransportError{Stage: "send", NotStarted: true, Err: context.Canceled}, "not_started", false},
+		{"response lost", &executor.CallTransportError{Stage: "receive", Err: errors.New("read failed")}, "outcome_uncertain", false},
+		{"unclassified", errors.New("response missing"), "outcome_uncertain", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, resp, err := executorTransportErrorResult(tc.err)
+			if err != nil || !result.IsError || resp.Status != tc.status || resp.Retryable != tc.retryable || resp.Error != tc.err.Error() || resp.OperatorHint == "" {
+				t.Fatalf("bad classification: %+v, %v", resp, err)
+			}
+			raw, err := json.Marshal(result.Content)
+			if err != nil || !strings.Contains(string(raw), tc.status) || !strings.Contains(string(raw), tc.err.Error()) {
+				t.Fatalf("text fallback lacks replay evidence: %s (%v)", raw, err)
+			}
+		})
 	}
 }

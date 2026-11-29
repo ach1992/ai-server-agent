@@ -83,7 +83,18 @@ func (b *workspaceHelperDiagnosticBuffer) Write(p []byte) (int, error) {
 
 func (b *workspaceHelperDiagnosticBuffer) String() string { return b.buf.String() }
 
-func (s *Server) workerWorkspaceFile(parent context.Context, req Request) (resp Response) {
+// Internal source checks can run while a DAP/LSP or other lifecycle lock is
+// held. Preserve their original non-queueing admission. Only direct client
+// workspace requests opt in to waiting at the authenticated dispatch edge.
+func (s *Server) workerWorkspaceFile(parent context.Context, req Request) Response {
+	return s.workspaceFileWithAdmission(parent, req, false)
+}
+
+func (s *Server) clientWorkspaceFile(parent context.Context, req Request) Response {
+	return s.workspaceFileWithAdmission(parent, req, true)
+}
+
+func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request, allowWait bool) (resp Response) {
 	write := req.Action == "workspace_write" || req.Action == "workspace_apply_edits" || req.Action == "workspace_transfer" || req.Action == "workspace_transfer_gc"
 	if req.Action != "workspace_stat" && req.Action != "workspace_read" && req.Action != "workspace_write" && req.Action != "workspace_apply_edits" && req.Action != "workspace_transfer" && req.Action != "workspace_transfer_gc" && req.Action != "workspace_text_search" && req.Action != "workspace_php_index_manifest" {
 		return fileError("invalid_action", "validation", errors.New("unsupported worker workspace action"))
@@ -141,9 +152,20 @@ func (s *Server) workerWorkspaceFile(parent context.Context, req Request) (resp 
 	// Acquire the existing worker slot BEFORE serializing a potentially
 	// multi-megabyte request: do not let concurrent authenticated calls consume
 	// unbounded executor memory bypassing the command capacity limiter.
-	release, admitted := s.runs.acquire(false)
-	if !admitted {
-		return runCapacityResponse(false)
+	var release func()
+	if !allowWait || req.Action == "workspace_transfer_gc" {
+		// Nested source checks and periodic cleanup are not queued clients.
+		var admitted bool
+		release, admitted = s.runs.acquire(false)
+		if !admitted {
+			return runCapacityResponse(false)
+		}
+	} else {
+		var blocked *Response
+		release, blocked = s.admitWorker(parent)
+		if blocked != nil {
+			return *blocked
+		}
 	}
 	defer release()
 	// Validate the exact serialized helper frame BEFORE required intent audit

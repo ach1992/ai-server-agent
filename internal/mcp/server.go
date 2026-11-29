@@ -279,13 +279,20 @@ func responseResultWithLimit(resp executor.Response, maxTextFallbackBytes int) (
 
 func executorTransportErrorResult(err error) (*mcpsdk.CallToolResult, executor.Response, error) {
 	resp := executor.Response{
-		Error:      err.Error(),
-		ReasonCode: "executor_transport",
-		ErrorCode:  "executor_transport",
-		ErrorClass: "transport",
-		Retryable:  true,
+		Error:        err.Error(),
+		ReasonCode:   "executor_transport",
+		ErrorCode:    "executor_transport",
+		ErrorClass:   "transport",
+		Status:       "outcome_uncertain",
+		OperatorHint: "Execution may have started. Inspect the exact operation and state before retrying.",
 	}
-	return textResult(err.Error(), true), resp, nil
+	var transport *executor.CallTransportError
+	if errors.As(err, &transport) && transport.NotStarted {
+		resp.Status = "not_started"
+		resp.Retryable = transport.Stage == "connect" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+		resp.OperatorHint = "No executor operation was dispatched. Resolve the failure before retrying if still intended."
+	}
+	return textResult(fmt.Sprintf("%s (status=%s, retryable=%t). %s", resp.Error, resp.Status, resp.Retryable, resp.OperatorHint), true), resp, nil
 }
 
 func (s *Server) commandTimeoutMS() int64 {
