@@ -24,9 +24,33 @@ func managedJSON(v any) Response {
 		// The observation itself can succeed while its native readiness
 		// probe timed out. Keep both facts visible at the top level.
 		resp.TimedOut = native.TimedOut
+		if native.Status == "created_but_launch_reported_error" {
+			// A matching guest and durable create intent are already confirmed.
+			// Keep the JSON observation (including UUID and native metadata) and
+			// distinguish verified creation from successful startup.
+			applyManagedPrerequisiteHint(&resp, "launch", native.Output,
+				"Guest creation is confirmed; startup is not established by this result. Do not submit another create. Inspect the existing guest and its UUID before any further action.")
+		}
 	}
 	return resp
 }
+
+func applyManagedPrerequisiteHint(resp *Response, stage, diagnostic, recovery string) bool {
+	var observation, repair string
+	switch {
+	case managedincus.IsUEFIFirmwareFailure(diagnostic):
+		resp.PrerequisiteCode = "uefi_firmware_not_located"
+		observation, repair = "Incus reported a UEFI issue.", managedincus.UEFIRepairHint
+	case (stage == "launch" || stage == "start") && managedincus.IsQEMUSPICEOptionFailure(diagnostic):
+		resp.PrerequisiteCode = "qemu_spice_option_unavailable"
+		observation, repair = "Incus reported an unavailable QEMU SPICE option group.", managedincus.SPICERepairHint
+	default:
+		return false
+	}
+	resp.OperatorHint = observation + " " + recovery + " " + repair
+	return true
+}
+
 func managedErr(err error) Response {
 	// A registered but unenrolled service credential is a credential state
 	// problem, not a missing host binary or an unavailable native runtime.
@@ -100,9 +124,8 @@ func managedErr(err error) Response {
 		}
 		resp.BytesReturned = int64(len(resp.Output))
 		for _, native := range natives {
-			if managedincus.IsUEFIFirmwareFailure(native.Diagnostic) {
-				resp.PrerequisiteCode = "uefi_firmware_not_located"
-				resp.OperatorHint = "Incus reported a UEFI issue. For uncertain create, inspect managed_environment(operation=pending_creates) and native guest state before retrying. For start, inspect the existing guest; never blindly retry. " + managedincus.UEFIRepairHint
+			if applyManagedPrerequisiteHint(&resp, native.Stage, native.Diagnostic,
+				"For uncertain create, inspect managed_environment(operation=pending_creates) and native guest state before retrying. For start, inspect the existing guest; never blindly retry.") {
 				break
 			}
 		}
@@ -394,6 +417,20 @@ func (s *Server) managedEnvironmentAction(ctx context.Context, req Request) Resp
 		(result.Operation.State == "running" || result.Operation.State == "submitted" || result.Operation.State == "outcome_uncertain") {
 		s.watchNativeOperation(backend, *result.Operation)
 	}
+	resp := managedEnvironmentResponse(in, result, err)
+	if resp.OK && req.CredentialRef != "" && result.Status == "guest_command_completed" {
+		// The credential never appears in guest stdout/stderr, command argv or
+		// normal Agent output. Successful exec is not proof of guest login.
+		_ = serviceaccess.New(s.cfg.StateDir).MarkUsed(req.CredentialRef)
+	}
+	// The native idempotency key lives inside ManagedEnv, not the generic
+	// start_job-only Request.OperationID. Echo it on uncertainty so a
+	// reconnecting client can reconcile without guessing or resubmitting.
+	return withUncertainNativeOperationID(
+		s.finishActionAudit(req, "managed_environment", "root", "incus "+in.Operation, "managed", started, resp), in)
+}
+
+func managedEnvironmentResponse(in managedincus.Request, result managedincus.Result, err error) Response {
 	var resp Response
 	if err != nil {
 		if in.Operation == "exec" {
@@ -406,16 +443,7 @@ func (s *Server) managedEnvironmentAction(ctx context.Context, req Request) Resp
 	} else {
 		resp = managedJSON(result)
 	}
-	if resp.OK && req.CredentialRef != "" && result.Status == "guest_command_completed" {
-		// The credential never appears in guest stdout/stderr, command argv or
-		// normal Agent output. Successful exec is not proof of guest login.
-		_ = serviceaccess.New(s.cfg.StateDir).MarkUsed(req.CredentialRef)
-	}
-	// The native idempotency key lives inside ManagedEnv, not the generic
-	// start_job-only Request.OperationID. Echo it on uncertainty so a
-	// reconnecting client can reconcile without guessing or resubmitting.
-	return withUncertainNativeOperationID(
-		s.finishActionAudit(req, "managed_environment", "root", "incus "+in.Operation, "managed", started, resp), in)
+	return resp
 }
 
 func withUncertainNativeOperationID(resp Response, in managedincus.Request) Response {
