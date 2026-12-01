@@ -23,8 +23,8 @@ type ManagedEnvironmentInput struct {
 	MemoryMiB     int      `json:"memory_mib,omitempty" jsonschema:"Explicit guest memory size in MiB at create; checked against host capacity"`
 	DiskGiB       int      `json:"disk_gib,omitempty" jsonschema:"Explicit guest root disk size in GiB at create; checked against host capacity"`
 	StoragePool   string   `json:"storage_pool,omitempty" jsonschema:"Actual Incus storage pool for root disk; required on create to verify native free capacity"`
-	Command       []string `json:"command,omitempty" jsonschema:"Native guest exec argv, no shell interpretation and never include secret values"`
-	CredentialRef string   `json:"credential_ref,omitempty" jsonschema:"Guest-bound service_access ref; host/project/guest/UUID must match. Secret reaches guest exec stdin (not argv); command must read stdin. Redacted diagnostics remain available"`
+	Command       []string `json:"command,omitempty" jsonschema:"Native guest exec argv (1..64 nonempty arguments, each <=4096 bytes); no shell interpretation or secret values"`
+	CredentialRef string   `json:"credential_ref,omitempty" jsonschema:"Guest-bound service_access ref; host/project/guest/UUID must match. Secret plus one appended newline reaches guest exec stdin, not argv; command must read stdin. Redacted diagnostics remain available"`
 	Snapshot      string   `json:"snapshot,omitempty" jsonschema:"Exact snapshot name for snapshot/restore"`
 	Approval      bool     `json:"approval,omitempty" jsonschema:"Set only after explicit Owner approval for delete/restore, uncertain create abandonment or uncertain native operation retirement; no automatic privilege escalation"`
 }
@@ -87,7 +87,7 @@ type ServiceUseInput struct {
 func (s *Server) registerServiceUseTool() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "service_use",
-		Description: "Use protected service_access credentials for HTTP(S), SSH, PostgreSQL or MySQL without revealing values. Enforces registered endpoint, guest identity and no HTTP redirects. For authorized HTTP APIs, body_secret_ref plus body_secret_json_pointer privately fills an existing JSON string field from a second same-service, same-origin and same-guest credential. Never put secrets in arguments. Keep useful diagnostics with targeted secret redaction; recover large output through job_output. Optional native clients may be required. Production changes need fresh Owner consent.",
+		Description: "Use protected service_access credentials for HTTP(S), SSH, PostgreSQL or MySQL without revealing values. Enforces registered endpoint, guest identity and no HTTP redirects. For authorized HTTP APIs, body_secret_ref plus body_secret_json_pointer privately fills an existing JSON string field from a second same-service, same-origin and same-guest credential. Never put secrets in arguments. Diagnostics distinguish observed HTTP status, incomplete responses and uncertain dispatch; reconcile uncertain effects before replay. Redacted large output via job_output. Optional native clients may be required. Production changes need fresh Owner consent.",
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in ServiceUseInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{

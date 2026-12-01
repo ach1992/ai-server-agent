@@ -97,6 +97,12 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	} else {
 		add("; output omitted from text fallback: use structuredContent; no output recovery ID was returned")
 	}
+	if resp.HTTPStatusCode != 0 {
+		add(fmt.Sprintf(" http_status_code=%d", resp.HTTPStatusCode))
+	}
+	if resp.HTTPComplete != nil {
+		add(fmt.Sprintf(" http_response_complete=%t", *resp.HTTPComplete))
+	}
 	addQuoted("status", resp.Status, 80)
 	addQuoted("error_code", resp.ErrorCode, 80)
 	addQuoted("reason_code", resp.ReasonCode, 80)

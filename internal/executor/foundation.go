@@ -635,9 +635,11 @@ func encodeExecutorResponse(resp Response) []byte {
 // CallTransportError records whether the request could have reached the executor.
 // A transport failure after writing starts cannot prove an operation did not run.
 type CallTransportError struct {
-	Stage      string
-	NotStarted bool
-	Err        error
+	RequestID   string
+	OperationID string
+	Stage       string
+	NotStarted  bool
+	Err         error
 }
 
 func (e *CallTransportError) Error() string { return e.Err.Error() }
@@ -661,6 +663,15 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 		return Response{}, &CallTransportError{Stage: "prepare", NotStarted: true, Err: err}
 	}
 	req.Token = token
+	// Correlate only identifiers that satisfy the existing job contract.
+	// Do not echo an arbitrary unvalidated caller label in a transport error.
+	operationID := req.OperationID
+	if req.Action != "start_job" || validateOperationID(operationID) != nil {
+		operationID = ""
+	}
+	transportFailure := func(stage string, notStarted bool, err error) (Response, error) {
+		return Response{}, &CallTransportError{Stage: stage, NotStarted: notStarted, Err: err, RequestID: req.RequestID, OperationID: operationID}
+	}
 	// The internal executor socket also has an 8 MiB request-frame limit.
 	// Large escaped workspace edits must fail deterministically BEFORE
 	// connecting; otherwise the decoder would reject a valid raw-size batch
@@ -669,16 +680,20 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 		req.Action == "workspace_read" || req.Action == "workspace_transfer" || req.Action == "workspace_text_search" || req.Action == "service_use" {
 		wire, err := json.Marshal(req)
 		if err != nil {
-			return fileError("invalid_request", "validation", err), nil
+			resp := fileError("invalid_request", "validation", err)
+			resp.Status, resp.RequestID, resp.OperationID = "not_started", req.RequestID, operationID
+			return resp, nil
 		}
 		if len(wire)+1 > maxExecutorRequestBytes {
-			return fileError("input_too_large", "resource", fmt.Errorf("serialized executor request exceeds %d-byte frame", maxExecutorRequestBytes)), nil
+			resp := fileError("input_too_large", "resource", fmt.Errorf("serialized executor request exceeds %d-byte frame", maxExecutorRequestBytes))
+			resp.Status, resp.RequestID, resp.OperationID = "not_started", req.RequestID, operationID
+			return resp, nil
 		}
 	}
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	c, err := dialer.DialContext(ctx, "unix", socket)
 	if err != nil {
-		return Response{}, &CallTransportError{Stage: "connect", NotStarted: true, Err: err}
+		return transportFailure("connect", true, err)
 	}
 	defer c.Close()
 
@@ -686,20 +701,20 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 	defer stopCancel()
 
 	if err := ctx.Err(); err != nil {
-		return Response{}, &CallTransportError{Stage: "send", NotStarted: true, Err: err}
+		return transportFailure("send", true, err)
 	}
 	if err := json.NewEncoder(c).Encode(req); err != nil {
-		return Response{}, &CallTransportError{Stage: "send", Err: err}
+		return transportFailure("send", false, err)
 	}
 	payload, err := io.ReadAll(io.LimitReader(c, maxExecutorResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
-			return Response{}, &CallTransportError{Stage: "receive", Err: ctx.Err()}
+			return transportFailure("receive", false, ctx.Err())
 		}
-		return Response{}, &CallTransportError{Stage: "receive", Err: err}
+		return transportFailure("receive", false, err)
 	}
 	if len(payload) > maxExecutorResponseBytes {
-		return Response{}, &CallTransportError{Stage: "receive", Err: fmt.Errorf("executor response exceeds %d bytes", maxExecutorResponseBytes)}
+		return transportFailure("receive", false, fmt.Errorf("executor response exceeds %d bytes", maxExecutorResponseBytes))
 	}
 
 	var resp Response
@@ -707,7 +722,7 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
-		return Response{}, &CallTransportError{Stage: "decode", Err: err}
+		return transportFailure("decode", false, err)
 	}
 	return resp, nil
 }

@@ -424,7 +424,7 @@ func TestBrowserAcceptanceExecutorHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := executor.NewServer(cfg, string(token))
+	s, err := executor.NewServer(cfg, string(token), "test-build")
 	if err != nil {
 		t.Fatal(err)
 	}

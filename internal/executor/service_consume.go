@@ -11,13 +11,16 @@ import (
 	"github.com/ach1992/ai-server-agent/internal/serviceaccess"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -49,35 +52,66 @@ func (r *credentialOutputRedactor) Flush() error {
 	return r.inner().Flush()
 }
 
+// These errors are produced before the target operation is dispatched.
+func servicePreflightError(code, class string, err error) Response {
+	resp := fileError(code, class, err)
+	resp.Status = "not_started"
+	return resp
+}
+
+// Use the same exact-secret and known wire-encoding patterns as the body
+// collector. Native/protocol error text is another output boundary.
+func (r *credentialOutputRedactor) diagnostic(err error) string {
+	var out strings.Builder
+	filter := secretoutput.New(&out, r.secret, r.additional...)
+	_, _ = io.WriteString(filter, err.Error())
+	_ = filter.Flush()
+	safe, omitted := secretoutput.BoundedDiagnosticText(out.String(), 4096)
+	if omitted != 0 {
+		safe += " [diagnostic truncated]"
+	}
+	return safe
+}
+
+const serviceReconcileHint = "The target may have applied an effect. Verify authoritative target state before repeating the operation."
+
 func (s *Server) serviceUseAction(parent context.Context, req Request) Response {
 	if req.Root || req.PrincipalID == "" || req.PrincipalClass == "" {
-		return fileError("authentication_required", "authorization", errors.New("authenticated MCP principal required"))
+		return servicePreflightError("authentication_required", "authorization", errors.New("authenticated MCP principal required"))
 	}
 	if s.cfg.InstanceID == "" {
-		return fileError("host_identity_unavailable", "state", errors.New("Agent instance identity required"))
+		return servicePreflightError("host_identity_unavailable", "state", errors.New("Agent instance identity required"))
 	}
 	if req.CredentialRef == "" {
-		return fileError("credential_ref_required", "validation", errors.New("registered credential_ref required"))
+		return servicePreflightError("credential_ref_required", "validation", errors.New("registered credential_ref required"))
 	}
 	st := serviceaccess.New(s.cfg.StateDir)
 	rec, err := st.Resolve(req.CredentialRef, s.cfg.InstanceID)
 	if err != nil {
-		return managedErr(err)
+		resp := managedErr(err)
+		resp.Status = "not_started"
+		return resp
 	}
 	if rec.Endpoint == "" || serviceaccess.ValidServiceTarget(rec.Endpoint) != nil {
-		return fileError("service_target_unavailable", "validation", errors.New("registered network endpoint required"))
+		return servicePreflightError("service_target_unavailable", "validation", errors.New("registered network endpoint required"))
 	}
 	target, err := url.Parse(rec.Endpoint)
 	if err != nil {
-		return fileError("invalid_service_target", "validation", err)
+		return servicePreflightError("invalid_service_target", "validation", err)
 	}
 	if rec.Guest != "" {
 		if rec.GuestUUID == "" || rec.Project == "" {
-			return fileError("native_guest_identity_mismatch", "authorization", errors.New("guest identity incomplete"))
+			return servicePreflightError("native_guest_identity_mismatch", "authorization", errors.New("guest identity incomplete"))
 		}
 		current, err := s.managedBackend().Run(parent, managedincus.Request{Operation: "inspect", Project: rec.Project, Instance: rec.Guest}, false, "")
-		if err != nil || !nativeGuestIdentityMatches(current.Instance, rec.GuestUUID, rec.Project, rec.Guest, s.cfg.InstanceID) {
-			return fileError("native_guest_identity_mismatch", "authorization", errors.New("registered guest UUID could not be verified"))
+		if err != nil {
+			resp := managedErr(err)
+			resp.Status = "not_started"
+			resp.OperatorHint = "Guest identity inspection failed; no target service request was dispatched. Inspect the exact native guest and diagnostic."
+			return resp
+		}
+		if !nativeGuestIdentityMatches(current.Instance, rec.GuestUUID, rec.Project, rec.Guest, s.cfg.InstanceID) {
+			return servicePreflightError("native_guest_identity_mismatch", "authorization", errors.New("registered guest UUID could not be verified"))
 		}
 	}
 	in := req.ServiceUse
@@ -85,7 +119,7 @@ func (s *Server) serviceUseAction(parent context.Context, req Request) Response 
 	// payload allowlist. A small margin covers JSON metadata and escaping;
 	// ClientCallContext also checks the serialized request before dialling.
 	if len(in.Body) > maxExecutorRequestBytes-8192 || len(in.Query) > maxExecutorRequestBytes-8192 || len(in.Command) > maxCommandBytes {
-		return fileError("input_too_large", "validation", errors.New("service operation exceeds the bounded Executor request budget"))
+		return servicePreflightError("input_too_large", "validation", errors.New("service operation exceeds the bounded Executor request budget"))
 	}
 	scheme := strings.ToLower(target.Scheme)
 	started := time.Now()
@@ -102,12 +136,12 @@ func (s *Server) serviceUseAction(parent context.Context, req Request) Response 
 		if in.BodySecretRef == "" || in.BodySecretJSONPointer == "" ||
 			(scheme != "http" && scheme != "https") {
 			return s.finishActionAudit(req, "service_use", "root", "service_use "+scheme, "managed", started,
-				fileError("invalid_private_body_binding", "validation", errors.New("both JSON pointer and body_secret_ref are required for an HTTP service")))
+				servicePreflightError("invalid_private_body_binding", "validation", errors.New("both JSON pointer and body_secret_ref are required for an HTTP service")))
 		}
 		bodyRec, secretErr := st.Resolve(in.BodySecretRef, s.cfg.InstanceID)
 		if secretErr != nil {
 			return s.finishActionAudit(req, "service_use", "root", "service_use "+scheme, "managed", started,
-				fileError("private_body_credential_unavailable", "authorization", secretErr))
+				servicePreflightError("private_body_credential_unavailable", "authorization", secretErr))
 		}
 		if bodyRec.HostID != rec.HostID || bodyRec.Project != rec.Project ||
 			bodyRec.Guest != rec.Guest || bodyRec.GuestUUID != rec.GuestUUID ||
@@ -115,7 +149,7 @@ func (s *Server) serviceUseAction(parent context.Context, req Request) Response 
 			bodyRec.Endpoint == "" || serviceaccess.ValidEndpoint(bodyRec.Endpoint) != nil ||
 			serviceaccess.Origin(bodyRec.Endpoint) != serviceaccess.Origin(rec.Endpoint) {
 			return s.finishActionAudit(req, "service_use", "root", "service_use "+scheme, "managed", started,
-				fileError("private_body_target_mismatch", "authorization",
+				servicePreflightError("private_body_target_mismatch", "authorization",
 					errors.New("private body credential must be registered for the exact same service origin and native guest")))
 		}
 		bodySecret = bodyRec.Secret
@@ -134,33 +168,40 @@ func (s *Server) serviceUseAction(parent context.Context, req Request) Response 
 	case "postgres", "postgresql", "mysql", "mariadb":
 		resp = s.useDatabaseService(ctx, st, rec, target, in)
 	default:
-		resp = fileError("service_protocol_unsupported", "validation", errors.New("supported consumers: HTTP(S), SSH, PostgreSQL and MySQL/MariaDB"))
+		resp = servicePreflightError("service_protocol_unsupported", "validation", errors.New("supported consumers: HTTP(S), SSH, PostgreSQL and MySQL/MariaDB"))
 	}
-	if bodySecret != "" && (resp.OK || strings.HasPrefix(resp.Status, "http_")) {
+	if bodySecret != "" && (resp.OK || resp.HTTPStatusCode != 0) {
 		_ = st.MarkUsed(in.BodySecretRef)
 	}
 	resp.DurationMS = time.Since(started).Milliseconds()
-	if resp.OK || strings.HasPrefix(resp.Status, "http_") || resp.Status == "native_completed" {
+	if resp.OK || resp.HTTPStatusCode != 0 || resp.Status == "native_completed" {
 		_ = st.MarkUsed(rec.ID)
 	}
 	return s.finishActionAudit(req, "service_use", "root", "service_use "+scheme, "managed", started, resp)
 }
 
 func (s *Server) serviceResult(c *syncOutputCapture, r *credentialOutputRedactor, resp Response) Response {
-	if err := r.Flush(); err != nil {
-		resp.OK = false
-		resp.Error = "private output filter failed: " + err.Error()
-		resp.ErrorCode, resp.ReasonCode, resp.ErrorClass = "output_capture_unavailable", "output_capture_unavailable", "data"
-	}
+	flushErr := r.Flush()
 	applyOutputResult(&resp, c.preview.Result())
-	if err := c.Finish(&resp, s.cfg.EffectiveRuntime().TextFallbackBytes); err != nil {
+	finishErr := c.Finish(&resp, s.cfg.EffectiveRuntime().TextFallbackBytes)
+	if flushErr != nil || finishErr != nil {
 		resp.OK = false
-		resp.Status = "output_incomplete"
 		resp.ErrorCode, resp.ReasonCode, resp.ErrorClass = "output_capture_unavailable", "output_capture_unavailable", "data"
-		if errors.Is(err, errSyncOutputLimit) {
+		captureErr := flushErr
+		if finishErr != nil {
+			resp.Status = "output_incomplete"
+			captureErr = finishErr
+		}
+		if errors.Is(captureErr, errSyncOutputLimit) {
 			resp.ErrorCode, resp.ReasonCode = "output_limit_exceeded", "output_limit_exceeded"
 		}
-		resp.Error = "operation may have run, but its complete output is unrecoverable: " + err.Error()
+		detail := r.diagnostic(captureErr)
+		// Preserve a distinct native/protocol failure already observed, but
+		// avoid reporting the same capture error twice.
+		if resp.Error != "" && !strings.Contains(resp.Error, detail) {
+			detail = resp.Error + "; " + detail
+		}
+		resp.Error = "operation may have run, but its complete output is unrecoverable: " + detail
 	}
 	return resp
 }
@@ -252,10 +293,10 @@ func bindPrivateJSONSecret(raw, pointer, secret string) (string, error) {
 
 func (s *Server) useHTTPService(ctx context.Context, rec serviceaccess.Record, target *url.URL, in ServiceUseSpec, bodySecret string) Response {
 	if err := serviceaccess.ValidEndpoint(rec.Endpoint); err != nil {
-		return fileError("invalid_http_target", "validation", err)
+		return servicePreflightError("invalid_http_target", "validation", err)
 	}
 	if in.Command != "" || in.Query != "" {
-		return fileError("invalid_service_operation", "validation", errors.New("HTTP uses method/path/body/headers, not command/query"))
+		return servicePreflightError("invalid_service_operation", "validation", errors.New("HTTP uses method/path/body/headers, not command/query"))
 	}
 	method := strings.ToUpper(in.Method)
 	if method == "" {
@@ -265,11 +306,11 @@ func (s *Server) useHTTPService(ctx context.Context, rec serviceaccess.Record, t
 	// verb allowlist would wrongly prohibit authorized OPTIONS/PROPFIND APIs.
 	if in.Path != "" {
 		if !strings.HasPrefix(in.Path, "/") || strings.HasPrefix(in.Path, "//") || strings.ContainsAny(in.Path, "\r\n\x00#") {
-			return fileError("invalid_http_path", "validation", errors.New("HTTP path must start with a single slash on the registered origin"))
+			return servicePreflightError("invalid_http_path", "validation", errors.New("HTTP path must start with a single slash on the registered origin"))
 		}
 		relative, err := url.Parse(in.Path)
 		if err != nil || relative.Host != "" || relative.Scheme != "" || relative.User != nil || relative.Fragment != "" {
-			return fileError("invalid_http_path", "validation", errors.New("HTTP path cannot select another origin"))
+			return servicePreflightError("invalid_http_path", "validation", errors.New("HTTP path cannot select another origin"))
 		}
 		target.Path, target.RawPath, target.RawQuery = relative.Path, relative.RawPath, relative.RawQuery
 	}
@@ -281,30 +322,30 @@ func (s *Server) useHTTPService(ctx context.Context, rec serviceaccess.Record, t
 		}
 		mediaType, _, mediaErr := mime.ParseMediaType(contentType)
 		if mediaErr != nil || (mediaType != "application/json" && !strings.HasSuffix(mediaType, "+json")) {
-			return fileError("private_body_requires_json", "validation", errors.New("private body injection requires an application/json compatible Content-Type"))
+			return servicePreflightError("private_body_requires_json", "validation", errors.New("private body injection requires an application/json compatible Content-Type"))
 		}
 		var bindErr error
 		body, bindErr = bindPrivateJSONSecret(in.Body, in.BodySecretJSONPointer, bodySecret)
 		if bindErr != nil {
-			return fileError("invalid_private_body_json", "validation", bindErr)
+			return servicePreflightError("invalid_private_body_json", "validation", bindErr)
 		}
 		if len(body) > maxExecutorRequestBytes-8192 {
-			return fileError("private_body_too_large", "validation", errors.New("JSON body exceeds bounded private request size"))
+			return servicePreflightError("private_body_too_large", "validation", errors.New("JSON body exceeds bounded private request size"))
 		}
 	}
 	request, err := http.NewRequestWithContext(ctx, method, target.String(), strings.NewReader(body))
 	if err != nil {
-		return fileError("invalid_http_request", "validation", err)
+		return servicePreflightError("invalid_http_request", "validation", err)
 	}
 	for name, value := range in.Headers {
 		if !validServiceHeader(name) || strings.ContainsAny(value, "\r\n\x00") {
-			return fileError("invalid_http_header", "validation", errors.New("invalid or reserved HTTP header"))
+			return servicePreflightError("invalid_http_header", "validation", errors.New("invalid or reserved HTTP header"))
 		}
 		request.Header.Set(name, value)
 	}
 	if in.ContentType != "" {
 		if len(in.ContentType) > 120 || strings.ContainsAny(in.ContentType, "\r\n\x00") {
-			return fileError("invalid_http_content_type", "validation", errors.New("invalid HTTP content type"))
+			return servicePreflightError("invalid_http_content_type", "validation", errors.New("invalid HTTP content type"))
 		}
 		request.Header.Set("Content-Type", in.ContentType)
 	} else if in.Body != "" {
@@ -322,7 +363,7 @@ func (s *Server) useHTTPService(ctx context.Context, rec serviceaccess.Record, t
 		}
 	}
 	if in.AuthHeader != "" && mode != "header" {
-		return fileError("invalid_service_auth", "validation", errors.New("auth_header requires auth_mode=header"))
+		return servicePreflightError("invalid_service_auth", "validation", errors.New("auth_header requires auth_mode=header"))
 	}
 	switch mode {
 	case "bearer":
@@ -333,28 +374,18 @@ func (s *Server) useHTTPService(ctx context.Context, rec serviceaccess.Record, t
 			header = "X-API-Key"
 		}
 		if !validServiceHeader(header) {
-			return fileError("invalid_service_auth", "validation", errors.New("invalid API key header"))
+			return servicePreflightError("invalid_service_auth", "validation", errors.New("invalid API key header"))
 		}
 		request.Header.Set(header, rec.Secret)
 	case "basic":
 		if rec.Username == "" {
-			return fileError("invalid_service_auth", "validation", errors.New("Basic auth username required"))
+			return servicePreflightError("invalid_service_auth", "validation", errors.New("Basic auth username required"))
 		}
 		request.SetBasicAuth(rec.Username, rec.Secret)
 	default:
-		return fileError("invalid_service_auth", "validation", errors.New("auth_mode must be bearer, basic or header"))
+		return servicePreflightError("invalid_service_auth", "validation", errors.New("auth_mode must be bearer, basic or header"))
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = nil // no ambient intermediary for private credentials
-	defer transport.CloseIdleConnections()
-	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	result, err := client.Do(request)
-	if err != nil {
-		return fileError("service_http_failed", "network", fmt.Errorf("HTTP request failed: %w", err))
-	}
-	defer result.Body.Close()
-	c := newSyncOutputCapture(s)
-	filter := &credentialOutputRedactor{to: c, secret: []byte(rec.Secret)}
+	filter := &credentialOutputRedactor{secret: []byte(rec.Secret)}
 	if bodySecret != "" {
 		filter.additional = append(filter.additional, []byte(bodySecret))
 		if js, err := json.Marshal(bodySecret); err == nil && len(js) > 2 {
@@ -367,20 +398,72 @@ func (s *Server) useHTTPService(ctx context.Context, rec serviceaccess.Record, t
 		encoded := base64.StdEncoding.EncodeToString([]byte(rec.Username + ":" + rec.Secret))
 		filter.additional = append(filter.additional, []byte("Basic "+encoded), []byte(encoded))
 	}
+	// No redirects or ambient proxies, and a fresh transport for this call.
+	// Only a proven dial failure without any acquired HTTP connection is
+	// known not to have dispatched. GotConn alone does not prove any write.
+	// In particular WroteRequest failure/absence cannot exclude partial writes.
+	if err := ctx.Err(); err != nil {
+		resp := servicePreflightError("service_http_failed", "network", err)
+		resp.TimedOut = errors.Is(err, context.DeadlineExceeded)
+		return resp
+	}
+	var acquired atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { acquired.Store(true) }}
+	request = request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil // no ambient intermediary for private credentials
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	result, err := client.Do(request)
+	if err != nil {
+		// url.Error includes the entire request URL, which can contain
+		// caller-supplied query data. Keep the native cause instead.
+		var requestErr *url.Error
+		if errors.As(err, &requestErr) {
+			err = requestErr.Err
+		}
+		resp := fileError("service_http_failed", "network", errors.New("HTTP request failed: "+filter.diagnostic(err)))
+		resp.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+		var dialErr *net.OpError
+		if !acquired.Load() && errors.As(err, &dialErr) && dialErr.Op == "dial" {
+			resp.Status = "not_started"
+		} else {
+			resp.Status = "outcome_uncertain"
+			resp.OperatorHint = serviceReconcileHint
+		}
+		return resp
+	}
+	defer result.Body.Close()
+	c := newSyncOutputCapture(s)
+	filter.to = c
 	_, readErr := io.Copy(filter, result.Body)
-	resp := Response{OK: result.StatusCode >= 200 && result.StatusCode < 300 && readErr == nil, Status: fmt.Sprintf("http_%d", result.StatusCode)}
+	resp := Response{
+		OK:             result.StatusCode >= 200 && result.StatusCode < 300 && readErr == nil,
+		Status:         fmt.Sprintf("http_%d", result.StatusCode),
+		HTTPStatusCode: result.StatusCode,
+		HTTPComplete:   boolPtr(readErr == nil),
+		TimedOut:       readErr != nil && errors.Is(ctx.Err(), context.DeadlineExceeded),
+	}
 	if result.StatusCode < 200 || result.StatusCode >= 300 {
 		resp.OK = false
 		resp.ExitCode = 1
 		resp.Error = fmt.Sprintf("HTTP %d from registered service (body retained; redirects are not automatically followed)", result.StatusCode)
 		resp.ErrorCode, resp.ReasonCode, resp.ErrorClass = "service_http_status", "service_http_status", "http"
+		if result.StatusCode >= 500 {
+			resp.OperatorHint = serviceReconcileHint
+		}
 	}
 	if readErr != nil {
 		resp.OK = false
-		resp.Error = "HTTP response read incomplete: " + readErr.Error()
+		resp.Error = "HTTP response read incomplete: " + filter.diagnostic(readErr)
 		resp.ErrorCode, resp.ReasonCode, resp.ErrorClass = "service_http_read_failed", "service_http_read_failed", "network"
+		resp.OperatorHint = serviceReconcileHint
 	}
-	return s.serviceResult(c, filter, resp)
+	resp = s.serviceResult(c, filter, resp)
+	if !resp.OK && resp.OperatorHint == "" && resp.ErrorClass == "data" {
+		resp.OperatorHint = serviceReconcileHint
+	}
+	return resp
 }
 
 func validServicePort(target *url.URL, def string) (string, error) {
@@ -454,10 +537,17 @@ func (s *Server) runNativeService(ctx context.Context, rec serviceaccess.Record,
 	filter := &credentialOutputRedactor{to: c, secret: []byte(rec.Secret)}
 	cmd.Stdout, cmd.Stderr = filter, filter
 	err := cmd.Run()
-	resp := Response{OK: err == nil, Status: "native_completed"}
+	resp := Response{OK: err == nil, Status: "native_completed", TimedOut: err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)}
 	if err != nil {
 		resp.OK = false
-		resp.Error = "native service client failed: " + err.Error()
+		resp.Error = "native service client failed: " + filter.diagnostic(err)
+		if cmd.Process == nil {
+			resp.Status = "not_started"
+		} else {
+			// The native client's exit is an observation, not proof of the
+			// remote command/transaction outcome.
+			resp.OperatorHint = "Native client exit alone does not establish remote effect. Verify target state before repeating an uncertain change."
+		}
 		resp.ErrorCode, resp.ReasonCode, resp.ErrorClass = "service_client_failed", "service_client_failed", "process"
 		resp.ExitCode = 1
 		var exitErr *exec.ExitError
@@ -495,23 +585,23 @@ func privateServiceTempFile(st *serviceaccess.Store, prefix, content string) (st
 
 func (s *Server) useSSHService(ctx context.Context, st *serviceaccess.Store, rec serviceaccess.Record, target *url.URL, in ServiceUseSpec) Response {
 	if in.Command == "" || in.Query != "" || in.Method != "" || in.Path != "" || in.Body != "" || len(in.Headers) != 0 {
-		return fileError("invalid_service_operation", "validation", errors.New("SSH requires command and no HTTP/SQL arguments"))
+		return servicePreflightError("invalid_service_operation", "validation", errors.New("SSH requires command and no HTTP/SQL arguments"))
 	}
 	if rec.Username == "" {
-		return fileError("invalid_service_auth", "validation", errors.New("SSH username required"))
+		return servicePreflightError("invalid_service_auth", "validation", errors.New("SSH username required"))
 	}
 	port, err := validServicePort(target, "22")
 	if err != nil {
-		return fileError("invalid_service_port", "validation", err)
+		return servicePreflightError("invalid_service_port", "validation", err)
 	}
 	path, err := s.nativeServiceBinary("ssh")
 	if err != nil {
-		return fileError("service_client_unavailable", "dependency", err)
+		return servicePreflightError("service_client_unavailable", "dependency", err)
 	}
 	if rec.Kind == "private_key" || rec.Kind == "ssh_private_key" {
 		keyPath, cleanup, err := privateServiceTempFile(st, ".asa-ssh-key-", rec.Secret+"\n")
 		if err != nil {
-			return fileError("service_key_unavailable", "state", err)
+			return servicePreflightError("service_key_unavailable", "state", err)
 		}
 		defer cleanup()
 		cmd := newNativeServiceCommand(ctx, path, "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -523,7 +613,7 @@ func (s *Server) useSSHService(ctx context.Context, st *serviceaccess.Store, rec
 	// an arbitrary stored kind taxonomy. sshpass is an optional native CLI.
 	passBinary, err := s.nativeServiceBinary("sshpass")
 	if err != nil {
-		return fileError("service_client_unavailable", "dependency", err)
+		return servicePreflightError("service_client_unavailable", "dependency", err)
 	}
 	cmd := newNativeServiceCommand(ctx, passBinary, "-e", path,
 		"-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
@@ -538,25 +628,25 @@ func mysqlEscape(v string) string {
 }
 func (s *Server) useDatabaseService(ctx context.Context, st *serviceaccess.Store, rec serviceaccess.Record, target *url.URL, in ServiceUseSpec) Response {
 	if in.Query == "" || in.Command != "" || in.Method != "" || in.Path != "" || in.Body != "" || in.AuthHeader != "" || len(in.Headers) != 0 {
-		return fileError("invalid_service_operation", "validation", errors.New("database requires query, not HTTP/SSH arguments"))
+		return servicePreflightError("invalid_service_operation", "validation", errors.New("database requires query, not HTTP/SSH arguments"))
 	}
 	if rec.Username == "" {
-		return fileError("invalid_service_auth", "validation", errors.New("native database client requires enrolled credential and username"))
+		return servicePreflightError("invalid_service_auth", "validation", errors.New("native database client requires enrolled credential and username"))
 	}
 	db := strings.TrimPrefix(target.Path, "/")
 	if db == "" || strings.Contains(db, "/") {
-		return fileError("invalid_service_database", "validation", errors.New("registered URI must include a single database name"))
+		return servicePreflightError("invalid_service_database", "validation", errors.New("registered URI must include a single database name"))
 	}
 	scheme := strings.ToLower(target.Scheme)
 	switch scheme {
 	case "postgres", "postgresql":
 		port, err := validServicePort(target, "5432")
 		if err != nil {
-			return fileError("invalid_service_port", "validation", err)
+			return servicePreflightError("invalid_service_port", "validation", err)
 		}
 		path, err := s.nativeServiceBinary("psql")
 		if err != nil {
-			return fileError("service_client_unavailable", "dependency", err)
+			return servicePreflightError("service_client_unavailable", "dependency", err)
 		}
 		host := target.Hostname()
 		if strings.Contains(host, ":") {
@@ -575,16 +665,16 @@ func (s *Server) useDatabaseService(ctx context.Context, st *serviceaccess.Store
 	case "mysql", "mariadb":
 		port, err := validServicePort(target, "3306")
 		if err != nil {
-			return fileError("invalid_service_port", "validation", err)
+			return servicePreflightError("invalid_service_port", "validation", err)
 		}
 		path, err := s.nativeServiceBinary("mysql")
 		if err != nil {
-			return fileError("service_client_unavailable", "dependency", err)
+			return servicePreflightError("service_client_unavailable", "dependency", err)
 		}
 		opts := "[client]\nuser=\"" + mysqlEscape(rec.Username) + "\"\npassword=\"" + mysqlEscape(rec.Secret) + "\"\nhost=\"" + mysqlEscape(target.Hostname()) + "\"\nport=" + port + "\nprotocol=tcp\n"
 		optionsPath, cleanup, err := privateServiceTempFile(st, ".asa-mysql-client-", opts)
 		if err != nil {
-			return fileError("service_client_config_unavailable", "state", err)
+			return servicePreflightError("service_client_config_unavailable", "state", err)
 		}
 		defer cleanup()
 		// Noninteractive --binary-mode disables local mysql/mariadb commands
@@ -593,5 +683,5 @@ func (s *Server) useDatabaseService(ctx context.Context, st *serviceaccess.Store
 		cmd.Stdin = strings.NewReader(in.Query + "\n")
 		return s.runNativeService(ctx, rec, cmd)
 	}
-	return fileError("service_protocol_unsupported", "validation", errors.New("unsupported database protocol"))
+	return servicePreflightError("service_protocol_unsupported", "validation", errors.New("unsupported database protocol"))
 }

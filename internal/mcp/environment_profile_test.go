@@ -59,6 +59,11 @@ func TestMCPEnvironmentPurposeKeepsToolInventory(t *testing.T) {
 			if data["environment_profile"] != role || data["server_label"] != "Agent QA آزمایش" {
 				t.Fatalf("role and label missing from manifest: %+v", data)
 			}
+			plane, ok := data["control_plane"].(map[string]any)
+			if !ok || plane["agent_version"] != ImplementationVersion() {
+				t.Fatalf("MCP manifest lacks the running build observation: %+v", data["control_plane"])
+			}
+
 			list, err := session.ListTools(context.Background(), &mcpsdk.ListToolsParams{})
 			if err != nil {
 				t.Fatal(err)

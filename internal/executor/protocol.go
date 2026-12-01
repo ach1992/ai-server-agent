@@ -149,6 +149,8 @@ type Response struct {
 	Columns             int                        `json:"columns,omitempty"`
 	Rows                int                        `json:"rows,omitempty"`
 	IdempotentReplay    bool                       `json:"idempotent_replay,omitempty"`
+	HTTPStatusCode      int                        `json:"http_status_code,omitempty"`
+	HTTPComplete        *bool                      `json:"http_response_complete,omitempty"`
 	Status              string                     `json:"status,omitempty"`
 	PID                 int                        `json:"pid,omitempty"`
 	RequestedOffset     int64                      `json:"requested_offset,omitempty"`

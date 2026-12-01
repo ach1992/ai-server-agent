@@ -68,7 +68,7 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		s, err := executor.NewServer(cfg, strings.TrimSpace(string(b)))
+		s, err := executor.NewServer(cfg, strings.TrimSpace(string(b)), mcpserver.ImplementationVersion())
 		if err != nil {
 			log.Fatal(err)
 		}

@@ -26,6 +26,7 @@ import (
 type Server struct {
 	cfg                               config.Config
 	token                             string
+	buildVersion                      string
 	guard                             *policy.Guard
 	audit                             *audit.Logger
 	auditWriteHook                    func(string) error // test-only pre-action failure injection
@@ -100,7 +101,7 @@ type Server struct {
 	phpDAPXdebugModule                string                                                    // test-only native Xdebug extension
 }
 
-func NewServer(cfg config.Config, token string) (*Server, error) {
+func NewServer(cfg config.Config, token, buildVersion string) (*Server, error) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return nil, errors.New("executor token is empty")
@@ -152,6 +153,7 @@ func NewServer(cfg config.Config, token string) (*Server, error) {
 	return &Server{
 		cfg:               cfg,
 		token:             token,
+		buildVersion:      buildVersion,
 		guard:             policy.New(protected),
 		audit:             audit.NewWithKeyAndReserve(filepath.Join(cfg.LogDir, "audit.jsonl"), filepath.Join(filepath.Dir(cfg.ExecutorToken), "audit-fingerprint.key"), jobAuditSafetyReserveAtStartup(cfg)),
 		workerUID:         uint32(uid64),
@@ -249,6 +251,8 @@ func (s *Server) dispatch(req Request) Response {
 		return Response{Error: "unauthorized"}
 	}
 	switch req.Action {
+	case "executor_identity":
+		return s.processIdentityResponse()
 	case "service_access":
 		return s.serviceAccessAction(context.Background(), req)
 	case "service_use":

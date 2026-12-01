@@ -37,20 +37,33 @@ type FilesystemInfo struct {
 	Warning          string `json:"warning,omitempty"`
 }
 
+// LiveControlPlane is an authenticated, point-in-time observation, not a
+// disk-installation check or a guarantee that the next operation will succeed.
+type LiveControlPlane struct {
+	AgentVersion       string `json:"agent_version"`
+	ExecutorStatus     string `json:"executor_status"`
+	ExecutorVersion    string `json:"executor_version,omitempty"`
+	ExecutorInstanceID string `json:"executor_instance_id,omitempty"`
+	VersionMatch       *bool  `json:"version_match,omitempty"`
+	InstanceMatch      *bool  `json:"instance_match,omitempty"`
+	ExecutorReason     string `json:"executor_reason,omitempty"`
+}
+
 type Manifest struct {
-	SchemaVersion       int            `json:"schema_version"`
-	InstanceID          string         `json:"instance_id,omitempty"`
-	GeneratedAt         string         `json:"generated_at"`
-	Purpose             string         `json:"purpose"`
-	EnvironmentProfile  string         `json:"environment_profile"`
-	ServerLabel         string         `json:"server_label,omitempty"`
-	WorkerUser          string         `json:"worker_user"`
-	AgentUser           string         `json:"agent_user"`
-	WorkspaceDir        string         `json:"workspace_dir"`
-	WorkspaceFilesystem FilesystemInfo `json:"workspace_filesystem"`
-	Critical            []Component    `json:"critical_components"`
-	Optional            []Component    `json:"optional_components"`
-	Rules               []string       `json:"rules_for_ai"`
+	ControlPlane        *LiveControlPlane `json:"control_plane,omitempty"`
+	SchemaVersion       int               `json:"schema_version"`
+	InstanceID          string            `json:"instance_id,omitempty"`
+	GeneratedAt         string            `json:"generated_at"`
+	Purpose             string            `json:"purpose"`
+	EnvironmentProfile  string            `json:"environment_profile"`
+	ServerLabel         string            `json:"server_label,omitempty"`
+	WorkerUser          string            `json:"worker_user"`
+	AgentUser           string            `json:"agent_user"`
+	WorkspaceDir        string            `json:"workspace_dir"`
+	WorkspaceFilesystem FilesystemInfo    `json:"workspace_filesystem"`
+	Critical            []Component       `json:"critical_components"`
+	Optional            []Component       `json:"optional_components"`
+	Rules               []string          `json:"rules_for_ai"`
 }
 
 func Build(c config.Config) Manifest {
