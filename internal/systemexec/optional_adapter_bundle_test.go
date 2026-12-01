@@ -119,3 +119,37 @@ func TestOptionalAdapterInstalledRustAndBrowserSampleResources(t *testing.T) {
 		})
 	}
 }
+
+// TestTrackedOptionalAdapterProfileMetadata validates tracked profile data
+// without claiming that the referenced optional runtime is installed.
+func TestTrackedOptionalAdapterProfileMetadata(t *testing.T) {
+	root := filepath.Join("..", "..", "resources", "optional-adapters", "profiles")
+	count := 0
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || filepath.Ext(path) != ".json" {
+			return nil
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		var p OptionalAdapterProfile
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return err
+		}
+		if err := validateOptionalAdapterFields(p.Adapter, p); err != nil {
+			t.Errorf("%s: invalid profile metadata: %v", path, err)
+		}
+		count++
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count == 0 {
+		t.Fatal("no tracked optional adapter profiles")
+	}
+}

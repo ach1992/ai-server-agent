@@ -56,16 +56,24 @@ Use the narrowest relevant check first, then the applicable broader layer.
 
 ### Go correctness
 
-CI runs:
+CI and local development share `scripts/ci-change-scope.sh` and
+`scripts/ci-go-packages.py`. The Go package plan uses `go list` imports:
+production edits select the owning package, transitive consumers and test
+consumers; test-only edits select the owning package. Missing/deleted
+packages and unknown/shared validation inputs fall back conservatively.
+The selected packages receive formatting, vet and uncached race tests;
+native arm64 tests run for binary or architecture-sensitive changes.
+Go build caches may be reused, but selected behavioral tests run afresh.
+
+For a deliberate full module sweep (not the routine development default):
 
 ```bash
 test -z "$(gofmt -l .)"
 go vet ./...
-go test -race -vet=off ./...
-CGO_ENABLED=0 go build -trimpath -o /tmp/ai-server-agent ./cmd/ai-server-agent
+go test -race -vet=off -count=1 ./...
 ```
 
-These cover Go unit/behavior tests, race detection and the production binary build.
+Production binary and installation checks are selected independently.
 
 If a **heavy development/test command** fails with `ENOSPC` or an explicit spool/audit capacity reserve error, first inspect the filesystem actually holding its scratch/test-state files (for example `df -hT /tmp /var/tmp`), including available bytes versus the reported reserve. Where `/tmp` is a constrained tmpfs and `/var/tmp` is a writable disk-backed filesystem with enough headroom, rerun **only the affected command** with short, per-command scratch paths:
 
@@ -81,7 +89,7 @@ TMPDIR=/var/tmp GOTMPDIR=/var/tmp bash scripts/dev-check.sh --base origin/main -
 
 When SQL SELECT alias navigation changes, the Go-scope CI acceptance runs a real unprivileged Worker/Landlock `code_definition`/`code_references` path across multiple Migration files, and a separate bearer-authenticated direct MCP SDK/Agent/Executor path for `SELECT/JOIN` aliases. The CI job explicitly rejects a skipped worker/MCP test and requires the direct-client `DIRECT_REAL_SQL_ALIAS_MCP_PASS` marker, matching the exact candidate HEAD/tree. These run on disposable isolated fixtures and never connect to a database; they prove source-integrated protocol behavior, not a refreshed installed Stable or a ChatGPT UI. Unavailable `/usr/bin/rg` or Landlock v2 cannot be reported as an acceptance PASS.
 
-The main CI job additionally requires **non-skipped real worker/Landlock SQL materialized-view navigation** when Go source or its tests change: it executes `TestSQLMaterializedViewWorkerCrossFileHistory` under `ASA_REQUIRE_SQL_MATERIALIZED_WORKER=1` and checks the named verbose PASS, refusing SKIP. Unlike the regular nonverbose package suite, this verifies actual unprivileged helper invocation, bounded cross-file search, source versioning and PostgreSQL migration lifecycle/ambiguity behavior on the exact PR HEAD. The strict test mode rejects missing Landlock v2 or trusted `/usr/bin/rg` instead of treating missing prerequisites as success. On the disposable CI Ubuntu runner, the test job provisions the signed distribution `ripgrep` package *only if the trusted system path is absent*, then checks every executable-path component for root ownership, writable modes and symlinks; this does not change any installed Agent host. It does **not** establish installed Agent or live database behavior.
+The main CI job additionally requires **non-skipped real worker/Landlock SQL materialized-view navigation** when SQL or its shared runtime dependencies change: it executes `TestSQLMaterializedViewWorkerCrossFileHistory` under `ASA_REQUIRE_SQL_MATERIALIZED_WORKER=1` and checks the named verbose PASS, refusing SKIP. Unlike the regular nonverbose package suite, this verifies actual unprivileged helper invocation, bounded cross-file search, source versioning and PostgreSQL migration lifecycle/ambiguity behavior on the exact PR HEAD. The strict test mode rejects missing Landlock v2 or trusted `/usr/bin/rg` instead of treating missing prerequisites as success. On the disposable CI Ubuntu runner, the test job provisions the signed distribution `ripgrep` package *only if the trusted system path is absent*, then checks every executable-path component for root ownership, writable modes and symlinks; this does not change any installed Agent host. It does **not** establish installed Agent or live database behavior.
 
 After trusted ripgrep provisioning, the same CI job also enforces **non-skipped ordinary PostgreSQL relation-move Worker/Landlock acceptance** through `TestSQLPostgresOrdinaryMovesRealWorkerDefinition` with `ASA_REQUIRE_SQL_ORDINARY_WORKER=1`. It requires a non-root Worker, Landlock ABI v2 and trusted `/usr/bin/rg`; CI checks explicit PASS for schema move, VIEW rename and TABLE rename and rejects a SKIP. A native arm64 portable unit run may still skip unavailable optional search dependencies, but that is never counted as meeting the separate mandatory Ubuntu Worker gate.
 
@@ -110,12 +118,31 @@ CI validates the established installer, updater, uninstaller, management, releas
 
 **Installed systemd restart-time trust (Issue #188):** The installer generates the root-owned `ensure-lifecycle-lock.sh` startup helper with the already-reviewed pathname and selected-command predicates embedded. The privileged Executor continues to create the root-only lifecycle lock **only after** validating the active Agent executable leaf and its full ancestry. The non-root `aiagent` service invokes the same installed helper in a **read-only** `--verify-agent-binary` `ExecStartPre` mode under its existing `User=aiagent`, `NoNewPrivileges=true`, `ProtectSystem=strict` constraints; this mode never creates lock state or elevates privileges. The real root-installed disposable CI regression verifies the exact systemd units, unprivileged trust check, denied service launches after writable leaf/ancestor drift, security diagnostics, restoration of permissions and service health, and preservation of installed configuration/credentials. The guard requires a still-trusted installed helper and OS execution roots; it cannot stop a privileged attacker replacing its own inode before start or attest the original authored binary bytes. A successful guard does not change source/release compatibility or supersede a runtime-inode binding. Historical installers can restore older helpers without these checks, so the protected Stable updater must reject releases lacking the hardened installed lifecycle/startup trust contract.
 
-CI change scope is fail-closed and path-aware. Changes limited to `README.md`, `AGENTS.md`, `SECURITY.md`, `LICENSE`, `.gitignore`, or `docs/**` do not re-run runtime/OS/security suites that cannot validate those files. The always-run change-scope job validates the exact base-to-head diff with `git diff --check`; required non-matrix jobs are conditionally skipped (GitHub reports a skipped job as successful), while the Debian matrix keeps lightweight per-matrix checks present and skips only its expensive host validation. Any classifier failure forces the required validation jobs to fail rather than silently skip; a missing/unknown classifier output also falls back to the full suite and only explicit `runtime_changed=false` may skip heavy validation. Runtime, test, script, workflow, dependency or other unrecognized paths fail safe to the full suite. A docs-only `main` push still builds and uploads the exact-SHA release candidate artifact because the release workflow promotes CI-produced artifacts for the selected main SHA.
+CI selects work by the exact base-to-head change, rather than running all
+acceptance suites after every edit:
 
-The classifier also emits conservative validation-surface flags consumed by both local development and CI. Known ordinary Go-only paths keep normal Go/race and native arm64 build/test coverage while avoiding unrelated privileged suites. Debian host validation is selected only for platform/install-support surfaces; the native arm64 lifecycle step is selected only for lifecycle-relevant surfaces. High Assurance jobs are selected independently for Cloudflare transaction, root-trust, stable provenance, and stable-update surfaces. Security/auth/policy/privilege wiring, dependency changes, workflow changes, classifier/self-test changes, and unknown/new paths fail closed to broader coverage. `README.md` is runtime-light but still selects stable-provenance validation because stable bootstrap acceptance verifies its permanent `main` URL, explicit-version example and controlled release-installer handoff.
-Within the normal CI `core-test` job, Go formatting, vet and build checks are selected for Go surfaces, shell syntax for shell surfaces, and the heavier installer/Cloudflare/root-trust/update/release/lifecycle steps use the same relevant flags. The full Go race suite (`go test -race -vet=off ./...`, all packages exactly once) runs on one independent disposable `go-race` runner instead of blocking subsequent integration, installed-lifecycle and release checks. Real tmux, worker/Landlock, SQL and pinned gopls acceptance stay **after** the race suite on that same Go runner, reusing its compilation cache. Go formatting, vet and the root-owned Shell DAP IPC proof remain in core acceptance. The real first-run/profile/runtime/operator acceptance remains **after the verified legacy-credential lifecycle on the core runner**: a trial of relocating this mutable systemd suite to a fresh independent runner had abnormally long, incomplete runs, while the existing serial lifecycle environment had repeatedly passed in roughly six minutes. The original branch-protected `test` check now aggregates successful core acceptance (including installed tests when selected) and successful Go/race shard (or a verified legitimate skip). This is **suite-level sharding**, not indiscriminate per-package micro-sharding. A Go-only change still avoids unrelated privileged suites, while docs-only/trusted-PR-reuse paths remain lightweight. Main-branch release-candidate artifact production remains exact-SHA and is not weakened by PR fast-path selection.
+| Change | Selected validation |
+| --- | --- |
+| README, AGENTS, SECURITY, LICENSE, .gitignore, Markdown under docs | No product test, build, Security fixture or artifact. Only lightweight change classification to retain required check contexts. |
+| Ordinary Go test | Owning package; opt-in hosted fixtures additionally select their real acceptance gate. |
+| Go source | Affected package and consumers; binary/native checks when the Agent binary is affected. |
+| SQL, LSP, Terminal, transfer or Browser code | Relevant real worker, gopls, tmux, Landlock or Chromium proof; shared runtime changes select affected paths together. |
+| Installer, manager, updater, release builder | Relevant platform, installed lifecycle, credential, operator, transaction or Stable trust proofs. |
+| Automation implementation | Classifier/reuse/Go planner validation and affected CI contracts. Workflow or routing changes receive the conservative full plan. |
+| Unknown executable/data input | Conservative validation; a new file is not exempt merely because it is under docs. |
 
-A stable-release version bump is one line in `scripts/release-candidate-version.txt`, **not a modification to `.github/workflows/ci.yml`**. The fail-closed classifier selects normal core acceptance for the release artifact contract and High Assurance Stable provenance, while omitting unaffected Go/race, Browser/E2E, ARM64 lifecycle and unrelated privileged suites. Core and exact-main artifact jobs validate the checked-out version as one strict semantic-version line, pass it to `scripts/build-release.sh`, and bind upload names to the validated step output. A workflow/source change in the same PR still selects its full appropriate test coverage. The existing manually dispatched Release workflow still requires exact-main successful CI/Security runs and promotes the checked main-SHA artifact; this optimization does not publish or trust a release automatically. The legacy bearer credential migration acceptance is gated with its prerequisite Ubuntu installed-lifecycle fixture: version-marker-only PRs skip both, while root-trust/workflow changes retain the full installed migration test.
+The protected `test` job requires success from every selected core, Go and
+Browser acceptance job. Irrelevant protected jobs, including the three
+literal Debian check names, skip before a runner is allocated. Each classifier, exact-tree reuse and Go-package planner test runs only when its automation changes, not on ordinary commits. Manual Python fixtures and optional resource JSON receive syntax/metadata checks; actual provisioned adapter acceptance remains host-specific.
+
+The dedicated release marker is `scripts/release-candidate-version.txt`.
+A release-preparation change builds version-matched candidate artifacts;
+ordinary code and prose changes do not produce an exact-main release artifact
+unless a packaging input is affected. If necessary, explicitly dispatch
+**CI** on the current `main` to prepare its exact SHA, rather than modifying
+workflow files just to force an artifact. Publication still requires successful
+exact-SHA main-push CI and Security, an intact matching artifact, and the
+separate operator authorization/Release workflow.
 
 The installed profile/runtime/operator fixtures intentionally retain their systemd restart-budget pauses. A trial that replaced the fixed 11–12-second waits with `systemctl reset-failed` produced an anomalously stalled installed-acceptance run (cancelled after approximately 15 minutes), with no usable cancelled-job log. Until that behavior is diagnosed and independently reproduced on a disposable host, preserving the previously validated real restart timing is preferable to resetting service failure counters in an unverified fixture. The complete Go/race suite and Browser/ARM64 acceptance can continue in parallel with this proven lifecycle.
 
@@ -133,7 +160,12 @@ On a main push, both workflows first execute the small, read-only `scripts/ci-re
 - GitHub's Actions API sometimes clears `workflow_run.pull_requests` after PR merge. New CI and Security PR runs therefore persist GitHub-event-derived (not PR-title-derived) PR number, base ref and exact base/head SHAs in their persistent GitHub-generated `run-name`. The proof uses the unambiguous `pull_requests` association when present; if that array is **exactly empty**, it may fall back only to an exact canonical event-generated run title. Missing/malformed, contradictory, multiple or foreign linkage always forces full main tests. Older PR runs without this new durable identity may legitimately take the full-validation path once during rollout;
 - GitHub API results must be complete (explicit second-page emptiness for commit-to-PR links, and complete run-list counts for workflow evidence) and coherent for event, SHA, repository and workflow, including timestamps and attempt numbers. Tied latest exact runs or multiple associated PRs claiming the same merge are ambiguous. Missing, failed, stale, contradictory or unavailable evidence always returns the false reuse decision, triggering the original full validation.
 
-With complete proof, expensive Go/race/system lifecycle/architecture and privileged security jobs **do not repeat** on the same code; the three Debian matrix runners are skipped entirely on proven identical main pushes, while their required PR check contexts remain unchanged. The main CI still **builds, checks and uploads** the uniquely named main-SHA release artifact in the `main-release-artifact` job; the main Security workflow's change-scope job records the successful proof, and the Release workflow retains its existing dual-main-workflow and exact-artifact gates. Docs-only main changes also use the artifact-only job as before. A direct push without a matching merged PR, force/multiple-commit push, octopus merge, mismatched merge parent, stale PR base, changed tree, failed PR workflow, or API error continues through full main validation. This is no bypass of PR required checks or review authority. CI owns the deterministic selector regression test (`tests/ci_pr_validation_reuse.sh`); the Security change-scope job only syntax-checks and runs that shared selector rather than duplicating the entire classifier test suite.
+With complete proof, the already-validated jobs do not repeat on the
+identical main tree. Required names remain unchanged. If release packaging
+is selected, `main-release-artifact` builds and checks the exact main-SHA
+artifact (the embedded revision differs from the PR head); otherwise no
+artifact is built. A direct push or incomplete proof receives the applicable
+change-scoped validation instead.
 
 This distinction does **not** waive a security-sensitive change's author-separated HIGH_ASSURANCE review, a new candidate's exact-head CI, the Release workflow's publication controls, or tests whose actual assumptions changed.
 
@@ -206,7 +238,7 @@ The crash suite covers both:
 
 The lifecycle overlap tests use the installed management wrapper and the real `/run/lock/ai-server-agent/management.lock` namespace to verify that configure/update/install/purge cannot overlap before mutation. Privileged lifecycle CI also clears that volatile namespace to model reboot, verifies executor startup recreates the root-only directory/file, proves symlinked unsafe state fails closed, and then repeats the shared-vs-exclusive exclusion checks.
 
-`tests/root_trust_boundary.sh` also invokes `tests/stable_bootstrap.sh`, so the initial stable-install privilege handoff is exercised by the existing High Assurance root-trust job rather than by a separate duplicate workflow.
+The deterministic Stable bootstrap fixture runs once in High Assurance Stable provenance, not as part of every installed root-trust fixture.
 
 ### Privileged shell isolation
 
@@ -308,7 +340,7 @@ When a later consumer result arrives, reconcile its identity and evidence, updat
 
 Initial Stable installation separates the **mutable, reviewed `main` bootstrap source** from the immutable release installer it authenticates. Both documented one-line commands fetch `scripts/install-stable.sh` from the same permanent `main` URL with no commit or version in the URL. The default resolves GitHub's latest published immutable Stable; `bash -s -- vX.Y.Z` selects a specific published immutable tag. The mutable bootstrap does **not** have the independent provenance of an immutable pin, so branch protection/review is a separate supply-chain control. The release installer must still be authenticated before privileged execution, with fail-closed staging and SHA-256 verification retained. Since `main` is immediately public, a bootstrap change must work with the latest **already published** Stable before it merges, not only with a future unshipped release.
 
-`tests/stable_bootstrap.sh` guards the documented permanent `main` bootstrap URL and explicit-version example and uses deterministic mocked GitHub HTTP and `sudo`/APT boundaries (no real package changes) to verify that the bootstrap:
+`tests/stable_bootstrap.sh` uses deterministic mocked GitHub HTTP and `sudo`/APT boundaries (no real package changes) to verify that the bootstrap:
 
 - accepts a valid latest immutable release and an explicit valid stable tag **on a fresh host**, both with `jq` already installed and after its simulated absence/prerequisite provisioning on supported Debian and Ubuntu hosts;
 - rejects existing/partial Agent installations before release lookups or optional APT operations and again at the privileged handoff if an installation appears during the bootstrap;
@@ -433,10 +465,11 @@ Use the actual integration base for stacked/alternate-target work. The helper va
 ```bash
 test -z "$(gofmt -l .)"
 go vet ./...
-go test -race -vet=off ./...
-bash -n install.sh update.sh uninstall.sh manage.sh ensure-lifecycle-lock.sh scripts/build-release.sh scripts/install-stable.sh scripts/ci-change-scope.sh scripts/dev-check.sh tests/*.sh
-bash tests/stable_bootstrap.sh
+go test -race -vet=off -count=1 ./...
+while IFS= read -r -d '' source; do bash -n "$source" || exit; done < <(git ls-files -z '*.sh')
 ```
+
+Run the Stable bootstrap fixture on a disposable root-capable environment.
 
 For privileged/cloudflare/root-boundary changes, run the applicable security tests on a disposable supported environment matching the affected platform when practical. Ubuntu 22.04 amd64 remains the reference High Assurance environment; architecture-specific behavior also receives native arm64 lifecycle coverage. Never point test fixtures at the live Cloudflare zone or a production VPS.
 
@@ -479,16 +512,12 @@ The detailed target capability architecture is `docs/DEVELOPER-RUNTIME.md`.
 > Its principal feature surfaces are present in `main`, but source/CI results
 > alone do **not** establish published Stable, installed-host readiness,
 > optional adapter availability or real connected-client acceptance.
-> Record new evidence under its active owner:
-> [#52](https://github.com/ach1992/ai-server-agent/issues/52) (release/host),
-> [#99](https://github.com/ach1992/ai-server-agent/issues/99) (client media),
-> [#149](https://github.com/ach1992/ai-server-agent/issues/149) (language/DAP),
-> [#60](https://github.com/ach1992/ai-server-agent/issues/60) (Terminal),
-> [#203](https://github.com/ach1992/ai-server-agent/issues/203) (sandbox platforms),
-> or a focused Issue for newly demonstrated quality defects (completed diagnostic-fidelity work: [#238](https://github.com/ach1992/ai-server-agent/issues/238) and [#240](https://github.com/ach1992/ai-server-agent/issues/240); [#214](https://github.com/ach1992/ai-server-agent/issues/214) is also closed).
-> Closed [#59](https://github.com/ach1992/ai-server-agent/issues/59)
-> preserves bounded historical evidence and the Owner-discontinued exhaustive
-> program; it is not an active acceptance destination.
+> Record new evidence in its active owning Issue (for example,
+> [#99](https://github.com/ach1992/ai-server-agent/issues/99) for conditional
+> client media work), or a focused Issue for a newly demonstrated defect.
+> Closed issues are historical acceptance evidence, not pending test programs.
+> The exhaustive program in [#59](https://github.com/ach1992/ai-server-agent/issues/59)
+> was discontinued by the Owner.
 
 Developer Runtime validation should prove the common high-value development loop rather than synthetic parity with a complete human IDE.
 
@@ -585,40 +614,17 @@ Optional code-server, managed Incus, Ctags, alternate terminal backends and gene
 
 ### Shared-host first-install recovery regression guidance (closed Issue #137)
 
-Closed [Issue #137](https://github.com/ach1992/ai-server-agent/issues/137)
-preserves the accepted first-install baseline, its cases and verification limits.
-Select the relevant cases below for a material installation/recovery change or
-concrete regression; the completed baseline is not a blanket full-retest
-requirement for every release. Keep all affected release-specific acceptance
-and required CI gates. Use an **authorized clean disposable Agent host** where
-fresh-install evidence is needed, not by replacing an occupied service:
-two Git worktrees plus a valid non-Git workdir; correct worker CWD,
-shared private worker HOME/XDG across Command/Job/Terminal/LSP/DAP and
-root/workspace mismatch rejection;
-lost-chat new-job and same-principal terminal discovery via passive
-read-only `runtime_list` (no cleanup or cross-principal leaks); material start
-idempotency and unknown crash status; independently bounded task/service
-slots (with service labels) on the same systemd engine; protected
-uninstall/purge; Browser shared/isolated storage and its **existing
-`browser_status`**, and bounded error/resource behavior. The broader full
-GitHub code/build/test/push/recovery matrix proposed in closed #59 was
-deliberately discontinued by the Owner; it is not a remaining mandatory gate.
-Revisit individual gaps only when a real consumer or material risk justifies
-targeted validation.
+[Issue #137](https://github.com/ach1992/ai-server-agent/issues/137) records
+the completed fresh-install baseline. Select relevant regression cases for
+material changes: worker CWD and HOME/XDG isolation across worktrees,
+same-principal discovery and reconnect, task/service capacity, idempotency,
+protected lifecycle and Browser storage/recovery. Use a disposable clean
+host for actual installation evidence. Do not repeat the discontinued
+exhaustive program in #59 or introduce migrations for unsupported
+pre-baseline generations. Supported Stable upgrade/rollback and credential
+preservation contracts still apply.
 
-**Do not create speculative migration machinery or fixtures for unsupported
-pre-baseline Agent generations**, claims, profiles, tool schemas or client state.
-This does not exempt supported Stable upgrades or eligible rollbacks: validate
-the affected protected-updater trust, credential/configuration preservation,
-compatibility and recovery contracts described in
-[Stable installer and updater trust](#4-stable-installer-and-updater-trust) and
-[Operations](OPERATIONS.md).
-Observe exact candidate/installed identity, cross-project safety and
-resource footprint. The ~90% goal guides simple high-value scope, **not**
-permission to skip required acceptance items; security/data-loss defects block.
-
-
-## Managed Incus, service credentials and protected Browser — acceptance (Stable v0.1.23, closed #65)
+## Managed Incus, service credentials and protected Browser — acceptance (closed #65)
 
 **Current accepted behavior:** Issue #65 Rev 3 established native Incus and a root-private target-service Credential Store. Rev 4 **removed the old blanket prohibition** against screenshots, snapshots, trace, console/network and Playwright JavaScript after a verified protected Browser login. In the authenticated **same managed session**, these supported capabilities must remain available under the original principal, workspace, guest/credential identity and resource-cleanup boundaries. Registered service passwords, keys and tokens must not be returned through MCP or embedded in tool arguments. The exact available tools depend on the installed Agent/Executor and refreshed client discovery.
 
@@ -651,7 +657,7 @@ sudo python3 /root/verified/installed_browser_auth_smoke.py \
 The runner reports only `status=authenticated`, number of completed admin assertions, elapsed time, verified close and stable nonsecret `reason_code` on errors. The test references are not automatically revoked; clean up **only** task-owned temporary refs by the existing `service_access` operations after checking their ownership. Do not copy stores, expose bearer values, change Agent primary credentials, alter another Agent's live service, or infer an installed auth PASS from source/CI tests. Unit-test this client without secrets via `python3 -B -m unittest discover -s tests -p 'test_installed_browser_auth_smoke.py' -v`. External AI-client safety refusals can still occur independently of Agent correctness; this narrow supported test route avoids generating ad-hoc sensitive root commands but cannot disable client-side policy.
 
 
-### Current regression groups (historical F1–F6/R1–R4 review details belong to closed #65)
+### Current regression groups
 
 - **Browser/client/credentials:** `TestCredentialDerivedBrowserEvidenceAndScriptAvailable` (post-login evidence/script allowed), `TestCredentialLoginInputBoundToOrigin`, `TestCredentialDerivedBrowserRevocationGate`, `TestGenericCredentialRefCannotBeSubmittedToBrowser` and the pinned `TestManagedCredentialLoginPinnedChromium`. Confirm positive authenticated same-session capability as well as origin/guest/expiry/revocation, observed bad-password/MFA/transport diagnostics, output hygiene and verified Browser cleanup. Do not reinstate the rejected Rev 3 post-login evidence ban.
 - **Native identity and recovery:** `TestDurableUncertainCreateReconnectAndNameCollision`, `TestMutationsRejectIdentityReplacementAtFinalCheck`, `TestNativeInvalidUUIDRefusesCreate`, `TestNativePoolCapacityAndEffectiveDisk`, `TestApprovedAbandonRequiresProvenNativeAbsenceAndRetainsTombstone`, `TestConfirmedCreateUUIDSurvivesReconnectAndRejectsTagClonedReplacement`, `TestAbandonRejectsIncompleteSuccessfulNativeAllProjectInventory`, `TestJournalBoundNativeIdentityRefusesReplacedGuestWithChangedTags`, `TestFreshConfirmedNameReuseAfterVerifiedDeletion`, `TestMutationDetectsNativeTagChangeAfterCLI` and `TestNativeIdentityConflictHasTypedManagedError` cover the originally reviewed failure clusters. Exact UUID, all-project inventory completeness, tombstones and native-operation lifecycle remain enforced; success is not inferred from a timeout, tag or process exit.

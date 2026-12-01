@@ -323,19 +323,18 @@ awk '
   /^  test:$/ { in_gate=1; next }
   in_gate && /^  [a-z0-9_-]+:$/ { exit }
   in_gate && /^    name: test$/ { name++ }
-  in_gate && /needs: \[change-scope, core-test, go-race\]/ { needs++ }
+  in_gate && /needs: \[change-scope, core-test, go-race, browser-e2e-acceptance\]/ { needs++ }
   in_gate && /test "\$CLASSIFIER_RESULT" = success/ { classifier++ }
-  in_gate && /test "\$CORE_RESULT" = success/ { core++ }
-  in_gate && /test "\$GO_RACE_RESULT" = success/ { race++ }
-  in_gate && /test "\$GO_RACE_RESULT" = skipped/ { race_skip++ }
-  END { if (name != 1 || needs != 1 || classifier != 1 || core != 1 || race != 1 || race_skip != 1) exit 1 }
+  in_gate && /require_selected "\$CORE_CHANGED" "\$CORE_RESULT"/ { core++ }
+  in_gate && /require_selected "\$GO_CHANGED" "\$GO_RACE_RESULT"/ { race++ }
+  in_gate && /require_selected "\$BROWSER_CHANGED" "\$BROWSER_RESULT"/ { browser++ }
+  END { if (name != 1 || needs != 1 || classifier != 1 || core != 1 || race != 1 || browser != 1) exit 1 }
 ' "$ROOT/.github/workflows/ci.yml" || {
   echo 'Protected test check must require all selected exact-candidate acceptance' >&2; exit 1;
 }
-# The Go race suite executes exactly once on a separate disposable runner,
-# and no ordinary core step is allowed to silently replay or bypass it.
-[ "$(grep -Fc '        run: go test -race -vet=off ./...' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
-  echo 'Full Go race suite must run once through its selected job' >&2; exit 1;
+# One ordinary race run, with the native import-graph plan.
+[ "$(grep -Fc '          go test -race -vet=off -count=1 "${packages[@]}"' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
+  echo 'Scoped Go race suite must run once through its selected job' >&2; exit 1;
 }
 grep -qF '  go-race:' "$ROOT/.github/workflows/ci.yml"
 grep -qF '          GO_RACE_RESULT: ${{ needs.go-race.result }}' "$ROOT/.github/workflows/ci.yml"

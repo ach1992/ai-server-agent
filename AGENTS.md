@@ -68,14 +68,12 @@ bash scripts/dev-check.sh --base origin/main --head HEAD
 
 It uses the same fail-closed path classifier as CI, runs safe local checks, and reports the privileged/platform/security suites that still belong to CI or a dedicated test environment.
 
-Typical local checks on a compatible development host:
-
-```bash
-test -z "$(gofmt -l .)"
-go vet ./...
-go test -race -vet=off ./...
-bash -n install.sh update.sh uninstall.sh manage.sh ensure-lifecycle-lock.sh scripts/build-release.sh scripts/install-stable.sh scripts/ci-change-scope.sh scripts/dev-check.sh tests/*.sh
-```
+Use `--plan` to inspect the selection without running checks. Prose-only
+changes require no product tests; routine code changes use affected packages
+and feature-specific evidence. Do not repeat a successful equivalent
+validation for the same candidate without a changed assumption or a new
+evidence requirement. Full-module sweeps are available when justified;
+[Testing](docs/TESTING.md#2-validation-layers) owns the commands and scope.
 
 High-risk changes to privileged execution, Cloudflare recovery, installer/updater trust, or release provenance require the corresponding High Assurance Security coverage. Static/grep contracts are secondary guardrails; do not treat them as substitutes for behavioral tests of the production path.
 

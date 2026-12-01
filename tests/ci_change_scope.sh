@@ -3,130 +3,65 @@ set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCOPE="$ROOT/scripts/ci-change-scope.sh"
 
-scope_for(){
-  bash "$SCOPE" --files "$@"
+# Each scenario states both the needed proof and the expensive unrelated proof
+# that must not be selected. One classification per scenario.
+check(){
+  local expectations="$1" output pair
+  shift
+  output="$(bash "$SCOPE" --files "$@")"
+  for pair in $expectations; do
+    if ! grep -Fxq -- "$pair" <<<"$output"; then
+      printf 'Unexpected scope for %s: expected %s\n%s\n' "$*" "$pair" "$output" >&2
+      exit 1
+    fi
+  done
 }
-
-expect_flag(){
-  local expected="$1" flag="$2"
-  shift 2
-  local output actual
-  output="$(scope_for "$@")"
-  actual="$(printf '%s\n' "$output" | sed -n "s/^$flag=//p")"
-  [ "$actual" = "$expected" ] || {
-    echo "unexpected $flag for $*: $actual (expected $expected)" >&2
-    printf '%s\n' "$output" >&2
+for path in README.md AGENTS.md SECURITY.md LICENSE .gitignore docs/ARCHITECTURE.md docs/nested/example.md; do
+  output="$(bash "$SCOPE" --files "$path")"
+  if grep -q '=true$' <<<"$output"; then
+    printf 'Prose triggered validation: %s\n%s\n' "$path" "$output" >&2
     exit 1
-  }
-}
-
-expect_docs_only(){
-  local paths=("$@")
-  expect_flag false runtime_changed "${paths[@]}"
-  expect_flag false browser_flow_changed "${paths[@]}"
-  expect_flag false lsp_changed "${paths[@]}"
-  expect_flag false platform_changed "${paths[@]}"
-  expect_flag false cloudflare_security_changed "${paths[@]}"
-  expect_flag false root_trust_security_changed "${paths[@]}"
-  expect_flag false stable_provenance_changed "${paths[@]}"
-  expect_flag false stable_update_trust_changed "${paths[@]}"
-}
-
-expect_docs_only AGENTS.md SECURITY.md LICENSE .gitignore docs/ARCHITECTURE.md
-expect_docs_only docs/nested/example.md
-
-expect_flag false runtime_changed README.md
-expect_flag true stable_provenance_changed README.md
-
-# A version-only PR skips the installed lifecycle fixture. Credential migration
-# acceptance depends on that fixture, so both steps need the same gate.
-expect_installed_lifecycle_gate(){
-  local step="$1" actual expected
-  actual="$(awk -v key="      - name: $step" '$0==key {getline; print; exit}' "$ROOT/.github/workflows/ci.yml")"
-  local dollar='$'
-  expected="        if: $dollar{{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}"
-  [ "$actual" = "$expected" ] || {
-    printf 'installed CI step lacks lifecycle prerequisite guard: %s (found %s)\n' "$step" "$actual" >&2
-    exit 1
-  }
-}
-expect_installed_lifecycle_gate 'Ubuntu 22.04 amd64 lifecycle validation'
-expect_installed_lifecycle_gate 'Legacy bearer migrates without forced rotation'
-
-# A version marker is release *data*, not a workflow implementation edit.
-# Build and verify exact-version artifacts without unrelated Go/race/Browser
-# or privileged history suites. Real code/workflow changes stay fail-closed.
-expect_flag true runtime_changed scripts/release-candidate-version.txt
-expect_flag true stable_provenance_changed scripts/release-candidate-version.txt
-for flag in go_changed shell_changed lsp_changed browser_flow_changed platform_changed arm64_lifecycle_changed cloudflare_security_changed root_trust_security_changed stable_update_trust_changed; do
-  expect_flag false "$flag" scripts/release-candidate-version.txt
+  fi
 done
-expect_flag true go_changed scripts/release-candidate-version.txt internal/executor/foundation.go
-expect_flag true root_trust_security_changed scripts/release-candidate-version.txt internal/executor/foundation.go
-
-expect_flag true runtime_changed internal/browser/browser.go
-expect_flag true go_changed internal/browser/browser.go
-expect_flag true browser_flow_changed internal/browser/browser.go
-for path in internal/executor/browser_session.go internal/executor/browser_session_review_test.go internal/executor/browser_sandbox.go internal/executor/sessions.go internal/executor/pinned_group.go; do
-  expect_flag true runtime_changed "$path"
-  expect_flag true browser_flow_changed "$path"
-  expect_flag true root_trust_security_changed "$path"
+check 'runtime_changed=false automation_changed=false core_changed=false go_acceptance_changed=false' README.md docs/TESTING.md
+check 'runtime_changed=true go_changed=true go_targets=test:internal/audit core_changed=false native_test_changed=false root_trust_security_changed=false browser_flow_changed=false sql_changed=false' internal/audit/audit_test.go
+check 'runtime_changed=true go_targets=source:internal/executor sql_changed=true go_acceptance_changed=true browser_flow_changed=false terminal_changed=false transfer_changed=false lsp_changed=false root_trust_security_changed=false cloudflare_security_changed=false stable_provenance_changed=false installed_lifecycle_changed=false' internal/executor/code_sql_select_alias.go
+check 'go_targets=test:internal/executor sql_changed=true binary_changed=false' internal/executor/code_sql_select_alias_test.go
+check 'go_targets=test:internal/executor sql_changed=false core_changed=false' internal/executor/code_sql_columns_test.go
+check 'go_targets=source:internal/browser browser_flow_changed=true sql_changed=false cloudflare_security_changed=false root_trust_security_changed=false stable_provenance_changed=false' internal/browser/browser.go
+check 'go_targets=source:internal/browser browser_flow_changed=true' internal/browser/runtime/package-lock.json
+check 'go_targets=test:internal/managedincus go_changed=true' internal/managedincus/testdata/incus.py.tmpl
+check 'go_targets=source:internal/executor terminal_changed=true root_trust_security_changed=true sql_changed=false browser_flow_changed=false' internal/executor/terminal.go
+check 'go_targets=source:internal/executor transfer_changed=true sql_changed=true lsp_changed=true' internal/executor/workspace_landlock.go
+check 'go_targets=source:internal/executor lsp_changed=true sql_changed=true browser_flow_changed=false' internal/executor/lsp_client.go
+for path in internal/executor/foundation.go internal/executor/executor.go internal/executor/sessions.go internal/executor/pinned_group.go internal/mcp/server.go cmd/ai-server-agent/main.go; do
+  check 'runtime_changed=true go_changed=true browser_flow_changed=true lsp_changed=true terminal_changed=true transfer_changed=true sql_changed=true root_trust_security_changed=true installed_lifecycle_changed=true cloudflare_security_changed=false stable_provenance_changed=false stable_update_trust_changed=false' "$path"
 done
-expect_flag false browser_flow_changed internal/mcp/server.go
-expect_flag false lsp_changed internal/mcp/server.go
-expect_flag false lsp_changed internal/executor/executor.go
-expect_flag true lsp_changed internal/executor/lsp_client.go
-expect_flag true lsp_changed internal/executor/lsp_client_test.go
-expect_flag true lsp_changed internal/executor/code_inspect_test.go
-expect_flag true lsp_changed internal/mcp/code_inspect.go
-expect_flag false lsp_changed internal/browser/browser.go
-expect_flag false platform_changed internal/browser/browser.go
-expect_flag false cloudflare_security_changed internal/browser/browser.go
-expect_flag false root_trust_security_changed internal/browser/browser.go
-expect_flag false stable_provenance_changed internal/browser/browser.go
-expect_flag false stable_update_trust_changed internal/browser/browser.go
-
-for path in internal/mcp/server.go internal/executor/executor.go internal/credential/credential.go cmd/ai-server-agent/main.go; do
-  expect_flag true runtime_changed "$path"
-  expect_flag true cloudflare_security_changed "$path"
-  expect_flag true root_trust_security_changed "$path"
-  expect_flag true stable_provenance_changed "$path"
-  expect_flag true stable_update_trust_changed "$path"
-done
-
-expect_flag true platform_changed install.sh
-expect_flag true arm64_lifecycle_changed install.sh
-expect_flag true root_trust_security_changed install.sh
-expect_flag true stable_provenance_changed install.sh
-expect_flag false stable_update_trust_changed install.sh
-
-expect_flag true cloudflare_security_changed manage.sh
-expect_flag true root_trust_security_changed manage.sh
-expect_flag false stable_provenance_changed manage.sh
-
-expect_flag true root_trust_security_changed update.sh
-expect_flag true stable_update_trust_changed update.sh
-expect_flag false cloudflare_security_changed update.sh
-
-expect_flag true platform_changed tests/platform_compatibility.sh
-expect_flag true cloudflare_security_changed tests/cloudflare_transaction.sh
-expect_flag true root_trust_security_changed tests/root_trust_boundary.sh
-expect_flag true stable_provenance_changed tests/stable_bootstrap.sh
-
-expect_flag true runtime_changed docs/TESTING.md internal/browser/browser.go
-expect_flag true stable_provenance_changed README.md internal/browser/browser.go
-expect_flag false cloudflare_security_changed README.md internal/browser/browser.go
-
-for path in .github/workflows/ci.yml scripts/ci-change-scope.sh tests/ci_change_scope.sh new-unknown-root-file.conf internal/new-security-unknown/file.go; do
-  expect_flag true runtime_changed "$path"
-  expect_flag true lsp_changed "$path"
-  expect_flag true browser_flow_changed "$path"
-  expect_flag true platform_changed "$path"
-  expect_flag true arm64_lifecycle_changed "$path"
-  expect_flag true cloudflare_security_changed "$path"
-  expect_flag true root_trust_security_changed "$path"
-  expect_flag true stable_provenance_changed "$path"
-  expect_flag true stable_update_trust_changed "$path"
+check 'runtime_changed=true release_artifact_changed=true core_changed=true stable_provenance_changed=true go_changed=false browser_flow_changed=false sql_changed=false platform_changed=false root_trust_security_changed=false stable_update_trust_changed=false' scripts/release-candidate-version.txt
+check 'runtime_changed=true go_changed=true stable_provenance_changed=true root_trust_security_changed=true' scripts/release-candidate-version.txt internal/executor/foundation.go
+check 'platform_changed=true arm64_lifecycle_changed=true root_trust_security_changed=true stable_provenance_changed=true stable_update_trust_changed=true installed_lifecycle_changed=true' install.sh
+check 'cloudflare_security_changed=true root_trust_security_changed=true stable_provenance_changed=false operator_changed=true' manage.sh
+check 'root_trust_security_changed=true stable_update_trust_changed=true cloudflare_security_changed=false' update.sh
+check 'platform_policy_changed=true platform_changed=false debian_changed=false arm64_lifecycle_changed=false go_changed=false' tests/platform_compatibility.sh
+check 'debian_changed=true platform_changed=false platform_policy_changed=false arm64_lifecycle_changed=false' scripts/ci-debian-compatibility.sh
+check 'stable_provenance_changed=true platform_policy_changed=true platform_changed=false debian_changed=false root_trust_security_changed=false' scripts/install-stable.sh
+check 'stable_provenance_changed=true platform_policy_changed=false root_trust_security_changed=false' tests/stable_bootstrap.sh
+check 'cloudflare_security_changed=true root_trust_security_changed=false go_changed=false' tests/cloudflare_transaction.sh
+check 'cloudflare_security_changed=true root_trust_security_changed=true' tests/fresh_cloudflare_handoff.sh
+check 'root_trust_security_changed=true' tests/root_trust_boundary.sh
+check 'stable_provenance_changed=true' tests/stable_bootstrap.sh
+check 'credential_activation_changed=true credential_changed=false installed_lifecycle_changed=false root_trust_security_changed=false' tests/credential_activation_response.sh
+check 'browser_client_changed=true core_changed=true go_changed=false' tests/test_installed_browser_auth_smoke.py
+check 'runtime_changed=true browser_flow_changed=true stable_provenance_changed=false cloudflare_security_changed=false' README.md internal/browser/browser.go
+check 'runtime_changed=false core_changed=false automation_changed=true go_changed=false scope_checks=true reuse_checks=false package_plan_checks=false' tests/ci_change_scope.sh scripts/dev-check.sh
+check 'runtime_changed=false automation_changed=true scope_checks=false reuse_checks=true package_plan_checks=false' tests/ci_pr_validation_reuse.sh
+check 'runtime_changed=false automation_changed=true scope_checks=false reuse_checks=false package_plan_checks=true' scripts/ci-go-packages.py
+check 'runtime_changed=false automation_changed=true scope_checks=false reuse_checks=false package_plan_checks=false' scripts/dev-check.sh
+check 'resource_manifest_changed=true go_changed=true go_targets=test:internal/systemexec binary_changed=false browser_flow_changed=false lsp_changed=false root_trust_security_changed=false' resources/optional-adapters/profiles/linux-amd64/rust-lsp.json
+check 'fixture_changed=true go_changed=false root_trust_security_changed=false' tests/integrated_data_path.py
+check 'runtime_changed=true automation_changed=true go_changed=true go_targets=all lsp_changed=true browser_flow_changed=true platform_changed=true arm64_lifecycle_changed=true cloudflare_security_changed=true root_trust_security_changed=true stable_provenance_changed=true stable_update_trust_changed=true' scripts/ci-change-scope.sh
+for path in .github/workflows/ci.yml docs/executable.sh new-unknown-root-file.conf internal/new-security-unknown/file.go go.mod; do
+  check 'runtime_changed=true go_changed=true browser_flow_changed=true platform_changed=true root_trust_security_changed=true stable_provenance_changed=true' "$path"
 done
 
 range_tmp="$(mktemp -d)"
@@ -139,7 +74,7 @@ printf 'base\n' > "$range_tmp/docs/base.md"
 git -C "$range_tmp" add docs/base.md
 git -C "$range_tmp" commit -q -m base
 range_base="$(git -C "$range_tmp" rev-parse HEAD)"
-printf 'docs\n' > "$range_tmp/docs/change.md"
+printf 'docs  \n' > "$range_tmp/docs/change.md"
 git -C "$range_tmp" add docs/change.md
 git -C "$range_tmp" commit -q -m docs
 range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$range_base" HEAD)"
@@ -162,5 +97,20 @@ range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$rename_base" HEAD)"
   printf '%s\n' "$range_output" >&2
   exit 1
 }
+
+# A test-only addition with a real architecture constraint must select native CI.
+native_base="$(git -C "$range_tmp" rev-parse HEAD)"
+printf '//go:build arm64\n\npackage browser\n' > "$range_tmp/internal/browser/architecture_test.go"
+git -C "$range_tmp" add internal/browser/architecture_test.go
+git -C "$range_tmp" commit -qm native-test
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$native_base" HEAD)"
+grep -qx 'native_test_changed=true' <<<"$range_output"
+grep -qx 'go_targets=test:internal/browser' <<<"$range_output"
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range HEAD HEAD)"
+! grep -q '=true$' <<<"$range_output"
+if (cd "$range_tmp" && bash "$SCOPE" --range nonexistent HEAD); then
+  echo 'Unknown ref must not produce a successful skip' >&2
+  exit 1
+fi
 
 echo 'CI change-scope tests passed'

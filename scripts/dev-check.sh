@@ -70,10 +70,13 @@ flag(){
 
 cat <<EOF_PLAN
 local_plan:
+  automation_checks=$(flag automation_changed)
   go_checks=$(flag go_changed)
+  go_targets=$(flag go_targets)
   shell_checks=$(flag shell_changed)
   normal_ci=$(flag runtime_changed)
-  debian_platform=$(flag platform_changed)
+  platform_policy=$(flag platform_policy_changed)
+  debian_platform=$(flag debian_changed)
   arm64_lifecycle=$(flag arm64_lifecycle_changed)
   security_cloudflare=$(flag cloudflare_security_changed)
   security_root_trust=$(flag root_trust_security_changed)
@@ -85,29 +88,53 @@ if [ "$PLAN_ONLY" = true ]; then
   exit 0
 fi
 
-bash -n scripts/ci-change-scope.sh scripts/dev-check.sh tests/ci_change_scope.sh
-bash tests/ci_change_scope.sh
+if [ "$(flag automation_changed)" = true ]; then
+  for source in scripts/ci-change-scope.sh scripts/dev-check.sh scripts/ci-reuse-pr-validation.sh tests/ci_change_scope.sh tests/ci_pr_validation_reuse.sh; do
+    bash -n "$source"
+  done
+  if [ "$(flag scope_checks)" = true ]; then bash tests/ci_change_scope.sh; fi
+  if [ "$(flag reuse_checks)" = true ]; then bash tests/ci_pr_validation_reuse.sh; fi
+  if [ "$(flag package_plan_checks)" = true ]; then
+    python3 -B -m unittest discover -s tests -p 'test_ci_go_packages.py'
+  fi
+fi
 
 if [ "$(flag go_changed)" = true ]; then
-  unformatted="$(gofmt -l .)"
+  selected="$(python3 -B scripts/ci-go-packages.py "$(flag go_targets)")"
+  mapfile -t packages <<< "$selected"
+  printf 'Affected Go packages:\n%s\n' "$selected"
+  unformatted="$(go list -f '{{.Dir}}' "${packages[@]}" | while IFS= read -r dir; do gofmt -l "$dir"/*.go; done)"
   if [ -n "$unformatted" ]; then
-    echo 'gofmt required for:' >&2
-    printf '%s\n' "$unformatted" >&2
+    printf 'gofmt required for:\n%s\n' "$unformatted" >&2
     exit 1
   fi
-  go vet ./...
+  go vet "${packages[@]}"
   cc="${CC:-$(go env CC)}"
   if [ -n "$cc" ] && command -v "${cc%% *}" >/dev/null 2>&1; then
-    CGO_ENABLED=1 go test -race -vet=off ./...
+    CGO_ENABLED=1 go test -race -vet=off -count=1 "${packages[@]}"
   else
-    go test ./...
+    go test -count=1 "${packages[@]}"
     echo "Local race tests deferred to CI: no C compiler is available."
   fi
 fi
 
-if [ "$(flag shell_changed)" = true ]; then
-  bash -n install.sh update.sh uninstall.sh manage.sh ensure-lifecycle-lock.sh scripts/*.sh tests/*.sh
+if [ "$(flag fixture_changed)" = true ]; then
+  python3 -c 'import ast; from pathlib import Path; [ast.parse(Path(n).read_text(), filename=n) for n in ("scripts/optional-adapter-smoke.py", "tests/integrated_data_path.py")]'
+fi
+if [ "$(flag resource_manifest_changed)" = true ]; then
+  python3 -c 'import json; from pathlib import Path; [json.loads(p.read_text()) for p in Path("resources/optional-adapters").rglob("*.json")]'
+fi
+if [ "$(flag platform_policy_changed)" = true ]; then
+  bash tests/platform_compatibility.sh
 fi
 
-echo 'Local development checks passed.'
-echo 'Privileged/platform/security suites shown in local_plan remain CI or dedicated-test-environment evidence.'
+if [ "$(flag shell_changed)" = true ]; then
+  while IFS= read -r -d '' source; do bash -n "$source"; done < <(git ls-files -z '*.sh')
+fi
+
+if [ "$(flag runtime_changed)" = false ] && [ "$(flag automation_changed)" = false ]; then
+  echo 'No runtime or automation changes: no tests required.'
+else
+  echo 'Selected local development checks passed.'
+  echo 'Privileged/platform/security suites shown in local_plan remain CI or dedicated-test-environment evidence.'
+fi

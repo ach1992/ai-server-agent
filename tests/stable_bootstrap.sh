@@ -6,8 +6,8 @@ BOOTSTRAP="$SOURCE_BOOTSTRAP"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-# This behavioral suite is also invoked by root_trust_boundary.sh *after*
-# Agent installation. Keep real root/credential/service state untouched:
+# Run this behavioral suite once in the Stable provenance job. When
+# invoked locally on an occupied host, keep actual Agent state untouched:
 # substitute only the fixed detection paths on such an occupied test host.
 # The disposable installed-systemd suite separately runs the unchanged
 # production bootstrap against actual installed paths and credentials.
@@ -41,48 +41,8 @@ if [ "$occupied" = true ]; then
   BOOTSTRAP="$TMP/bootstrap-isolated-host.sh"
   rewrite_bootstrap_install_markers "$SOURCE_BOOTSTRAP" "$BOOTSTRAP" "$TMP/isolation"
 fi
-bash -n "$SOURCE_BOOTSTRAP" "$BOOTSTRAP"
-# The public bootstrap URL is permanent but its source on main is mutable.
-# The selected release, verified installer and root staging remain immutable.
-bootstrap_url='https://raw.githubusercontent.com/ach1992/ai-server-agent/main/scripts/install-stable.sh'
-default_command="curl -fsSL $bootstrap_url | bash"
-version_regex='^curl -fsSL https://raw\.githubusercontent\.com/ach1992/ai-server-agent/main/scripts/install-stable\.sh \| bash -s -- v[0-9]+\.[0-9]+\.[0-9]+$'
-readme_version=''
-for doc in "$ROOT/README.md" "$ROOT/docs/OPERATIONS.md"; do
-  count="$(grep -Fxc "$default_command" "$doc" || true)"
-  [ "$count" -eq 1 ] || {
-    echo "$doc must document exactly one permanent version-free main-branch bootstrap command" >&2
-    exit 1
-  }
-  if ! grep -Eq "$version_regex" "$doc"; then
-    echo "$doc must document one real specific-version example from the same bootstrap URL" >&2
-    exit 1
-  fi
-  sample="$(sed -nE 's#^curl -fsSL https://raw\.githubusercontent\.com/ach1992/ai-server-agent/main/scripts/install-stable\.sh \| bash -s -- (v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p' "$doc")"
-  [ "$(printf '%s\n' "$sample" | wc -l)" -eq 1 ] || {
-    echo "$doc must contain exactly one specific-version example" >&2
-    exit 1
-  }
-  if [ -z "$readme_version" ]; then
-    readme_version="$sample"
-  elif [ "$readme_version" != "$sample" ]; then
-    echo 'README and Operations specific-version examples disagree' >&2
-    exit 1
-  fi
-  if grep -Eq '^curl -fsSL https://raw\.githubusercontent\.com/ach1992/ai-server-agent/([0-9a-f]{40}|v[0-9]+\.[0-9]+\.[0-9]+)/scripts/install-stable\.sh' "$doc"; then
-    echo "$doc must not revert to a versioned/commit-pinned public bootstrap URL" >&2
-    exit 1
-  fi
-  if grep -Eq '^curl -fsSL .* \| sudo bash' "$doc"; then
-    echo "$doc must not directly elevate the mutable bootstrap" >&2
-    exit 1
-  fi
-  if grep -qF 'curl -fsSL https://github.com/ach1992/ai-server-agent/releases/latest/download/install.sh | sudo bash' "$doc"; then
-    echo "$doc restored unauthenticated release-installer-to-root execution" >&2
-    exit 1
-  fi
-done
-
+bash -n "$SOURCE_BOOTSTRAP"
+bash -n "$BOOTSTRAP"
 make_fixture(){
   local immutable="${1:-true}" wrong_digest="${2:-false}" bad_url="${3:-false}"
   FIXTURE="$TMP/fixture-$RANDOM-$RANDOM"

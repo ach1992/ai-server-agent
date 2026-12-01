@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Explicit full preparation of an exact current main release candidate.
+  workflow_dispatch:
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -29,7 +31,28 @@ jobs:
       stable_provenance_changed: ${{ steps.scope.outputs.stable_provenance_changed }}
       stable_update_trust_changed: ${{ steps.scope.outputs.stable_update_trust_changed }}
       platform_changed: ${{ steps.scope.outputs.platform_changed }}
+      platform_policy_changed: ${{ steps.scope.outputs.platform_policy_changed }}
+      debian_changed: ${{ steps.scope.outputs.debian_changed }}
       arm64_lifecycle_changed: ${{ steps.scope.outputs.arm64_lifecycle_changed }}
+      go_source_changed: ${{ steps.scope.outputs.go_source_changed }}
+      binary_changed: ${{ steps.scope.outputs.binary_changed }}
+      native_test_changed: ${{ steps.scope.outputs.native_test_changed }}
+      go_targets: ${{ steps.scope.outputs.go_targets }}
+      core_changed: ${{ steps.scope.outputs.core_changed }}
+      go_acceptance_changed: ${{ steps.scope.outputs.go_acceptance_changed }}
+      terminal_changed: ${{ steps.scope.outputs.terminal_changed }}
+      transfer_changed: ${{ steps.scope.outputs.transfer_changed }}
+      sql_changed: ${{ steps.scope.outputs.sql_changed }}
+      operator_changed: ${{ steps.scope.outputs.operator_changed }}
+      credential_changed: ${{ steps.scope.outputs.credential_changed }}
+      credential_activation_changed: ${{ steps.scope.outputs.credential_activation_changed }}
+      shell_dap_changed: ${{ steps.scope.outputs.shell_dap_changed }}
+      browser_client_changed: ${{ steps.scope.outputs.browser_client_changed }}
+      automation_changed: ${{ steps.scope.outputs.automation_changed }}
+      release_artifact_changed: ${{ steps.scope.outputs.release_artifact_changed }}
+      installed_lifecycle_changed: ${{ steps.scope.outputs.installed_lifecycle_changed }}
+      fixture_changed: ${{ steps.scope.outputs.fixture_changed }}
+      resource_manifest_changed: ${{ steps.scope.outputs.resource_manifest_changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,21 +65,41 @@ jobs:
           actual_sha="$(git rev-parse HEAD)"
           printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$actual_sha"
           test "$actual_sha" = "$EXPECTED_SOURCE_SHA"
-      - name: Validate change-scope and reuse proofs
-        run: |
-          for source in scripts/ci-change-scope.sh tests/ci_change_scope.sh scripts/ci-reuse-pr-validation.sh tests/ci_pr_validation_reuse.sh; do
-            bash -n "$source"
-          done
-          bash tests/ci_change_scope.sh
-          bash tests/ci_pr_validation_reuse.sh
       - name: Classify changed paths
         id: scope
         run: bash scripts/ci-change-scope.sh >> "$GITHUB_OUTPUT"
       - name: Reuse validated exact-tree PR evidence after PR merge
         id: reuse
+        if: github.event_name == 'push' && (steps.scope.outputs.runtime_changed == 'true' || steps.scope.outputs.automation_changed == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-reuse-pr-validation.sh >> "$GITHUB_OUTPUT"
+      - name: Validate change-scope and reuse proofs
+        if: steps.scope.outputs.automation_changed == 'true' && steps.reuse.outputs.reuse_validated_pr != 'true'
+        run: |
+          for source in scripts/ci-change-scope.sh tests/ci_change_scope.sh scripts/ci-reuse-pr-validation.sh tests/ci_pr_validation_reuse.sh scripts/dev-check.sh; do
+            bash -n "$source"
+          done
+          if [ "${{ steps.scope.outputs.scope_checks }}" = true ]; then bash tests/ci_change_scope.sh; fi
+          if [ "${{ steps.scope.outputs.reuse_checks }}" = true ]; then bash tests/ci_pr_validation_reuse.sh; fi
+          if [ "${{ steps.scope.outputs.package_plan_checks }}" = true ]; then
+            python3 -B -m unittest discover -s tests -p 'test_ci_go_packages.py'
+          fi
+
+      - name: GitHub Actions immutable pinning contract
+        if: steps.scope.outputs.workflow_checks == 'true' && steps.reuse.outputs.reuse_validated_pr != 'true'
+        run: |
+          bad=0
+          while IFS= read -r ref; do
+            if [[ "$ref" == ./* ]]; then
+              continue
+            fi
+            if [[ ! "$ref" =~ @[0-9a-f]{40}$ ]]; then
+              echo "GitHub Action is not pinned to a full commit SHA: $ref" >&2
+              bad=1
+            fi
+          done < <(sed -nE 's/^[[:space:]]*- uses:[[:space:]]+([^[:space:]#]+).*/\1/p' .github/workflows/*.yml)
+          test "$bad" -eq 0
 
   browser-e2e-acceptance:
     name: Pinned Chromium Browser/E2E acceptance
@@ -74,7 +117,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.26.x'
-          cache: false
+          cache: true
       - name: Real pinned Browser/E2E acceptance for exact candidate
         run: |
           printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$(git rev-parse HEAD)"
@@ -84,7 +127,7 @@ jobs:
   go-race:
     name: Go race unit tests
     needs: change-scope
-    if: ${{ always() && needs.change-scope.result == 'success' && needs.change-scope.outputs.reuse_validated_pr != 'true' && needs.change-scope.outputs.go_changed != 'false' }}
+    if: ${{ always() && needs.change-scope.result == 'success' && needs.change-scope.outputs.reuse_validated_pr != 'true' && needs.change-scope.outputs.go_acceptance_changed == 'true' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,13 +142,24 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.26.x'
-          cache: false
+          cache: true
       - name: Prepare trusted paths on disposable Go runner
         run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
-      - name: Unit tests
-        run: go test -race -vet=off ./...
+      - name: Scoped Go format, vet and race tests
+        if: needs.change-scope.outputs.go_changed == 'true'
+        env:
+          GO_TARGETS: ${{ needs.change-scope.outputs.go_targets }}
+        run: |
+          set -Eeuo pipefail
+          selected="$(python3 -B scripts/ci-go-packages.py "$GO_TARGETS")"
+          mapfile -t packages <<< "$selected"
+          printf 'Affected Go packages:\n%s\n' "$selected"
+          unformatted="$(go list -f '{{.Dir}}' "${packages[@]}" | while IFS= read -r dir; do gofmt -l "$dir"/*.go; done)"
+          test -z "$unformatted" || { printf 'gofmt required for:\n%s\n' "$unformatted"; exit 1; }
+          go vet "${packages[@]}"
+          go test -race -vet=off -count=1 "${packages[@]}"
       - name: Non-skipped real tmux long-paste acceptance
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
+        if: needs.change-scope.outputs.terminal_changed == 'true'
         run: |
           set -Eeuo pipefail
           printf 'REAL_TMUX_PASTE_HEAD=%s\n' "$(git rev-parse HEAD)"
@@ -131,7 +185,7 @@ jobs:
           fi
           echo 'REAL_TMUX_LONG_PASTE_CI_PASS'
       - name: Non-skipped real worker/Landlock transfer acceptance
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
+        if: needs.change-scope.outputs.transfer_changed == 'true'
         env:
           ASA_REQUIRE_TRANSFER_LANDLOCK: '1'
         run: |
@@ -147,7 +201,7 @@ jobs:
           fi
           echo 'REAL_TRANSFER_WORKER_LANDLOCK_PROOF_PASS'
       - name: Provision trusted ripgrep for SQL worker acceptance
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
+        if: needs.change-scope.outputs.sql_changed == 'true'
         run: |
           set -Eeuo pipefail
           # SQL's source-search Worker deliberately requires a root-owned,
@@ -174,7 +228,7 @@ jobs:
           /usr/bin/rg --version
           echo 'TRUSTED_SQL_RIPGREP_CI_READY'
       - name: Non-skipped materialized SQL real worker/Landlock acceptance
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
+        if: needs.change-scope.outputs.sql_changed == 'true'
         env:
           ASA_REQUIRE_SQL_MATERIALIZED_WORKER: '1'
         run: |
@@ -191,7 +245,7 @@ jobs:
           fi
           echo 'REAL_SQL_MATERIALIZED_WORKER_LANDLOCK_PROOF_PASS'
       - name: Non-skipped ordinary PostgreSQL relation-move Worker/Landlock acceptance
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
+        if: needs.change-scope.outputs.sql_changed == 'true'
         env:
           ASA_REQUIRE_SQL_ORDINARY_WORKER: '1'
         run: |
@@ -212,7 +266,7 @@ jobs:
           fi
           echo 'REAL_SQL_ORDINARY_WORKER_LANDLOCK_PROOF_PASS'
       - name: Non-skipped SQL SELECT alias worker and direct MCP acceptance
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
+        if: needs.change-scope.outputs.sql_changed == 'true'
         run: |
           set -Eeuo pipefail
           # Runs after trusted ripgrep setup, with no database or installed
@@ -311,7 +365,7 @@ jobs:
   core-test:
     name: CI core acceptance
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.runtime_changed != 'false') }}
+    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.core_changed != 'false') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Require successful change classification
@@ -327,6 +381,7 @@ jobs:
           printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$actual_sha"
           test "$actual_sha" = "$EXPECTED_SOURCE_SHA"
       - name: Validate release candidate version
+        if: needs.change-scope.outputs.release_artifact_changed == 'true' || needs.change-scope.outputs.stable_update_trust_changed == 'true'
         id: release-version
         run: |
           set -Eeuo pipefail
@@ -339,31 +394,36 @@ jobs:
           printf 'RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        if: needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.root_trust_security_changed == 'true' || needs.change-scope.outputs.operator_changed == 'true' || needs.change-scope.outputs.credential_changed == 'true' || needs.change-scope.outputs.release_artifact_changed == 'true'
         with:
           go-version: '1.26.x'
-          cache: false
+          cache: true
       - name: Prepare trusted install destinations on disposable Ubuntu runner
+        if: needs.change-scope.outputs.root_trust_security_changed == 'true' || needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.stable_provenance_changed == 'true' || needs.change-scope.outputs.release_artifact_changed == 'true' || needs.change-scope.outputs.binary_changed == 'true'
         run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
-      - name: Format
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
+      - name: Parse manual Python acceptance fixtures
+        if: needs.change-scope.outputs.fixture_changed == 'true'
         run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "gofmt required for:" >&2
-            printf '%s\n' "$unformatted" >&2
-            echo "gofmt diff:" >&2
-            while IFS= read -r file; do
-              gofmt -d "$file" >&2
-            done <<< "$unformatted"
-            exit 1
-          fi
-      - name: Vet
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
-        run: go vet ./...
+          python3 - <<'PYTHON'
+          import ast
+          from pathlib import Path
+          for name in ("scripts/optional-adapter-smoke.py", "tests/integrated_data_path.py"):
+              ast.parse(Path(name).read_text(), filename=name)
+          PYTHON
+      - name: Parse optional adapter resource manifests
+        if: needs.change-scope.outputs.resource_manifest_changed == 'true'
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          from pathlib import Path
+          for path in Path("resources/optional-adapters").rglob("*.json"):
+              json.loads(path.read_text())
+          PYTHON
       - name: Local protected Browser acceptance client tests
+        if: needs.change-scope.outputs.browser_client_changed == 'true'
         run: python3 -B -m unittest discover -s tests -p 'test_installed_browser_auth_smoke.py' -v
       - name: Shell DAP root-provisioned IPC same-UID denial
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: needs.change-scope.outputs.shell_dap_changed == 'true'
         run: |
           set -Eeuo pipefail
           printf 'SHELL_IPC_PROOF_HEAD=%s\nSHELL_IPC_PROOF_TREE=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
@@ -378,7 +438,7 @@ jobs:
           fi
           echo 'ROOT_SHELL_DAP_IPC_PEER_DENIAL_PASS'
       - name: Build static binary
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' || needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.root_trust_security_changed == 'true' || needs.change-scope.outputs.installed_lifecycle_changed == 'true' }}
         run: |
           CGO_ENABLED=0 go build -trimpath -o /tmp/ai-server-agent ./cmd/ai-server-agent
           # On disposable CI only: the source override must be root-owned and
@@ -388,26 +448,15 @@ jobs:
           sudo cmp -s /tmp/ai-server-agent /run/asa-trusted-source-bin/ai-server-agent
       - name: Shell syntax
         if: ${{ needs.change-scope.outputs.shell_changed != 'false' }}
-        run: bash -n install.sh update.sh uninstall.sh manage.sh ensure-lifecycle-lock.sh scripts/build-release.sh scripts/install-stable.sh scripts/ci-change-scope.sh scripts/dev-check.sh tests/*.sh
+        run: |
+          while IFS= read -r -d '' source; do bash -n "$source"; done < <(git ls-files -z '*.sh')
 
       - name: Validate authenticated credential activation response
+        if: needs.change-scope.outputs.credential_activation_changed == 'true'
         run: bash tests/credential_activation_response.sh
       - name: Historical binary credential compatibility and updater safety
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: needs.change-scope.outputs.credential_changed == 'true'
         run: bash tests/credential_version_compatibility.sh
-      - name: GitHub Actions immutable pinning contract
-        run: |
-          bad=0
-          while IFS= read -r ref; do
-            if [[ "$ref" == ./* ]]; then
-              continue
-            fi
-            if [[ ! "$ref" =~ @[0-9a-f]{40}$ ]]; then
-              echo "GitHub Action is not pinned to a full commit SHA: $ref" >&2
-              bad=1
-            fi
-          done < <(sed -nE 's/^[[:space:]]*- uses:[[:space:]]+([^[:space:]#]+).*/\1/p' .github/workflows/*.yml)
-          test "$bad" -eq 0
       - name: Root shell execution boundary
         if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
         run: |
@@ -425,7 +474,6 @@ jobs:
           grep -qF 'preview: newBoundedOutputCollector(maxSyncOutputBytes)' internal/executor/sync_output.go
           grep -qF 'captureErr := out.Finish(&resp' internal/executor/foundation.go
           grep -qF 'resp.JobID = w.jobID' internal/executor/sync_output.go
-          TMPDIR=/var/tmp go test ./internal/executor -run '^TestSyncOutput' -count=1
           if grep -qF 'bytes.Buffer' internal/executor/foundation.go; then
             echo 'synchronous command output must not use an unbounded bytes.Buffer' >&2
             exit 1
@@ -444,7 +492,7 @@ jobs:
         if: ${{ needs.change-scope.outputs.platform_changed != 'false' || needs.change-scope.outputs.root_trust_security_changed != 'false' || needs.change-scope.outputs.stable_provenance_changed != 'false' }}
         run: sudo bash install.sh --check
       - name: Supported platform policy
-        if: ${{ needs.change-scope.outputs.platform_changed != 'false' }}
+        if: needs.change-scope.outputs.platform_policy_changed == 'true'
         run: bash tests/platform_compatibility.sh
       - name: Guided installer and management contract
         if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' || needs.change-scope.outputs.cloudflare_security_changed != 'false' }}
@@ -473,10 +521,10 @@ jobs:
           grep -qF "ui_option 8 'Purge Agent-owned data' destructive" manage.sh
           grep -qF "ui_option 9 'Delete Cloudflare resources' destructive" manage.sh
       - name: Operator runtime settings and rollback contract
-        if: ${{ needs.change-scope.outputs.runtime_changed != 'false' }}
+        if: needs.change-scope.outputs.operator_changed == 'true'
         run: bash tests/runtime_settings.sh
       - name: Browser trust-boundary static contract
-        if: ${{ needs.change-scope.outputs.go_changed != 'false' }}
+        if: needs.change-scope.outputs.browser_flow_changed == 'true'
         run: grep -qF 'Refusing symlinked browser data directory' internal/browser/browser.go
       - name: Root trust-boundary static contract
         if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
@@ -654,7 +702,7 @@ jobs:
             exit 1
           fi
       - name: Release artifact installer contract
-        if: ${{ github.event_name == 'push' || needs.change-scope.outputs.stable_provenance_changed != 'false' }}
+        if: needs.change-scope.outputs.release_artifact_changed == 'true'
         run: |
           rm -rf dist
           bash scripts/build-release.sh "$RELEASE_VERSION"
@@ -687,7 +735,7 @@ jobs:
           sudo bash dist/install.sh --check
           git diff --exit-code -- internal/mcp/server.go
       - name: Ubuntu 22.04 amd64 lifecycle validation
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: needs.change-scope.outputs.installed_lifecycle_changed == 'true'
         run: |
           test "$(uname -m)" = 'x86_64'
           grep -qF 'Ubuntu 22.04' /etc/os-release
@@ -982,7 +1030,7 @@ jobs:
           getent group aiworker >/dev/null
           sudo test -e /srv/ai-workspace/lifecycle-workspace-sentinel
       - name: Legacy bearer migrates without forced rotation
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: needs.change-scope.outputs.installed_lifecycle_changed == 'true' && needs.change-scope.outputs.credential_changed == 'true'
         run: |
           trap 'rc=$?; printf "credential lifecycle acceptance failed at shell line %s (rc=%s)\\n" "$LINENO" "$rc" >&2' ERR
           legacy="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
@@ -1193,10 +1241,10 @@ jobs:
           sudo test ! -e /etc/ai-server-agent
           rm -f /tmp/legacy-agent-config.json
       - name: Real named-credential migration and historical Stable rollback refusal
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: needs.change-scope.outputs.installed_lifecycle_changed == 'true' && needs.change-scope.outputs.credential_changed == 'true'
         run: ASA_DISPOSABLE_CREDENTIAL_ACCEPTANCE=1 bash tests/credential_installed_rollback.sh
       - name: First-run deferral is not an installation failure
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: needs.change-scope.outputs.installed_lifecycle_changed == 'true'
         run: |
           command -v script >/dev/null
           # First choose Validation, then defer public connection setup.
@@ -1240,7 +1288,7 @@ jobs:
           sudo test -e /srv/ai-workspace/lifecycle-workspace-sentinel
 
       - name: Upload release candidate artifacts
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.change-scope.outputs.release_artifact_changed == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ai-server-agent-${{ steps.release-version.outputs.version }}-${{ github.sha }}
@@ -1251,11 +1299,8 @@ jobs:
 
   test:
     name: test
-    needs: [change-scope, core-test, go-race]
-    # Keep the original branch-protected "test" result: real installed
-    # acceptance stays in core's proven lifecycle environment, while the
-    # complete Go/race suite runs on an independent disposable runner.
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.runtime_changed != 'false') }}
+    needs: [change-scope, core-test, go-race, browser-e2e-acceptance]
+    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.runtime_changed != 'false' || needs.change-scope.outputs.automation_changed == 'true') }}
     runs-on: ubuntu-22.04
     steps:
       - name: Require complete exact-candidate validation
@@ -1263,22 +1308,29 @@ jobs:
           CLASSIFIER_RESULT: ${{ needs.change-scope.result }}
           CORE_RESULT: ${{ needs.core-test.result }}
           GO_RACE_RESULT: ${{ needs.go-race.result }}
-          GO_CHANGED: ${{ needs.change-scope.outputs.go_changed }}
+          BROWSER_RESULT: ${{ needs.browser-e2e-acceptance.result }}
+          CORE_CHANGED: ${{ needs.change-scope.outputs.core_changed }}
+          GO_CHANGED: ${{ needs.change-scope.outputs.go_acceptance_changed }}
+          BROWSER_CHANGED: ${{ needs.change-scope.outputs.browser_flow_changed }}
         run: |
           set -Eeuo pipefail
           test "$CLASSIFIER_RESULT" = success
-          test "$CORE_RESULT" = success
-          if [ "$GO_CHANGED" = false ]; then
-            test "$GO_RACE_RESULT" = skipped
-          else
-            test "$GO_RACE_RESULT" = success
-          fi
+          require_selected(){
+            case "$1" in
+              true) test "$2" = success ;;
+              false) test "$2" = skipped ;;
+              *) return 1 ;;
+            esac
+          }
+          require_selected "$CORE_CHANGED" "$CORE_RESULT"
+          require_selected "$GO_CHANGED" "$GO_RACE_RESULT"
+          require_selected "$BROWSER_CHANGED" "$BROWSER_RESULT"
 
 
   main-release-artifact:
     name: Exact main release artifact
     needs: change-scope
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.change-scope.result == 'success' && (needs.change-scope.outputs.runtime_changed == 'false' || needs.change-scope.outputs.reuse_validated_pr == 'true') }}
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.change-scope.result == 'success' && needs.change-scope.outputs.release_artifact_changed == 'true' && needs.change-scope.outputs.reuse_validated_pr == 'true' }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1306,7 +1358,7 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.26.x'
-          cache: false
+          cache: true
       - name: Prepare trusted install destinations on disposable main artifact runner
         run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
       - name: Build exact-SHA release candidate artifact
@@ -1323,32 +1375,19 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  debian-compatibility:
+  # Literal names retain each required check even when the job is skipped.
+  debian-11-compatibility:
+    name: Debian 11 stable compatibility
     needs: change-scope
-    # Required per-Debian PR checks still run. On a proven identical main
-    # PR merge, omit the entire three-runner matrix rather than starting empty VMs.
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' }}
-    name: Debian ${{ matrix.version }} stable compatibility
+    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.debian_changed == 'true') }}
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - version: "11"
-            maintained: false
-          - version: "12"
-            maintained: true
-          - version: "13"
-            maintained: true
     steps:
       - name: Require successful change classification
         run: test "${{ needs.change-scope.result }}" = success
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-        if: needs.change-scope.outputs.platform_changed != 'false'
       - name: Verify exact checked-out commit
-        if: needs.change-scope.outputs.platform_changed != 'false'
         env:
           EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -1356,33 +1395,53 @@ jobs:
           printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$actual_sha"
           test "$actual_sha" = "$EXPECTED_SOURCE_SHA"
       - name: Verify supported Debian host contract
-        if: needs.change-scope.outputs.platform_changed != 'false'
+        run: bash scripts/ci-debian-compatibility.sh 11 false
+
+  debian-12-compatibility:
+    name: Debian 12 stable compatibility
+    needs: change-scope
+    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.debian_changed == 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require successful change classification
+        run: test "${{ needs.change-scope.result }}" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact checked-out commit
         env:
-          DEBIAN_MAINTAINED: ${{ matrix.maintained }}
+          EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          docker run --rm \
-            -e DEBIAN_MAINTAINED \
-            -v "$GITHUB_WORKSPACE:/repo:ro" \
-            "debian:${{ matrix.version }}" \
-            bash -lc '
-              set -Eeuo pipefail
-              cd /repo
-              if [ "$DEBIAN_MAINTAINED" = true ]; then
-                apt-get update -qq
-                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-                  ca-certificates curl jq openssl tar xz-utils util-linux systemd >/dev/null
-                AI_SERVER_AGENT_VERSION=v0.1.9 bash install.sh --check
-              else
-                test "$(. /etc/os-release; printf %s "$ID")" = debian
-                test "$(. /etc/os-release; printf %s "$VERSION_ID")" = 11
-                bash install.sh --check-platform debian 11 "$(uname -m)"
-              fi
-              bash tests/platform_compatibility.sh
-            '
+          actual_sha="$(git rev-parse HEAD)"
+          printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$actual_sha"
+          test "$actual_sha" = "$EXPECTED_SOURCE_SHA"
+      - name: Verify supported Debian host contract
+        run: bash scripts/ci-debian-compatibility.sh 12 true
+
+  debian-13-compatibility:
+    name: Debian 13 stable compatibility
+    needs: change-scope
+    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.debian_changed == 'true') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require successful change classification
+        run: test "${{ needs.change-scope.result }}" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify exact checked-out commit
+        env:
+          EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          actual_sha="$(git rev-parse HEAD)"
+          printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$actual_sha"
+          test "$actual_sha" = "$EXPECTED_SOURCE_SHA"
+      - name: Verify supported Debian host contract
+        run: bash scripts/ci-debian-compatibility.sh 13 true
 
   arm64-lifecycle:
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.go_changed != 'false' || needs.change-scope.outputs.platform_changed != 'false' || needs.change-scope.outputs.arm64_lifecycle_changed != 'false') }}
+    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.native_test_changed == 'true' || needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.arm64_lifecycle_changed == 'true') }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Require successful change classification
@@ -1400,19 +1459,30 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: '1.26.x'
-          cache: false
+          cache: true
       - name: Prepare trusted install destinations on disposable ARM64 runner
         run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
-      - name: Native arm64 build and tests
+      - name: Scoped native arm64 Go tests
+        if: needs.change-scope.outputs.go_changed == 'true'
+        env:
+          GO_TARGETS: ${{ needs.change-scope.outputs.go_targets }}
+        run: |
+          set -Eeuo pipefail
+          test "$(uname -m)" = 'aarch64'
+          selected="$(python3 -B scripts/ci-go-packages.py "$GO_TARGETS")"
+          mapfile -t packages <<< "$selected"
+          go test -count=1 "${packages[@]}"
+      - name: Native arm64 build and installer compatibility
+        if: needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.arm64_lifecycle_changed == 'true'
         run: |
           test "$(uname -m)" = 'aarch64'
-          go test ./...
           CGO_ENABLED=0 go build -trimpath -o /tmp/ai-server-agent ./cmd/ai-server-agent
           sudo install -d -o root -g root -m 0755 /run/asa-trusted-source-bin
           sudo install -o root -g root -m 0755 /tmp/ai-server-agent /run/asa-trusted-source-bin/ai-server-agent
           sudo cmp -s /tmp/ai-server-agent /run/asa-trusted-source-bin/ai-server-agent
-          bash tests/platform_compatibility.sh
-          sudo bash install.sh --check
+      - name: Native arm64 host compatibility
+        if: needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.arm64_lifecycle_changed == 'true'
+        run: sudo bash install.sh --check
       - name: Native arm64 lifecycle validation
         if: needs.change-scope.outputs.arm64_lifecycle_changed != 'false'
         run: |
