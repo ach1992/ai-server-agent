@@ -2,15 +2,18 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/config"
 	"github.com/ach1992/ai-server-agent/internal/serviceaccess"
@@ -126,13 +129,24 @@ func readRootOwnedSecretFile(path string) (string, error) {
 
 // The TTY prompt accepts one-line secrets without echo. For multi-line PEM,
 // certificates or long keys, use --secret-file with protected local staging.
-func readServiceSecretFromTTY() (string, error) {
-	fd, err := unix.Open("/dev/tty", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
+func readServiceSecretFromTTY() (value string, err error) {
+	// A pollable nonblocking terminal lets cancellation wake the read without
+	// changing the line discipline or imposing an input timeout.
+	fd, err := unix.Open("/dev/tty", unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOCTTY|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return "", errors.New("interactive /dev/tty unavailable; use an authorized operator terminal or --secret-file")
 	}
 	tty := os.NewFile(uintptr(fd), "/dev/tty")
 	defer tty.Close()
+	if err := tty.SetReadDeadline(time.Time{}); err != nil {
+		return "", errors.New("controlling terminal cancellation unavailable")
+	}
+	// Handle the ordinary terminal interruption/disconnect signals before
+	// changing termios. The default SIGINT/SIGTERM exit skips Go defers.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	stopRead := context.AfterFunc(ctx, func() { _ = tty.SetReadDeadline(time.Now()) })
+	defer stopRead()
 	term, err := unix.IoctlGetTermios(fd, unix.TCGETS)
 	if err != nil {
 		return "", errors.New("controlling terminal echo control unavailable")
@@ -142,25 +156,30 @@ func readServiceSecretFromTTY() (string, error) {
 	if err := unix.IoctlSetTermios(fd, unix.TCSETS, &noEcho); err != nil {
 		return "", errors.New("cannot disable terminal echo")
 	}
-	defer unix.IoctlSetTermios(fd, unix.TCSETS, term)
-	fmt.Fprint(tty, "Enter target-service credential (hidden): ")
-	reader := bufio.NewReaderSize(tty, 4097)
-	line, err := reader.ReadSlice('\n')
-	fmt.Fprint(tty, "\n")
-	if err != nil {
-		return "", errors.New("credential input cancelled, unavailable or too large")
+	defer func() {
+		if restoreErr := unix.IoctlSetTermios(fd, unix.TCSETS, term); restoreErr != nil {
+			value, err = "", errors.New("failed to restore terminal echo; credential not saved")
+		} else if ctx.Err() != nil {
+			value, err = "", errors.New("credential input cancelled")
+		}
+	}()
+	if _, err := fmt.Fprint(tty, "Enter target-service credential (hidden): "); err != nil {
+		return "", errors.New("credential prompt unavailable")
 	}
+	reader := bufio.NewReaderSize(tty, 4097)
+	line, readErr := reader.ReadSlice('\n')
 	defer func() {
 		for i := range line {
 			line[i] = 0
 		}
 	}()
-	value := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+	fmt.Fprint(tty, "\n")
+	if readErr != nil || ctx.Err() != nil {
+		return "", errors.New("credential input cancelled, unavailable or too large")
+	}
+	value = strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
 	if len(value) == 0 || len(value) > 4096 {
 		return "", errors.New("credential must contain 1..4096 bytes")
-	}
-	if err := unix.IoctlSetTermios(fd, unix.TCSETS, term); err != nil {
-		return "", errors.New("failed to restore terminal echo; credential not saved")
 	}
 	return value, nil
 }

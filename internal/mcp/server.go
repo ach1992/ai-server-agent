@@ -33,7 +33,8 @@ const version = "0.1.0-dev"
 // builds), so never infer a revision from the old development version marker.
 var buildRevision string
 
-func mcpImplementationVersion() string {
+// ImplementationVersion identifies the running binary for MCP and Executor.
+func ImplementationVersion() string {
 	info, _ := debug.ReadBuildInfo()
 	return versionForBuild(version, buildRevision, info)
 }
@@ -99,7 +100,7 @@ type RootRunInput struct {
 type StartJobInput struct {
 	Workspace   string `json:"workspace,omitempty" jsonschema:"Optional existing worker CWD under workspace root; forbidden for root jobs"`
 	Kind        string `json:"kind,omitempty" jsonschema:"task (default) or service; service is a long-running foreground process"`
-	Label       string `json:"label,omitempty" jsonschema:"Short non-secret purpose; required for service, optional for task"`
+	Label       string `json:"label,omitempty" jsonschema:"Non-secret label (max 48 ASCII letters/digits/dot/dash/underscore; start alphanumeric); required for service"`
 	Command     string `json:"command" jsonschema:"Command to run as a persistent background job"`
 	Root        bool   `json:"root,omitempty" jsonschema:"Run as root instead of aiworker"`
 	Approval    bool   `json:"approval,omitempty" jsonschema:"Set true only after explicit user approval when a previous call returned approval_required"`
@@ -187,7 +188,7 @@ func New(cfg config.Config) (*Server, error) {
 		browser:         browser.New(cfg, executorToken),
 	}
 	s.mcp = mcpsdk.NewServer(
-		&mcpsdk.Implementation{Name: "ai-server-agent", Version: mcpImplementationVersion()},
+		&mcpsdk.Implementation{Name: "ai-server-agent", Version: ImplementationVersion()},
 		&mcpsdk.ServerOptions{
 			Instructions: instructions(cfg),
 			Capabilities: &mcpsdk.ServerCapabilities{},
@@ -287,12 +288,24 @@ func executorTransportErrorResult(err error) (*mcpsdk.CallToolResult, executor.R
 		OperatorHint: "Execution may have started. Inspect the exact operation and state before retrying.",
 	}
 	var transport *executor.CallTransportError
-	if errors.As(err, &transport) && transport.NotStarted {
-		resp.Status = "not_started"
-		resp.Retryable = transport.Stage == "connect" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
-		resp.OperatorHint = "No executor operation was dispatched. Resolve the failure before retrying if still intended."
+	var correlation string
+	if errors.As(err, &transport) {
+		resp.RequestID, resp.OperationID = transport.RequestID, transport.OperationID
+		correlation = " stage=" + transport.Stage
+		if resp.RequestID != "" {
+			correlation += fmt.Sprintf(" request_id=%q", resp.RequestID)
+		}
+		if resp.OperationID != "" {
+			correlation += fmt.Sprintf(" operation_id=%q", resp.OperationID)
+		}
+		resp.TimedOut = errors.Is(err, context.DeadlineExceeded)
+		if transport.NotStarted {
+			resp.Status = "not_started"
+			resp.Retryable = transport.Stage == "connect" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+			resp.OperatorHint = "No executor operation was dispatched. Resolve the failure before retrying if still intended."
+		}
 	}
-	return textResult(fmt.Sprintf("%s (status=%s, retryable=%t). %s", resp.Error, resp.Status, resp.Retryable, resp.OperatorHint), true), resp, nil
+	return textResult(fmt.Sprintf("%s (status=%s, retryable=%t%s). %s", resp.Error, resp.Status, resp.Retryable, correlation, resp.OperatorHint), true), resp, nil
 }
 
 func (s *Server) commandTimeoutMS() int64 {
@@ -308,10 +321,10 @@ func (s *Server) commandTimeoutDescription() string {
 func (s *Server) registerTools() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "agent_environment",
-		Description: "Read current AI Server Agent self-preservation details for safe host-wide package, service, network, firewall, disk or web-stack planning. This read-only tool does not grant approval.",
+		Description: "Read live Agent/Executor identity and self-preservation details for safe host-wide changes. Read-only; does not grant approval.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input EmptyInput) (*mcpsdk.CallToolResult, any, error) {
-		b, err := json.MarshalIndent(manifest.Build(s.cfg), "", "  ")
+		b, err := json.MarshalIndent(s.liveManifest(ctx), "", "  ")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -501,7 +514,7 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(manifest.Build(s.cfg))
+		_ = json.NewEncoder(w).Encode(s.liveManifest(r.Context()))
 	})))
 
 	streamable := mcpsdk.NewStreamableHTTPHandler(func(r *http.Request) *mcpsdk.Server {

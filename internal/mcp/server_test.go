@@ -103,7 +103,7 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 		t.Fatalf("connect: %v", err)
 	}
 	defer session.Close()
-	if got := session.InitializeResult().ServerInfo.Version; got != mcpImplementationVersion() || (strings.HasSuffix(version, "-dev") && got == version) {
+	if got := session.InitializeResult().ServerInfo.Version; got != ImplementationVersion() || (strings.HasSuffix(version, "-dev") && got == version) {
 		t.Fatalf("MCP initialize serverInfo.Version = %q, want truthful build identity, not stale development marker %q", got, version)
 	}
 	if got := session.InitializeResult().Instructions; got != instructions(cfg) {

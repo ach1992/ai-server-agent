@@ -31,7 +31,7 @@ func annotatePrerequisiteFailure(resp executor.Response) executor.Response {
 	case resp.ErrorCode == "browser_containment_unavailable":
 		resp.OperatorHint = "Browser containment was not established. Inspect browser_status and Executor diagnostics if this capability is needed."
 	case resp.ErrorCode == "service_client_unavailable":
-		resp.OperatorHint = "The selected service protocol lacks a trusted native client. Inspect the original executable error to identify the missing component."
+		resp.OperatorHint = "The selected protocol lacks a trusted native client. Inspect the executable error: SSH uses ssh (password auth also sshpass), PostgreSQL psql, MySQL/MariaDB mysql or mariadb."
 	case resp.ErrorCode == "gopls_unavailable":
 		resp.OperatorHint = "The optional trusted gopls adapter is unavailable for this request. Inspect the native diagnostic if semantic analysis is needed."
 	case resp.ErrorCode == "terminal_runtime_unavailable":

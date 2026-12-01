@@ -547,7 +547,7 @@ First use `managed_environment(operation="operation_list", project)` to rediscov
 sudo ai-server-agent -config /etc/ai-server-agent/config.json service-access add --service "Example API" --endpoint "https://api.example.org/" --kind api_key --ttl-days 30
 ```
 
-The command prompts once through `/dev/tty` with echo disabled and prints only a newly created non-secret `svc_...` reference. For a local activation code, omit the optional URI and use e.g. `service-access add --service "Local license" --kind access_code --ttl-days 7`. Existing registrations can be privately updated using `service-access enroll --ref ...`; do not duplicate them. For **multiline textual keys**, provide an existing root-owned 0400/0600 file in a trusted private root directory; contents (including final newlines) are preserved exactly:
+The command prompts once through `/dev/tty` with echo disabled and prints only a newly created non-secret `svc_...` reference. Cancel with Ctrl+C or EOF; interrupted input is not saved and the terminal settings are restored if the terminal is still available. For a local activation code, omit the optional URI and use e.g. `service-access add --service "Local license" --kind access_code --ttl-days 7`. Existing registrations can be privately updated using `service-access enroll --ref ...`; do not duplicate them. For **multiline textual keys**, provide an existing root-owned 0400/0600 file in a trusted private root directory; contents (including final newlines) are preserved exactly:
 
 ```bash
 sudo ai-server-agent -config /etc/ai-server-agent/config.json service-access add --service "Git remote" --endpoint "ssh://git.example.org:22" --kind private_key --secret-file /root/private/git-service.key --never

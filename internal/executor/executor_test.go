@@ -218,7 +218,7 @@ func TestRootJobInvocationSanitizesEnvironment(t *testing.T) {
 
 func TestNewServerRejectsEmptyTokenBeforeWorkerLookup(t *testing.T) {
 	cfg := config.Default()
-	if _, err := NewServer(cfg, " \n\t"); err == nil || !strings.Contains(err.Error(), "executor token is empty") {
+	if _, err := NewServer(cfg, " \n\t", "test-build"); err == nil || !strings.Contains(err.Error(), "executor token is empty") {
 		t.Fatalf("NewServer() error = %v, want empty-token rejection", err)
 	}
 }

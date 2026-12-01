@@ -770,9 +770,14 @@ func (b Backend) Run(ctx context.Context, req Request, approval bool, secret str
 				if len(req.Command) == 0 || len(req.Command) > 64 {
 					return base, errors.New("guest command argv required (1..64)")
 				}
-				for _, s := range req.Command {
-					if s == "" || len(s) > 4096 || strings.IndexByte(s, 0) >= 0 {
-						return base, errors.New("invalid guest argv")
+				for i, arg := range req.Command {
+					switch {
+					case arg == "":
+						return base, fmt.Errorf("invalid guest argv: argument %d is empty", i)
+					case len(arg) > 4096:
+						return base, fmt.Errorf("invalid guest argv: argument %d exceeds 4096 bytes", i)
+					case strings.IndexByte(arg, 0) >= 0:
+						return base, fmt.Errorf("invalid guest argv: argument %d contains NUL", i)
 					}
 				}
 				args = []string{"exec", req.Instance, "--project", req.Project, "--mode", "non-interactive", "--"}

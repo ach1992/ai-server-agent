@@ -240,7 +240,7 @@ func TestWorkerAdmissionMemoryExecutorFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := NewServer(cfg, string(token))
+	s, err := NewServer(cfg, string(token), "test-build")
 	if err != nil {
 		t.Fatal(err)
 	}

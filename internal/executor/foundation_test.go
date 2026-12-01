@@ -452,9 +452,13 @@ func TestClientCallContextClearsPrincipalWithoutAuthenticatedContext(t *testing.
 }
 
 func TestClientCallContextConnectFailureIsNotStarted(t *testing.T) {
-	_, err := ClientCallContext(context.Background(), filepath.Join(t.TempDir(), "missing.sock"), "test-token", Request{Action: "run", Command: "printf sentinel"})
+	_, err := ClientCallContext(context.Background(), filepath.Join(t.TempDir(), "missing.sock"), "test-token", Request{Action: "start_job", Command: "printf sentinel", OperationID: "fixture-op"})
 	var transport *CallTransportError
-	if !errors.As(err, &transport) || !transport.NotStarted || transport.Stage != "connect" {
-		t.Fatalf("connect failure did not prove no dispatch: %v", err)
+	if !errors.As(err, &transport) || !transport.NotStarted || transport.Stage != "connect" || transport.RequestID == "" || transport.OperationID != "fixture-op" {
+		t.Fatalf("connect failure did not prove no dispatch with correlation: %v", err)
+	}
+	_, err = ClientCallContext(context.Background(), filepath.Join(t.TempDir(), "missing.sock"), "test-token", Request{Action: "start_job", OperationID: strings.Repeat("x", 4096)})
+	if !errors.As(err, &transport) || transport.OperationID != "" {
+		t.Fatalf("invalid operation identity was reflected: %v", err)
 	}
 }
