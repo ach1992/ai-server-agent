@@ -96,4 +96,14 @@ Each concern has one primary source of truth:
 
 Closed Issues and historical PRs are evidence, not instructions to redo the work. Owner-parked ideas are **not** authorized implementation work until explicitly activated.
 
-Licensed under [MIT](LICENSE).
+## License
+
+AI Server Agent is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`).
+
+Effective upon this licensing transition, AGPL-3.0-only is the official licensing policy for all versions of AI Server Agent, including historical versions, to the extent permitted by applicable law and previously granted license rights.
+
+Previously granted MIT license rights remain unaffected.
+
+Copyright (c) 2026 ACh.
+
+Third-party components retain their respective licenses. Corresponding source and build scripts for official releases are available from their exact [release tags](https://github.com/ach1992/ai-server-agent/tags).
