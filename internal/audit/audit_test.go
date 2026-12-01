@@ -357,3 +357,5 @@ func TestPreActionWriteFailureDoesNotLatchDegraded(t *testing.T) {
 		t.Fatalf("pre-action failure incorrectly latched degraded state: %v", err)
 	}
 }
+
+// Temporary test-only CI routing probe; not for merge.
