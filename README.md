@@ -98,8 +98,12 @@ Closed Issues and historical PRs are evidence, not instructions to redo the work
 
 ## License
 
+AI Server Agent is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`).
+
+Effective upon this licensing transition, AGPL-3.0-only is the official licensing policy for all versions of AI Server Agent, including historical versions, to the extent permitted by applicable law and previously granted license rights.
+
+Previously granted MIT license rights remain unaffected.
+
 Copyright (c) 2026 ACh.
 
-AI Server Agent is distributed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party components retain their respective licenses. The corresponding source and build scripts for official releases are available from their exact [release tags](https://github.com/ach1992/ai-server-agent/tags).
-
-All previously published MIT-licensed revisions and releases (through [v0.1.31](https://github.com/ach1992/ai-server-agent/releases/tag/v0.1.31)) retain their original [MIT license](https://github.com/ach1992/ai-server-agent/blob/v0.1.31/LICENSE). This transition does not revoke or restrict previously granted rights, including redistribution or later receipt of those revisions under MIT. Subsequent project distributions are under AGPL-3.0-only; this is not a retroactive license change or a dual-license offer for new project code.
+Third-party components retain their respective licenses. Corresponding source and build scripts for official releases are available from their exact [release tags](https://github.com/ach1992/ai-server-agent/tags).
