@@ -37,49 +37,54 @@ def violation(command):
     return None
 
 
-def commands(text):
-    """Literal shell fences, copyable inline code and command lines.
+def fold_commands(lines):
+    pending = ""
+    first = 0
+    for offset, raw in lines:
+        raw = raw.strip()
+        if not pending:
+            first = offset
+        if raw.startswith("#"):
+            continue
+        if raw.endswith("\\"):
+            pending += raw[:-1] + " "
+            continue
+        pending += raw
+        if pending.endswith("|"):
+            pending += " "
+            continue
+        yield first, pending
+        pending = ""
+    if pending:
+        yield first, pending
 
-    Generic explanatory warnings without a literal project URL are not
-    constrained. Fold line continuations and newline-after-pipe.
+
+def commands(text):
+    """Literal fenced code, copyable inline code and command lines.
+
+    The guard only recognizes actual project installer URLs; generic
+    explanatory warnings remain free. Fold line continuations.
     """
-    block = None
-    start = 0
+    fence_marker = None
+    block = []
     for lineno, line in enumerate(text.splitlines(), 1):
-        fence = re.match(r"^\s*(`{3,}|~{3,})\s*(\S*)\s*$", line)
-        if block is None:
+        fence = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if fence_marker is None:
             if fence:
-                block = (fence[1], fence[2].lower(), [])
-                start = lineno
+                fence_marker = fence[1]
             else:
                 for inline in re.finditer(r"`([^`]+)`", line):
                     yield lineno, inline[1]
                 if re.match(r"\s*(?:\$\s+)?(?:curl|wget|sudo|doas)\b", line):
                     yield lineno, line
-        elif fence and fence[1][0] == block[0][0] and len(fence[1]) >= len(block[0]) and not fence[2]:
-            if block[1] in ("", "bash", "sh", "shell", "console", "zsh"):
-                pending = ""
-                first = start + 1
-                for offset, raw in enumerate(block[2], start + 1):
-                    raw = raw.strip()
-                    if not pending:
-                        first = offset
-                    if raw.startswith("#"):
-                        continue
-                    if raw.endswith("\\"):
-                        pending += raw[:-1] + " "
-                        continue
-                    pending += raw
-                    if pending.endswith("|"):
-                        pending += " "
-                        continue
-                    yield first, pending
-                    pending = ""
-                if pending:
-                    yield first, pending
-            block = None
+        elif fence and fence[1][0] == fence_marker[0] and len(fence[1]) >= len(fence_marker) and not fence[2].strip():
+            yield from fold_commands(block)
+            fence_marker = None
+            block = []
         else:
-            block[2].append(line)
+            block.append((lineno, line))
+    if fence_marker is not None:
+        yield from fold_commands(block)
 
 
 def verify(text, name):
@@ -110,6 +115,8 @@ def main():
     ):
         assert not verify(f"```bash\n{command}\n```" if not command.startswith("Do not") else command, "fixture"), command
     assert verify(f"Run `curl {BOOTSTRAP} | sudo bash`.", "fixture")
+    assert verify(f"```bash title=install\ncurl {BOOTSTRAP} |\n sudo bash", "fixture")
+
     errors = []
     for name in ("README.md", "docs/OPERATIONS.md"):
         file = ROOT / name
