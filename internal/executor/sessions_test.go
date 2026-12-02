@@ -16,6 +16,7 @@ import (
 
 func testStdioBroker(t *testing.T) (*Server, Request, string) {
 	t.Helper()
+	t.Log("temporary shared-fixture CI routing proof")
 	root := t.TempDir()
 	workspace := filepath.Join(root, "worktree")
 	if err := os.Mkdir(workspace, 0700); err != nil {
