@@ -515,8 +515,13 @@ func (s *Server) jobStop(req Request) (resp Response) {
 	}
 	resp = Response{OK: true, JobID: id, Status: "stopped", ExitCode: -1}
 	// The runner's genuine numeric exit, when available, must be preserved.
-	if result, err := parseJobExit(status); err == nil {
-		resp.ExitCode, resp.Signal, resp.ProcessStarted = result.ExitCode, result.Signal, result.ProcessStarted
+	if status != "" && status != jobStatusUnknown && status != jobStatusStopped {
+		terminal := s.jobTerminalResponse(statusPath, status, id)
+		resp.ExitCode, resp.Signal, resp.ProcessStarted = terminal.ExitCode, terminal.Signal, terminal.ProcessStarted
+		if !terminal.OK {
+			// A verified stop and incomplete terminal evidence are distinct.
+			resp.OperatorHint = terminal.Error
+		}
 	}
 	applyOutputResult(&resp, result)
 	return resp

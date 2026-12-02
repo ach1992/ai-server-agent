@@ -265,6 +265,8 @@ Never rerun a historical installer or the fresh-install bootstrap over a live
 installation, and do not substitute source-mode checkout selection for a
 supported immutable Stable rollback.
 
+Structured program jobs retain the original numeric terminal marker for compatibility with pre-structured-job Stable releases. The newer runner durably records extra process-start, signal and capture evidence before committing that marker. An older compatible Agent can inspect the ordinary status/stdout and admit Bash jobs; it cannot expose the new structured metadata or stderr API. A subsequent compatible upgrade restores those views while the job remains retained. Normal bounded job expiry still applies; newer admissions reclaim leftover extensions of expired, inactive jobs. This does not make an otherwise ineligible rollback target eligible.
+
 **Credential compatibility is a separate requirement.** If an otherwise
 eligible older Stable refuses a store containing `direct/secondary`, first
 verify the existing `direct/default` bearer, and only when explicitly necessary

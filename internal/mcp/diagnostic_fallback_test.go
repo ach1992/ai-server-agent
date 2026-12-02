@@ -141,3 +141,23 @@ func TestRepositoryGitFailureMCPEnvelopeDoesNotExposeAuthorization(t *testing.T)
 		}
 	}
 }
+
+func TestLocalMCPTextFallbackKeepsNativeDiagnosticTail(t *testing.T) {
+	resp := executor.Response{
+		SessionID: "stdio_fixture",
+		ErrorCode: "downstream_transport_error",
+		Stderr: &executor.ProgramStream{
+			Output:         strings.Repeat("verbose startup\n", 300) + "missing dependency; token=[REDACTED]",
+			OutputEncoding: "utf-8", BytesSeen: 10000, Truncated: true,
+		},
+	}
+	out := diagnosticTextFallback(resp, 4096)
+	for _, want := range []string{"session_id", "stdio_fixture", "missing dependency", "stderr_truncated=true", "diagnostic_truncated=true"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q from bounded diagnostics: %s", want, out)
+		}
+	}
+	if len(out) > 4096 {
+		t.Fatal("text fallback exceeded its bound")
+	}
+}

@@ -71,6 +71,9 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	if resp.JobID != "" {
 		addQuoted("job_id", resp.JobID, 64)
 	}
+	if resp.SessionID != "" {
+		addQuoted("session_id", resp.SessionID, 128)
+	}
 	if resp.FileSize != nil {
 		add(fmt.Sprintf(" file_size=%d", *resp.FileSize))
 	}
@@ -111,6 +114,20 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 		add(fmt.Sprintf(" stderr_bytes_seen=%d stderr_truncated=%t", resp.Stderr.BytesSeen, resp.Stderr.Truncated))
 		if resp.Stderr.CaptureError != "" {
 			addQuoted("stderr_capture_error", resp.Stderr.CaptureError, 160)
+		}
+		if resp.Stderr.JobID == "" && resp.Stderr.Output != "" && resp.Stderr.OutputEncoding == "utf-8" {
+			// Native startup errors are often the final line of a verbose
+			// stderr stream. Keep that cause even for text-only clients;
+			// the full bounded, sanitized snapshot is structuredContent.
+			preview := resp.Stderr.Output
+			if len(preview) > 512 {
+				preview = preview[len(preview)-512:]
+				for len(preview) > 0 && !utf8.RuneStart(preview[0]) {
+					preview = preview[1:]
+				}
+				shortened = true
+			}
+			addQuoted("stderr_preview", preview, 512)
 		}
 	}
 	if resp.HTTPStatusCode != 0 {

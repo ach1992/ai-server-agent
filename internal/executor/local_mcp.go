@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/localmcp"
+	"github.com/ach1992/ai-server-agent/internal/secretoutput"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -30,8 +31,9 @@ type LocalMCPSpec struct {
 // This is only private worker-helper IPC. The actual downstream protocol,
 // negotiation, transport and content semantics remain the official MCP SDK.
 type localMCPWorkerRequest struct {
-	Spec      LocalMCPSpec
-	TimeoutMS int64
+	Spec     LocalMCPSpec
+	Deadline time.Time
+	Cancel   bool
 }
 
 type localMCPWorkerReply struct {
@@ -44,6 +46,7 @@ type localMCPState struct {
 	gate        chan struct{} // one complete helper exchange at a time
 	initialized bool          // protected by entry.mu
 	uncertain   bool          // protected by entry.mu
+	stderrSeen  int64         // native bytes before broker retention/redaction, protected by entry.mu
 }
 
 // Reuse the authenticated Executor frame budget for small IPC headers and
@@ -111,72 +114,97 @@ func RunLocalMCPWorker(in io.Reader, out, stderr io.Writer) int {
 			_ = session.Close()
 		}
 	}()
-	for {
-		var request localMCPWorkerRequest
-		if err := localMCPReadFrame(in, &request); err != nil {
-			if errors.Is(err, io.EOF) {
-				return 0
+	// One reader owns the private input pipe throughout the helper lifetime.
+	// It can observe cancellation while the official SDK is waiting on a
+	// downstream call. A canceled exchange is never reused by the broker.
+	lifetime, cancelLifetime := context.WithCancel(context.Background())
+	defer cancelLifetime()
+	requests := make(chan localMCPWorkerRequest)
+	var readErr error
+	go func() {
+		defer close(requests)
+		defer cancelLifetime()
+		for {
+			var request localMCPWorkerRequest
+			if readErr = localMCPReadFrame(in, &request); readErr != nil {
+				return
 			}
-			return 1
+			if request.Cancel {
+				// Keep the connection alive until the broker closes it, so
+				// the SDK can deliver its best-effort cancellation notification.
+				cancelLifetime()
+				continue
+			}
+			select {
+			case requests <- request:
+			case <-lifetime.Done():
+				return
+			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), requestRunTimeout(Request{TimeoutMS: request.TimeoutMS}))
+	}()
+	for request := range requests {
+		// Absolute deadline comes from the actual upstream context, after
+		// admission. No fresh full-duration timeout after queueing/IPC.
+		ctx, cancel := context.WithDeadline(lifetime, request.Deadline)
 		reply := localMCPWorkerReply{Status: "completed"}
 		var value any
 		var err error
-		switch spec := request.Spec; spec.Operation {
-		case "open":
-			if session != nil || spec.Target == nil {
-				err = errors.New("select one target for a new session")
-				break
-			}
-			session, err = localmcp.Open(ctx, *spec.Target, stderr)
-			if err == nil {
-				value = session.InitializeResult()
-			}
-		case "list_tools":
-			if session == nil {
-				err = errors.New("MCP session is not open")
-				break
-			}
-			value, err = session.ListTools(ctx, spec.Cursor)
-		case "call":
-			if session == nil {
-				err = errors.New("MCP session is not open")
-				break
-			}
-			result, callErr := session.CallTool(ctx, spec.Tool, spec.Arguments)
-			err = callErr
-			if err == nil && result == nil {
-				err = errors.New("downstream returned no tool result")
-			}
-			if err == nil {
-				value = result
-				if result.IsError {
-					reply.Status = "tool_error"
+		if err = ctx.Err(); err == nil {
+			switch spec := request.Spec; spec.Operation {
+			case "open":
+				if session != nil || spec.Target == nil {
+					err = errors.New("select one target for a new session")
+					break
 				}
-				if result.NeedsInput() {
-					reply.Status = "input_required"
+				session, err = localmcp.Open(ctx, *spec.Target, stderr)
+				if err == nil {
+					value = session.InitializeResult()
 				}
+			case "list_tools":
+				if session == nil {
+					err = errors.New("MCP session is not open")
+					break
+				}
+				value, err = session.ListTools(ctx, spec.Cursor)
+			case "call":
+				if session == nil {
+					err = errors.New("MCP session is not open")
+					break
+				}
+				result, callErr := session.CallTool(ctx, spec.Tool, spec.Arguments)
+				err = callErr
+				if err == nil && result == nil {
+					err = errors.New("downstream returned no tool result")
+				}
+				if err == nil {
+					value = result
+					if result.IsError {
+						reply.Status = "tool_error"
+					}
+					if result.NeedsInput() {
+						reply.Status = "input_required"
+					}
+				}
+			case "close":
+				if session != nil {
+					err = session.Close()
+					session = nil
+				}
+			default:
+				err = errors.New("unsupported worker MCP operation")
 			}
-		case "close":
-			if session != nil {
-				err = session.Close()
-				session = nil
-			}
-		default:
-			err = errors.New("unsupported worker MCP operation")
 		}
 		cancel()
 		if err != nil {
 			reply.Status = localMCPErrorStatus(err)
-			reply.Error = err.Error()
+			reply.Error = secretoutput.RedactDiagnosticText(err.Error())
 		}
 		var body []byte
 		if value != nil && err == nil {
 			body, err = json.Marshal(value)
 			if err != nil {
 				reply.Status = "output_error"
-				reply.Error = err.Error()
+				reply.Error = secretoutput.RedactDiagnosticText(err.Error())
 			}
 		}
 		reply.PayloadBytes = int64(len(body))
@@ -187,6 +215,10 @@ func RunLocalMCPWorker(in io.Reader, out, stderr io.Writer) int {
 			return 1
 		}
 	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return 1
+	}
+	return 0
 }
 
 func (s *Server) localMCPEntry(req Request, cleanup bool) (*stdioSession, error) {
@@ -218,6 +250,31 @@ func (s *Server) localMCPStatus(e *stdioSession) Response {
 		status = "outcome_uncertain"
 	}
 	return Response{OK: true, Status: status, SessionID: e.id, Running: boolPtr(running), ExitCode: e.exitCode}
+}
+
+// The helper's protocol stdout is a separate pipe. The ordinary broker event
+// ring holds only native stderr for this consumer. Copy the bounded snapshot
+// under its existing lock, then sanitize recognizable credential diagnostics.
+func localMCPDiagnostics(e *stdioSession) *ProgramStream {
+	e.mu.Lock()
+	seen := e.localMCP.stderrSeen
+	var raw bytes.Buffer
+	raw.Grow(e.bytes)
+	for _, event := range e.events {
+		if event.Stream == "stderr" {
+			raw.Write(event.Data)
+		}
+	}
+	e.mu.Unlock()
+	if seen == 0 {
+		return nil
+	}
+	text, clipped := secretoutput.BoundedDiagnosticText(raw.String(), maxStdioOutputBytes)
+	omitted := max(0, seen-int64(raw.Len())) + clipped
+	return &ProgramStream{
+		Output: text, OutputEncoding: "utf-8", BytesSeen: seen,
+		BytesReturned: int64(len(text)), Truncated: omitted > 0, OmittedBytes: omitted,
+	}
 }
 
 func (s *Server) localMCPAction(parent context.Context, req Request) (resp Response) {
@@ -273,7 +330,9 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 		if err != nil {
 			return fileError("session_not_found", "state", err)
 		}
-		return s.localMCPStatus(e)
+		r := s.localMCPStatus(e)
+		r.Stderr = localMCPDiagnostics(e)
+		return r
 	}
 	intent, _ := json.Marshal(spec)
 	auditIntent := req.SessionID + "\x00" + string(intent)
@@ -329,12 +388,13 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 		var closeReply Response
 		attempted := state.Status == "connected"
 		if attempted {
-			closeReply = s.localMCPExchange(ctx, e, localMCPWorkerRequest{Spec: spec, TimeoutMS: req.TimeoutMS})
+			closeReply = s.localMCPExchange(ctx, e, localMCPWorkerRequest{Spec: spec})
 		}
 		err := s.workerStdioClose(req, e.id)
 		if err != nil {
 			r := fileError("local_mcp_close_unverified", "state", err)
 			r.SessionID = e.id
+			r.Stderr = localMCPDiagnostics(e)
 			return r
 		}
 		if attempted && !closeReply.OK {
@@ -342,18 +402,22 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 			closeReply.Running = boolPtr(false)
 			closeReply.SessionID = e.id
 			closeReply.OperatorHint = "Local helper stopped; downstream protocol close was not confirmed. This does not prove that an independently running server stopped."
+			closeReply.Stderr = localMCPDiagnostics(e)
 			return closeReply
 		}
-		return Response{OK: true, SessionID: e.id, Status: "closed", Running: boolPtr(false)}
+		r := Response{OK: true, SessionID: e.id, Status: "closed", Running: boolPtr(false)}
+		r.Stderr = localMCPDiagnostics(e)
+		return r
 	}
 	if state.Status != "connected" && !(spec.Operation == "open" && state.Status == "connecting") {
 		state.OK = false
 		state.Error = "session is disconnected or has an uncertain previous exchange; inspect downstream state, then close/reopen explicitly"
 		state.ErrorCode = "local_mcp_session_unavailable"
 		state.ErrorClass = "state"
+		state.Stderr = localMCPDiagnostics(e)
 		return state
 	}
-	resp = s.localMCPExchange(ctx, e, localMCPWorkerRequest{Spec: spec, TimeoutMS: req.TimeoutMS})
+	resp = s.localMCPExchange(ctx, e, localMCPWorkerRequest{Spec: spec})
 	resp.SessionID = e.id
 	if spec.Operation == "open" && resp.OK {
 		e.mu.Lock()
@@ -371,12 +435,18 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 		} else {
 			resp.Running = boolPtr(false)
 		}
+		resp.Stderr = localMCPDiagnostics(e)
+	} else if !resp.OK {
+		resp.Stderr = localMCPDiagnostics(e)
 	}
 	return resp
 }
 
 func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request localMCPWorkerRequest) Response {
+	aborted := false
+	written := false
 	failure := func(err error) Response {
+		aborted = true
 		e.mu.Lock()
 		e.localMCP.uncertain = true
 		e.mu.Unlock()
@@ -395,6 +465,7 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 		return failure(errors.New("worker helper pipe unavailable"))
 	}
 	deadline, _ := ctx.Deadline()
+	request.Deadline = deadline
 	if err := e.stdin.SetWriteDeadline(deadline); err != nil {
 		return failure(err)
 	}
@@ -411,10 +482,24 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 		if !stop() {
 			<-cancelDone
 		}
+		if aborted && (ctx.Err() != nil || !time.Now().Before(deadline)) {
+			// The gate still owns the pipe. A fully written request can
+			// receive one cancellation frame; a partial frame is not safe
+			// to extend, so EOF cancels the worker's lifetime instead.
+			if written {
+				if err := e.stdin.SetWriteDeadline(time.Now().Add(time.Second)); err == nil {
+					if localMCPWriteFrame(e.stdin, localMCPWorkerRequest{Cancel: true}) == nil {
+						return
+					}
+				}
+			}
+			_ = e.stdin.Close()
+		}
 	}()
 	if err := localMCPWriteFrame(e.stdin, request); err != nil {
 		return failure(err)
 	}
+	written = true
 	var reply localMCPWorkerReply
 	if err := localMCPReadFrame(e.localMCPOutput, &reply); err != nil {
 		return failure(err)

@@ -646,8 +646,16 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		resp.ProcessStarted = boolPtr(cmd.Process != nil)
 		if cmd.ProcessState == nil {
 			resp.ExitCode = -1
-		} else if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			resp.Signal = int(status.Signal())
+		} else {
+			// Agent-side cleanup/capture errors must not rewrite an observed
+			// child exit code. Keep overall handling success independent.
+			resp.ExitCode = cmd.ProcessState.ExitCode()
+			if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+				resp.Signal = int(status.Signal())
+			}
+		}
+		if errorClass != "" {
+			resp.OK = false
 		}
 	}
 	if req.Program != nil && req.ParseJSON {

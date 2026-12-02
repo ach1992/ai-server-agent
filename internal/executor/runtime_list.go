@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -214,7 +215,7 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 			default:
 				value, _, readErr := s.readJobStatusValue(filepath.Join(jobsDir, id+".status"))
 				if readErr == nil && value != "" {
-					if _, parseErr := parseJobExit(value); parseErr == nil {
+					if _, parseErr := strconv.Atoi(value); parseErr == nil {
 						status = "completed"
 					}
 				}

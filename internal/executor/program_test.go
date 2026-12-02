@@ -113,6 +113,19 @@ func TestStructuredProgramSignal(t *testing.T) {
 	}
 }
 
+// A real program can exit successfully while inherited background work
+// prevents a successful synchronous Agent result.
+func TestStructuredProgramObservedExitOnCleanupFailure(t *testing.T) {
+	s := programTestServer(t)
+	r := s.runContext(context.Background(), Request{Action: "run_program", Program: &ProgramSpec{
+		Executable: "/bin/sh", Args: []string{"-c", "(sleep 5) >/dev/null 2>&1 & exit 0"},
+	}})
+	if r.OK || r.ExitCode != 0 || r.ProcessStarted == nil || !*r.ProcessStarted ||
+		(r.ErrorCode != "background_process" && r.ErrorCode != "unknown_completion") {
+		t.Fatalf("observed child exit was conflated with Agent cleanup: %+v", r)
+	}
+}
+
 func TestStructuredProgramSharedBudget(t *testing.T) {
 	s := &Server{cfg: config.Config{}}
 	out, stderr := newSyncOutputCapture(s), newSyncOutputCapture(s)
@@ -245,7 +258,16 @@ func TestStructuredPersistentJobHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		resp := terminalJobResponse(status, id)
+		// The preceding Stable parser uses strconv.Atoi on the entire
+		// status record. Keep that exact boundary compatible.
+		numeric := terminalJobResponse(status, id)
+		if !numeric.OK || numeric.ProcessStarted != nil {
+			t.Fatalf("rollback-compatible numeric status lost: %q", status)
+		}
+		resp := s.jobTerminalResponse(paths.status, status, id)
+		if resp.ExitCode != numeric.ExitCode {
+			t.Fatalf("extension disagrees with numeric exit: %+v", resp)
+		}
 		out := s.jobOutputBounded(Request{JobID: id})
 		stderr := s.jobOutputBounded(Request{JobID: id, JobStream: "stderr"})
 		if !resp.OK || resp.ProcessStarted == nil || !out.OK || !stderr.OK {
@@ -271,13 +293,41 @@ func TestStructuredPersistentJobHelper(t *testing.T) {
 		if err := removeJobPaths(paths); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := os.Stat(paths.stderr); !os.IsNotExist(err) {
-			t.Fatalf("stderr cleanup: %v", err)
+		for _, path := range []string{paths.stderr, paths.programStatus} {
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("structured artifact cleanup: %s: %v", path, err)
+			}
 		}
 	}
 	legacy := terminalJobResponse("7", "legacy")
 	if !legacy.OK || legacy.ExitCode != 7 || legacy.ProcessStarted != nil {
 		t.Fatalf("legacy status changed: %+v", legacy)
+	}
+}
+
+func TestStructuredJobMissingTerminalExtension(t *testing.T) {
+	s := newSyncOutputTestServer(t)
+	paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), "70004")
+	req := Request{Program: &ProgramSpec{Executable: "true"}}
+	s.workerGID = uint32(os.Getegid())
+	if err := s.prepareJobFiles(paths, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(paths.programStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeProgramJobStatus(paths.status, jobProgramExit{ExitCode: 0, ProcessStarted: boolPtr(true)}); err == nil {
+		t.Fatal("missing extension falsely committed completion")
+	}
+	if value, _, err := s.readJobStatusValue(paths.status); err != nil || value != "" {
+		t.Fatalf("failed extension committed primary status: %q %v", value, err)
+	}
+	if err := writeJobStatus(paths.status, 0); err != nil {
+		t.Fatal(err)
+	}
+	r := s.jobTerminalResponse(paths.status, "0", "70004")
+	if r.OK || r.ExitCode != 0 || r.ErrorCode != "job_status_unavailable" {
+		t.Fatalf("missing structured evidence was silently treated as Bash: %+v", r)
 	}
 }
 

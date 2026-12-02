@@ -45,7 +45,7 @@ check_limit(){
     "$scratch/response" >/dev/null || fail "Missing resource_limit denial: $1"
 }
 cleanup(){
-  sudo touch "$fixture/go" "$fixture/go-admission" "$fixture/go-structured" 2>/dev/null || true
+  sudo touch "$fixture/go" "$fixture/go-admission" "$fixture/go-structured" "$fixture/go-rollback" 2>/dev/null || true
   for job_id in "${job_ids[@]}"; do
     if [[ "$job_id" =~ ^[0-9]+$ ]]; then
       body="$(jq -cn --arg job_id "$job_id" '{job_id:$job_id}')"
@@ -555,4 +555,100 @@ sudo systemctl is-active --quiet ai-server-agent-executor.service || fail 'Execu
 mcp_call runtime_list '{}'
 check_ok 'Authenticated client unavailable after rollback'
 sudo cmp -s /tmp/ai-server-agent /usr/local/bin/ai-server-agent || fail 'Installed binary changed'
+
+# A published pre-structured-job Stable must still accept ordinary jobs after
+# rollback, including when the candidate has an active direct program runner.
+# This is deliberately pinned to the preceding immutable Stable, not "latest".
+await_terminal(){
+  local id="$1" code="$2"
+  for attempt in $(seq 1 100); do
+    mcp_call job_status "$(jq -cn --arg id "$id" '{job_id:$id}')"
+    check_ok "Job status $id"
+    if jq -e '.result.structuredContent.status=="completed"' "$scratch/response" >/dev/null; then break; fi
+    sleep 0.1
+  done
+  jq -e --argjson code "$code" '.result.structuredContent | .status=="completed" and .exit_code==$code' "$scratch/response" >/dev/null ||
+    fail "Terminal result not proven: $id"
+}
+assert_job_output(){
+  local id="$1" expected="$2" stream="$3" body
+  body="$(jq -cn --arg id "$id" --arg stream "$stream" '{job_id:$id} + (if $stream=="" then {} else {stream:$stream} end)')"
+  mcp_call job_output "$body"
+  check_ok "Job output $id $stream"
+  jq -e --arg expected "$expected" '.result.structuredContent.output==$expected' "$scratch/response" >/dev/null ||
+    fail "Unexpected retained output: $id $stream"
+}
+mcp_call start_job "$(jq -cn --arg w "$fixture" '{workspace:$w,operation_id:"ci279-rollback-completed",program:{executable:"/bin/bash",args:["-c","printf retained; printf diagnostic >&2; exit 7"]}}')"
+check_ok 'Start completed rollback fixture'
+rollback_completed="$(jq -er '.result.structuredContent.job_id' "$scratch/response")"
+[[ "$rollback_completed" =~ ^[0-9]+$ ]] || fail 'Invalid completed job ID'
+job_ids+=("$rollback_completed")
+await_terminal "$rollback_completed" 7
+jq -e '.result.structuredContent.process_started==true' "$scratch/response" >/dev/null || fail 'Missing structured start evidence'
+assert_job_output "$rollback_completed" retained stdout
+assert_job_output "$rollback_completed" diagnostic stderr
+
+# Use an independently admitted service so the existing one-task configuration
+# also allows the positive ordinary Bash control while this runner is active.
+mcp_call start_job "$(jq -cn --arg w "$fixture" '{workspace:$w,kind:"service",label:"ci279-rollback",operation_id:"ci279-rollback-active",program:{executable:"/bin/bash",args:["-c","printf active; printf running >&2; touch rollback-ready; while test ! -e go-rollback && test \"$SECONDS\" -lt 300; do sleep 0.1; done; test -e go-rollback || exit 9; exit 0"]}}')"
+check_ok 'Start active rollback fixture'
+rollback_active="$(jq -er '.result.structuredContent.job_id' "$scratch/response")"
+[[ "$rollback_active" =~ ^[0-9]+$ ]] || fail 'Invalid active job ID'
+job_ids+=("$rollback_active")
+for attempt in $(seq 1 100); do
+  if sudo test -f "$fixture/rollback-ready"; then break; fi
+  sleep 0.1
+done
+sudo test -f "$fixture/rollback-ready" || fail 'Active structured runner not ready'
+sudo systemctl is-active --quiet "ai-job-$rollback_active.service" || fail 'Structured unit not active before rollback'
+pace_restart
+if ! sudo env AI_SERVER_AGENT_UPDATE_CHANNEL=stable AI_SERVER_AGENT_VERSION=v0.1.31 ai-server-agent-manage update >"$scratch/stable-rollback" 2>&1; then
+  tail -n 30 "$scratch/stable-rollback" >&2
+  fail 'Protected immutable Stable rollback failed'
+fi
+record_restart
+sudo jq -e '.channel=="stable" and .version=="v0.1.31" and .ref=="v0.1.31"' /etc/ai-server-agent/control/install-state.json >/dev/null ||
+  fail 'Stable rollback target identity not proven'
+if sudo cmp -s /tmp/ai-server-agent /usr/local/bin/ai-server-agent; then fail 'Candidate still installed after rollback'; fi
+[ "$(sudo jq -er '.instance_id' /etc/ai-server-agent/config.json)" = "$instance_before" ] || fail 'Rollback changed instance identity'
+[ "$(sudo sha256sum /etc/ai-server-agent/mcp-credentials.json | awk '{print $1}')" = "$credential_before" ] || fail 'Rollback changed credentials'
+await_terminal "$rollback_completed" 7
+assert_job_output "$rollback_completed" retained ""
+sudo systemctl is-active --quiet "ai-job-$rollback_active.service" || fail 'Structured unit lost across rollback'
+
+mcp_call start_job "$(jq -cn --arg w "$fixture" '{workspace:$w,command:"printf ordinary",operation_id:"ci279-rollback-ordinary"}')"
+check_ok 'Pre-structured Stable ordinary Bash admission'
+rollback_ordinary="$(jq -er '.result.structuredContent.job_id' "$scratch/response")"
+[[ "$rollback_ordinary" =~ ^[0-9]+$ ]] || fail 'Invalid ordinary job ID'
+job_ids+=("$rollback_ordinary")
+await_terminal "$rollback_ordinary" 0
+assert_job_output "$rollback_ordinary" ordinary ""
+sudo touch "$fixture/go-rollback"
+await_terminal "$rollback_active" 0
+assert_job_output "$rollback_active" active ""
+
+# Restore the exact CI candidate through the existing root-trusted source
+# installer. This is a disposable unpublished-candidate test, not a release.
+pace_restart
+if ! sudo env AI_SERVER_AGENT_BINARY=/run/asa-trusted-source-bin/ai-server-agent AI_SERVER_AGENT_NONINTERACTIVE=1 AI_SERVER_AGENT_SETUP_MODE=keep bash install.sh >"$scratch/candidate-restore" 2>&1; then
+  tail -n 30 "$scratch/candidate-restore" >&2
+  fail 'Candidate reinstall failed'
+fi
+record_restart
+sudo cmp -s /tmp/ai-server-agent /usr/local/bin/ai-server-agent || fail 'Exact candidate not restored'
+[ "$(sudo jq -er '.instance_id' /etc/ai-server-agent/config.json)" = "$instance_before" ] || fail 'Restore changed instance identity'
+[ "$(sudo sha256sum /etc/ai-server-agent/mcp-credentials.json | awk '{print $1}')" = "$credential_before" ] || fail 'Restore changed credentials'
+for id in "$rollback_completed" "$rollback_active"; do
+  code=0; expected=active; diagnostic=running
+  if [ "$id" = "$rollback_completed" ]; then code=7; expected=retained; diagnostic=diagnostic; fi
+  await_terminal "$id" "$code"
+  jq -e '.result.structuredContent.process_started==true' "$scratch/response" >/dev/null || fail 'Structured start evidence lost across rollback'
+  assert_job_output "$id" "$expected" stdout
+  assert_job_output "$id" "$diagnostic" stderr
+done
+await_terminal "$rollback_ordinary" 0
+assert_job_output "$rollback_ordinary" ordinary ""
+job_ids=()
+echo 'INSTALLED_STRUCTURED_JOB_STABLE_ROLLBACK_PASS previous=v0.1.31 completed=preserved active=preserved ordinary=admitted reupgrade=verified'
+
 printf 'INSTALLED_RUNTIME_CONFIG_ACCEPTANCE_PASS worker_slots=64_config_8_real task_slots=64_config_8_to_1_real old_tasks=preserved service_slots=64_config_2_to_3_to_1_real old_services=preserved transfer_staging_bytes=bounded transfer_sessions=bounded abort=recovered timeout=set_reset rollback=verified authenticated_client=yes\n'

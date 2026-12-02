@@ -174,8 +174,8 @@ jobs:
           set -Eeuo pipefail
           log="$(mktemp)"
           trap 'rm -f -- "$log"' EXIT
-          sudo env PATH="$PATH" go test ./internal/executor -run '^TestStructured(ProgramArgvJSONAndStderr|ProgramBinaryAndValidation|ProgramSignal|RootProgramIdentity|RootProgramCredentialRedaction)$|^TestLocalMCPWorkerIdentity$' -count=1 -v 2>&1 | tee "$log"
-          for name in ProgramArgvJSONAndStderr ProgramBinaryAndValidation ProgramSignal RootProgramIdentity RootProgramCredentialRedaction; do
+          sudo env PATH="$PATH" go test ./internal/executor -run '^TestStructured(ProgramArgvJSONAndStderr|ProgramBinaryAndValidation|ProgramSignal|ProgramObservedExitOnCleanupFailure|RootProgramIdentity|RootProgramCredentialRedaction)$|^TestLocalMCPWorkerIdentity$' -count=1 -v 2>&1 | tee "$log"
+          for name in ProgramArgvJSONAndStderr ProgramBinaryAndValidation ProgramSignal ProgramObservedExitOnCleanupFailure RootProgramIdentity RootProgramCredentialRedaction; do
             grep -Fq -- "--- PASS: TestStructured$name (" "$log"
           done
           grep -Fq -- '--- PASS: TestLocalMCPWorkerIdentity (' "$log"

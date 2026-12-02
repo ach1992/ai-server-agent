@@ -901,6 +901,9 @@ func (w sessionEventWriter) Write(p []byte) (int, error) {
 	total := len(p)
 	w.entry.mu.Lock()
 	defer w.entry.mu.Unlock()
+	if w.entry.localMCP != nil && w.stream == "stderr" {
+		w.entry.localMCP.stderrSeen += int64(total)
+	}
 	if w.entry.terminal != nil && w.stream == "stdout" {
 		w.entry.terminal.accept(p)
 		return total, nil

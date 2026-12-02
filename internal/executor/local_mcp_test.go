@@ -40,9 +40,17 @@ func runLocalMCPFixture() int {
 	server.AddTool(&mcp.Tool{Name: "large", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]any{"payload": strings.Repeat("x", maxSyncOutputBytes+1000)}}, nil
 	})
+	server.AddTool(&mcp.Tool{Name: "diagnostic", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		_, _ = io.WriteString(os.Stderr, "fixture dependency warning; token=fixture-diagnostic-value\n")
+		return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
+	})
 	server.AddTool(&mcp.Tool{Name: "slow", InputSchema: map[string]any{"type": "object"}}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if err := os.WriteFile("local-mcp-slow-started", []byte("started"), 0600); err != nil {
+			return nil, err
+		}
 		select {
 		case <-ctx.Done():
+			_ = os.WriteFile("local-mcp-slow-canceled", []byte("canceled"), 0600)
 			return nil, ctx.Err()
 		case <-time.After(30 * time.Second):
 			return &mcp.CallToolResult{StructuredContent: map[string]any{"done": true}}, nil
@@ -62,8 +70,20 @@ func localMCPRequest(t *testing.T, s *Server, owner Request, op string, target *
 	return s.localMCPAction(context.Background(), owner)
 }
 
+func waitLocalMCPMarker(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("downstream marker not observed: %s", filepath.Base(path))
+}
+
 func TestLocalMCPWorkerSessionLifecycle(t *testing.T) {
-	s, owner, _ := testStdioBroker(t)
+	s, owner, workspace := testStdioBroker(t)
 	if err := os.Mkdir(filepath.Join(s.cfg.StateDir, "jobs"), 0711); err != nil {
 		t.Fatal(err)
 	}
@@ -126,15 +146,27 @@ func TestLocalMCPWorkerSessionLifecycle(t *testing.T) {
 	if r := localMCPRequest(t, s, owner, "sessions", nil, "", nil); !r.OK || len(r.RuntimeEntries) != 1 || r.RuntimeEntries[0].ID != owner.SessionID {
 		t.Fatalf("owned session inventory: %+v", r)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	owner.LocalMCP = &LocalMCPSpec{Operation: "call", Tool: "slow", Arguments: json.RawMessage("{}")}
 	owner.Action = "local_mcp"
 	owner.TimeoutMS = 8000
-	r := s.localMCPAction(ctx, owner)
+	result := make(chan Response, 1)
+	go func() { result <- s.localMCPAction(ctx, owner) }()
+	waitLocalMCPMarker(t, filepath.Join(workspace, "local-mcp-slow-started"))
 	cancel()
+	var r Response
+	select {
+	case r = <-result:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream cancellation did not return")
+	}
 	if r.OK || r.Status != "outcome_uncertain" {
 		t.Fatalf("cancellation not distinguished: %+v", r)
 	}
+	// A real cooperative stdio server must see the SDK's cancellation
+	// before explicit close (which could otherwise hide the missing signal).
+	waitLocalMCPMarker(t, filepath.Join(workspace, "local-mcp-slow-canceled"))
 	if r := localMCPRequest(t, s, owner, "call", nil, "echo", raw); r.OK || r.Status != "outcome_uncertain" {
 		t.Fatalf("uncertain exchange was reused: %+v", r)
 	}
@@ -200,6 +232,132 @@ func TestLocalMCPHTTPTransportRejectionUncertain(t *testing.T) {
 	owner.SessionID = open.SessionID
 	if r := localMCPRequest(t, s, owner, "call", nil, "echo", raw); !r.OK {
 		t.Fatalf("reopened session: %+v", r)
+	}
+}
+
+func TestLocalMCPHTTPDeadlineAfterAdmission(t *testing.T) {
+	s, owner, _ := testStdioBroker(t)
+	started, canceled := make(chan struct{}), make(chan struct{})
+	var attempts atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "deadline-fixture", Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{Name: "slow", InputSchema: map[string]any{"type": "object"}}, func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if attempts.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-ctx.Done():
+			close(canceled)
+			return nil, ctx.Err()
+		case <-time.After(8 * time.Second):
+			return nil, context.DeadlineExceeded
+		}
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+	open := localMCPRequest(t, s, owner, "open", &localmcp.Target{Endpoint: ts.URL}, "", nil)
+	if !open.OK {
+		t.Fatalf("open: %+v", open)
+	}
+	owner.SessionID = open.SessionID
+	defer func() { _ = localMCPRequest(t, s, owner, "close", nil, "", nil) }()
+	owner.Action = "local_mcp"
+	owner.LocalMCP = &LocalMCPSpec{Operation: "call", Tool: "slow", Arguments: json.RawMessage("{}")}
+	owner.TimeoutMS = 8000
+	e, err := s.localMCPEntry(owner, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Consume part of the actual parent deadline while waiting for the
+	// session's existing single-exchange admission gate.
+	e.localMCP.gate <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	result := make(chan Response, 1)
+	go func() { result <- s.localMCPAction(ctx, owner) }()
+	time.Sleep(500 * time.Millisecond)
+	<-e.localMCP.gate
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("admitted downstream call never started")
+	}
+	select {
+	case r := <-result:
+		if r.OK || r.Status != "outcome_uncertain" {
+			t.Fatalf("deadline outcome: %+v", r)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream deadline not respected")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("real HTTP downstream did not observe the remaining deadline")
+	}
+	if r := localMCPRequest(t, s, owner, "call", nil, "slow", json.RawMessage("{}")); r.OK || r.Status != "outcome_uncertain" || attempts.Load() != 1 {
+		t.Fatalf("uncertain operation replayed: attempts=%d response=%+v", attempts.Load(), r)
+	}
+}
+
+func TestLocalMCPNativeDiagnostics(t *testing.T) {
+	s, owner, _ := testStdioBroker(t)
+	// A real executable writes native diagnostics, not protocol output,
+	// then exits without initialization. Preserve its final retained tail.
+	for _, large := range []bool{false, true} {
+		t.Run(strconv.FormatBool(large), func(t *testing.T) {
+			cmd := "printf 'missing dependency; token=fixture-diagnostic-value\n' >&2; exit 23"
+			if large {
+				cmd = "head -c 90000 /dev/zero | tr '\\000' x >&2; printf '\n' >&2; " + cmd
+			}
+			r := localMCPRequest(t, s, owner, "open", &localmcp.Target{Executable: "/bin/sh", Args: []string{"-c", cmd}}, "", nil)
+			if r.OK || r.SessionID == "" || r.Stderr == nil || !strings.Contains(r.Stderr.Output, "missing dependency") ||
+				strings.Contains(r.Stderr.Output, "fixture-diagnostic-value") || !strings.Contains(r.Stderr.Output, "[REDACTED]") {
+				t.Fatalf("startup diagnostic lost or not sanitized: ok=%t status=%s stderr=%v", r.OK, r.Status, r.Stderr != nil)
+			}
+			if r.Stderr.Truncated != large || (large && (r.Stderr.OmittedBytes <= 0 || r.Stderr.BytesSeen <= maxStdioOutputBytes)) {
+				t.Fatalf("wrong diagnostic retention: seen=%d truncated=%t omitted=%d", r.Stderr.BytesSeen, r.Stderr.Truncated, r.Stderr.OmittedBytes)
+			}
+			// Unlike ordinary host-wide job output, native session diagnostics
+			// belong to this owner. Do not publish them into a Job artifact.
+			if len(r.Stderr.Output) > maxStdioOutputBytes || r.Stderr.JobID != "" {
+				t.Fatal("diagnostic escaped the existing bounded owner response")
+			}
+			closedOwner := owner
+			closedOwner.SessionID = r.SessionID
+			if next := localMCPRequest(t, s, closedOwner, "status", nil, "", nil); next.OK || next.ErrorCode != "session_not_found" {
+				t.Fatalf("failed initialization session not reclaimed: %+v", next)
+			}
+		})
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := localMCPRequest(t, s, owner, "open", &localmcp.Target{Executable: exe, Args: []string{"local-mcp-fixture"}}, "", nil)
+	if !open.OK {
+		t.Fatalf("open: %+v", open)
+	}
+	owner.SessionID = open.SessionID
+	defer func() { _ = localMCPRequest(t, s, owner, "close", nil, "", nil) }()
+	if r := localMCPRequest(t, s, owner, "call", nil, "diagnostic", json.RawMessage("{}")); !r.OK {
+		t.Fatalf("diagnostic fixture call: %+v", r)
+	}
+	var status Response
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		status = localMCPRequest(t, s, owner, "status", nil, "", nil)
+		if status.Stderr != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !status.OK || status.Stderr == nil || !strings.Contains(status.Stderr.Output, "fixture dependency warning") || strings.Contains(status.Stderr.Output, "fixture-diagnostic-value") {
+		t.Fatal("owned status did not expose sanitized native diagnostics")
+	}
+	other := owner
+	other.PrincipalID = "direct-other"
+	if r := localMCPRequest(t, s, other, "status", nil, "", nil); r.OK || r.ErrorCode != "session_not_found" || r.Stderr != nil {
+		t.Fatalf("unrelated principal observed diagnostics: %+v", r)
 	}
 }
 

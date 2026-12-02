@@ -102,11 +102,12 @@ func runBoundedJobSystemd(parent context.Context, timeout time.Duration, program
 }
 
 type jobPaths struct {
-	command string
-	log     string
-	stderr  string
-	status  string
-	started string
+	command       string
+	log           string
+	stderr        string
+	programStatus string
+	status        string
+	started       string
 }
 
 type jobClaim struct {
@@ -549,7 +550,7 @@ func (s *Server) launchPreparedJobWithTimeout(req Request, paths jobPaths, id st
 				applyOutputResult(&resp, result)
 				return resp
 			}
-			return terminalJobResponse(status, id)
+			return s.jobTerminalResponse(paths.status, status, id)
 		}
 
 		started, startedErr := s.jobStarted(paths.started)
@@ -639,7 +640,7 @@ func (s *Server) prepareJobFiles(paths jobPaths, req Request) error {
 	created := []string{}
 	files := []string{paths.log, paths.status, paths.started, paths.command}
 	if req.Program != nil {
-		files = append(files, paths.stderr)
+		files = append(files, paths.stderr, paths.programStatus)
 	}
 	for _, path := range files {
 		if err := createJobFile(path, fileUID, fileGID); err != nil {
@@ -691,17 +692,18 @@ func (s *Server) prepareJobFiles(paths jobPaths, req Request) error {
 
 func jobPathsFor(jobsDir, id string) jobPaths {
 	return jobPaths{
-		command: filepath.Join(jobsDir, id+".cmd"),
-		log:     filepath.Join(jobsDir, id+".log"),
-		stderr:  filepath.Join(jobsDir, id+".stderr.log"),
-		status:  filepath.Join(jobsDir, id+".status"),
-		started: filepath.Join(jobsDir, id+".started"),
+		command:       filepath.Join(jobsDir, id+".cmd"),
+		log:           filepath.Join(jobsDir, id+".log"),
+		stderr:        filepath.Join(jobsDir, id+".stderr.log"),
+		programStatus: filepath.Join(jobsDir, id+".program-status"),
+		status:        filepath.Join(jobsDir, id+".status"),
+		started:       filepath.Join(jobsDir, id+".started"),
 	}
 }
 
 func removeJobPaths(paths jobPaths) error {
 	var firstErr error
-	for _, path := range []string{paths.command, paths.log, paths.status, paths.started, paths.stderr} {
+	for _, path := range []string{paths.command, paths.log, paths.status, paths.started, paths.stderr, paths.programStatus} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
 			firstErr = fmt.Errorf("remove job artifact %s: %w", path, err)
 		}
@@ -1104,23 +1106,55 @@ func terminalJobResponse(status, jobID string) Response {
 	if status == jobStatusUnknown || status == jobStatusStopped {
 		return unknownJobLaunchResponse(jobID, "persistent job ended without a trusted terminal exit status; completion cannot be proven")
 	}
-	result, err := parseJobExit(status)
+	code, err := strconv.Atoi(status)
 	if err != nil {
 		return jobStateError("job_status_unavailable", fmt.Errorf("invalid terminal job status for %s: %w", jobID, err))
 	}
-	code := strconv.Itoa(result.ExitCode)
-	resp := Response{
+	text := strconv.Itoa(code)
+	return Response{
 		OK:             true,
 		Status:         "completed",
-		Output:         code,
+		Output:         text,
 		OutputEncoding: "utf-8",
-		BytesSeen:      int64(len(code)),
-		BytesReturned:  int64(len(code)),
-		ExitCode:       result.ExitCode,
-		Signal:         result.Signal,
-		ProcessStarted: result.ProcessStarted,
+		BytesSeen:      int64(len(text)),
+		BytesReturned:  int64(len(text)),
+		ExitCode:       code,
 		JobID:          jobID,
 	}
+}
+
+// A numeric .status remains readable by eligible older installed Agents.
+// The structured extension is committed first and checked against that code.
+// Corrupt/missing extension evidence affects this job's result, not admission
+// of unrelated Bash jobs by either version.
+func (s *Server) jobTerminalResponse(statusPath, status, jobID string) Response {
+	resp := terminalJobResponse(status, jobID)
+	if !resp.OK {
+		return resp
+	}
+	paths := jobPathsFor(filepath.Dir(statusPath), jobID)
+	record, _, err := s.readJobRecord(paths.programStatus)
+	if os.IsNotExist(err) {
+		if _, statErr := os.Lstat(paths.stderr); os.IsNotExist(statErr) {
+			return resp // ordinary Bash or synchronous output artifact
+		} else if statErr != nil {
+			err = statErr
+		}
+	}
+	var result jobProgramExit
+	if err == nil {
+		result, err = parseJobProgramExit(record)
+		if err == nil && result.ExitCode != resp.ExitCode {
+			err = errors.New("structured terminal evidence disagrees with numeric exit status")
+		}
+	}
+	if err != nil {
+		resp.OK = false
+		resp.Error, resp.ErrorCode, resp.ReasonCode, resp.ErrorClass =
+			"structured job terminal evidence unavailable: "+err.Error(), "job_status_unavailable", "job_status_unavailable", "state"
+		return resp
+	}
+	resp.Signal, resp.ProcessStarted = result.Signal, result.ProcessStarted
 	if result.OutputIncomplete {
 		resp.OK = false
 		resp.Error, resp.ErrorCode, resp.ReasonCode, resp.ErrorClass =
@@ -1276,6 +1310,9 @@ func (s *Server) cleanupCompletedJobArtifacts(jobsDir, claimsDir string) error {
 	if err != nil {
 		return err
 	}
+	if err := cleanupExpiredProgramExtensions(jobsDir, entries); err != nil {
+		return err
+	}
 	completed := []completedJobArtifact{}
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".status") {
@@ -1332,7 +1369,7 @@ func (s *Server) cleanupCompletedJobArtifacts(jobsDir, claimsDir string) error {
 			}
 		}
 		if status != jobStatusUnknown && status != jobStatusStopped {
-			if _, err := parseJobExit(status); err != nil {
+			if _, err := strconv.Atoi(status); err != nil {
 				return fmt.Errorf("invalid job status file: %s", paths.status)
 			}
 		}
@@ -1349,6 +1386,47 @@ func (s *Server) cleanupCompletedJobArtifacts(jobsDir, claimsDir string) error {
 				return err
 			}
 			if err := removeClaimsForJob(claimsDir, old.id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// A rollback target predating structured jobs may expire the ordinary
+// artifacts without knowing their extensions. Only reap extensions whose
+// primary artifacts have already expired and whose exact unit is inactive.
+func cleanupExpiredProgramExtensions(jobsDir string, entries []os.DirEntry) error {
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".program-status") {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".program-status")
+		if _, err := safeID(id); err != nil {
+			continue
+		}
+		paths := jobPathsFor(jobsDir, id)
+		expired := true
+		for _, path := range []string{paths.status, paths.log, paths.started, paths.command} {
+			if _, err := os.Lstat(path); err == nil {
+				expired = false
+				break
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+		if !expired {
+			continue
+		}
+		active, err := jobUnitActive(id)
+		if err != nil {
+			return err
+		}
+		if !active {
+			if err := removeIfExists(paths.stderr); err != nil {
+				return err
+			}
+			if err := removeIfExists(paths.programStatus); err != nil {
 				return err
 			}
 		}
@@ -1386,7 +1464,7 @@ func (s *Server) jobTerminalReplayResponse(statusPath, jobID string) (Response, 
 		return jobStateError("job_status_unavailable", err), true
 	}
 	if status != "" && status != jobStatusUnknown && status != jobStatusStopped {
-		return terminalJobResponse(status, jobID), true
+		return s.jobTerminalResponse(statusPath, status, jobID), true
 	}
 	if verified {
 		return verifiedJobStopResponse(jobID), true
@@ -1398,6 +1476,16 @@ func (s *Server) jobTerminalReplayResponse(statusPath, jobID string) (Response, 
 }
 
 func (s *Server) readJobStatusValue(path string) (string, time.Time, error) {
+	status, modTime, err := s.readJobRecord(path)
+	if err == nil && status != "" && status != jobStatusUnknown && status != jobStatusStopped {
+		if _, parseErr := strconv.Atoi(status); parseErr != nil {
+			return "", time.Time{}, fmt.Errorf("invalid job status file: %s", path)
+		}
+	}
+	return status, modTime, err
+}
+
+func (s *Server) readJobRecord(path string) (string, time.Time, error) {
 	f, err := s.openJobFile(path)
 	if err != nil {
 		return "", time.Time{}, err
@@ -1420,13 +1508,7 @@ func (s *Server) readJobStatusValue(path string) (string, time.Time, error) {
 	if err != nil {
 		return "", time.Time{}, err
 	}
-	status := strings.TrimSpace(string(b))
-	if status != "" && status != jobStatusUnknown && status != jobStatusStopped {
-		if _, err := parseJobExit(status); err != nil {
-			return "", time.Time{}, fmt.Errorf("invalid job status file: %s", path)
-		}
-	}
-	return status, fi.ModTime(), nil
+	return strings.TrimSpace(string(b)), fi.ModTime(), nil
 }
 
 func (s *Server) jobStarted(path string) (bool, error) {
@@ -1783,7 +1865,7 @@ func RunJobHelper(args []string) int {
 	if err != nil {
 		_ = retireRunnerCommandHandoff(*commandPath)
 		if *program {
-			_ = writeJobStatusText(*statusPath, (jobProgramExit{ExitCode: -1, ProcessStarted: boolPtr(false), OutputIncomplete: true}).status())
+			_ = writeProgramJobStatus(*statusPath, jobProgramExit{ExitCode: -1, ProcessStarted: boolPtr(false), OutputIncomplete: true})
 		} else {
 			_ = writeJobStatus(*statusPath, jobRunnerFailureExit)
 		}
@@ -1805,7 +1887,7 @@ func RunJobHelper(args []string) int {
 				programExit.OutputIncomplete = true
 			}
 			// Do not write to the already closed ring on status failure.
-			if err := writeJobStatusText(*statusPath, programExit.status()); err != nil {
+			if err := writeProgramJobStatus(*statusPath, *programExit); err != nil {
 				fmt.Fprintf(os.Stderr, "[agent job runner could not persist exit status: %v]\n", err)
 			}
 			return
@@ -2005,9 +2087,9 @@ func (s *Server) reserveJobStderr(path string) error {
 	return f.Sync()
 }
 
-// The legacy integer record remains unchanged for Bash. Structured jobs
-// additionally persist start/signal evidence within the existing small
-// status file, before the runner exits. No second recovery journal.
+// Keep the original numeric status as the terminal commit marker, including
+// for structured jobs. The small per-job extension preserves start/signal/
+// capture evidence that older versions cannot represent. No separate journal.
 type jobProgramExit struct {
 	ExitCode         int
 	Signal           int
@@ -2019,13 +2101,18 @@ func (r jobProgramExit) status() string {
 	return fmt.Sprintf("program:%d:%d:%t:%t", r.ExitCode, r.Signal, r.ProcessStarted != nil && *r.ProcessStarted, r.OutputIncomplete)
 }
 
-func parseJobExit(status string) (jobProgramExit, error) {
-	if !strings.HasPrefix(status, "program:") {
-		code, err := strconv.Atoi(status)
-		return jobProgramExit{ExitCode: code}, err
+func writeProgramJobStatus(statusPath string, result jobProgramExit) error {
+	extension := strings.TrimSuffix(statusPath, ".status") + ".program-status"
+	if err := writeJobStatusText(extension, result.status()); err != nil {
+		return fmt.Errorf("persist structured terminal evidence: %w", err)
 	}
+	// Do not publish completion before the extension is durable.
+	return writeJobStatus(statusPath, result.ExitCode)
+}
+
+func parseJobProgramExit(status string) (jobProgramExit, error) {
 	fields := strings.Split(status, ":")
-	if len(fields) != 5 {
+	if len(fields) != 5 || fields[0] != "program" {
 		return jobProgramExit{}, errors.New("invalid structured job status")
 	}
 	code, err := strconv.Atoi(fields[1])
