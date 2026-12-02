@@ -19,7 +19,7 @@ Optional features such as browser automation and additional language debuggers m
 Install the **latest published Stable**:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ach1992/ai-server-agent/main/scripts/install-stable.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ach1992/ai-server-agent/main/scripts/install-stable.sh | sudo bash
 ```
 
 To install a **specific historical published Stable** on a fresh host (not the latest; `v0.1.20` is an intentionally pinned example):
