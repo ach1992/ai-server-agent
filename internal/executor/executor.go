@@ -259,7 +259,7 @@ func (s *Server) dispatch(req Request) Response {
 		return s.serviceUseAction(context.Background(), req)
 	case "managed_environment":
 		return s.managedEnvironmentAction(context.Background(), req)
-	case "run":
+	case "run", "run_program":
 		return s.run(req)
 	case "start_job":
 		return s.startJob(req)

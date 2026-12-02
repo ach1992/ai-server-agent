@@ -97,6 +97,22 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	} else {
 		add("; output omitted from text fallback: use structuredContent; no output recovery ID was returned")
 	}
+	if resp.ProcessStarted != nil {
+		add(fmt.Sprintf(" process_started=%t signal=%d", *resp.ProcessStarted, resp.Signal))
+	}
+	if resp.JSONStatus != "" {
+		addQuoted("json_status", resp.JSONStatus, 32)
+	}
+	if resp.Stderr != nil {
+		if resp.Stderr.JobID != "" {
+			addQuoted("stderr_job_id", resp.Stderr.JobID, 64)
+			add("; use job_output for the separate stderr stream")
+		}
+		add(fmt.Sprintf(" stderr_bytes_seen=%d stderr_truncated=%t", resp.Stderr.BytesSeen, resp.Stderr.Truncated))
+		if resp.Stderr.CaptureError != "" {
+			addQuoted("stderr_capture_error", resp.Stderr.CaptureError, 160)
+		}
+	}
 	if resp.HTTPStatusCode != 0 {
 		add(fmt.Sprintf(" http_status_code=%d", resp.HTTPStatusCode))
 	}

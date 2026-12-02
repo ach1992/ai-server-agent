@@ -117,7 +117,7 @@ func connectionContext(c net.Conn) (context.Context, context.CancelFunc) {
 
 func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 	switch req.Action {
-	case "service_access", "service_use", "managed_environment", "browser_admission_status", "browser_session_open", "browser_session_credential_login", "browser_session_flow", "browser_session_script", "browser_session_capture", "browser_session_trace", "browser_session_image", "browser_session_status", "browser_session_close", "run", "runtime_list", "code_inspect", "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop", "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search", "workspace_search", "repository_environment", "repository_discover", "repository_inspect", "worktree_create", "worktree_remove":
+	case "service_access", "service_use", "managed_environment", "browser_admission_status", "browser_session_open", "browser_session_credential_login", "browser_session_flow", "browser_session_script", "browser_session_capture", "browser_session_trace", "browser_session_image", "browser_session_status", "browser_session_close", "run", "run_program", "runtime_list", "code_inspect", "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop", "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search", "workspace_search", "repository_environment", "repository_discover", "repository_inspect", "worktree_create", "worktree_remove":
 		if !s.auth(req.Token) {
 			return Response{Error: "unauthorized"}
 		}
@@ -132,7 +132,7 @@ func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 			return s.browserAdmissionResponse()
 		case "browser_session_open", "browser_session_credential_login", "browser_session_flow", "browser_session_script", "browser_session_capture", "browser_session_trace", "browser_session_image", "browser_session_status", "browser_session_close":
 			return s.browserSessionAction(ctx, req)
-		case "run":
+		case "run", "run_program":
 			return s.runContext(ctx, req)
 		case "runtime_list":
 			return s.runtimeListContext(ctx, req)
@@ -220,9 +220,7 @@ func terminateProcessGroup(pgid int) (bool, error) {
 	return true, nil
 }
 
-func newShellCommandContext(ctx context.Context, command, home, dir string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "/bin/bash", "--noprofile", "--norc", "-s")
-	cmd.Stdin = strings.NewReader(command)
+func configureProcessCommand(cmd *exec.Cmd, home, dir string) *exec.Cmd {
 	cmd.Dir = dir
 	cmd.Env = sanitizedSessionEnv(home)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -240,8 +238,14 @@ func newShellCommandContext(ctx context.Context, command, home, dir string) *exe
 	return cmd
 }
 
+func newShellCommandContext(ctx context.Context, command, home, dir string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, "/bin/bash", "--noprofile", "--norc", "-s")
+	cmd.Stdin = strings.NewReader(command)
+	return configureProcessCommand(cmd, home, dir)
+}
+
 func (s *Server) commandContext(ctx context.Context, req Request) (*exec.Cmd, policy.Decision) {
-	dec := s.guard.Evaluate(req.Command, req.Root)
+	dec := s.guard.Evaluate(executionIntent(req), req.Root)
 	home := filepath.Join(s.cfg.StateDir, "worker-home")
 	dir := s.cfg.WorkspaceDir
 	if req.Workspace != "" {
@@ -251,7 +255,12 @@ func (s *Server) commandContext(ctx context.Context, req Request) (*exec.Cmd, po
 		home = "/root"
 		dir = "/root"
 	}
-	cmd := newShellCommandContext(ctx, req.Command, home, dir)
+	var cmd *exec.Cmd
+	if req.Program != nil {
+		cmd = configureProcessCommand(newProgramCommand(ctx, *req.Program, dir), home, dir)
+	} else {
+		cmd = newShellCommandContext(ctx, req.Command, home, dir)
+	}
 	if req.Root {
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{0}}
 	} else {
@@ -309,7 +318,7 @@ func provisionPrivateHostFD(secret string) (*os.File, error) {
 
 func (s *Server) runContext(parent context.Context, req Request) Response {
 	started := time.Now()
-	if bad := commandInputError(req.Command); bad != nil {
+	if bad := executionInputError(req); bad != nil {
 		bad.DurationMS = time.Since(started).Milliseconds()
 		return *bad
 	}
@@ -416,12 +425,26 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		}
 	}
 	defer release()
-	if blocked := s.beginActionAudit(req, "run", auditMode(req.Root), req.Command, dec.Category); blocked != nil {
+	auditAction, intent := "run", executionIntent(req)
+	if req.Program != nil {
+		auditAction = "run_program"
+	}
+	if blocked := s.beginActionAudit(req, auditAction, auditMode(req.Root), intent, dec.Category); blocked != nil {
 		blocked.DurationMS = time.Since(started).Milliseconds()
 		return *blocked
 	}
 
 	out := newSyncOutputCapture(s)
+	var stderr *syncOutputCapture
+	if req.Program != nil {
+		stderr = newSyncOutputCapture(s)
+		// Keep the existing aggregate command retention budget and frame
+		// preview budget; each stream can be read via its own job_output ID.
+		budget := &syncOutputBudget{max: out.max}
+		out.budget, stderr.budget = budget, budget
+		out.preview = newBoundedOutputCollector(maxSyncOutputBytes / 2)
+		stderr.preview = newBoundedOutputCollector(maxSyncOutputBytes / 2)
+	}
 	var secretFilter *credentialOutputRedactor
 	if secretValue != "" {
 		secretFD, err := provisionPrivateHostFD(secretValue)
@@ -438,6 +461,9 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		cmd.Stdout, cmd.Stderr = secretFilter, secretFilter
 	} else {
 		cmd.Stdout, cmd.Stderr = out, out
+		if stderr != nil {
+			cmd.Stderr = stderr
+		}
 	}
 	var browserGroup *dapCgroup
 	browserGroupFD := -1
@@ -569,7 +595,7 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		errorClass = "canceled"
 	default:
 		if errors.Is(err, exec.ErrWaitDelay) {
-			errorText = "command left background work after the shell exited; completion cannot be proven; use start_job or a managed service"
+			errorText = "command left background work after its process exited; completion cannot be proven; use start_job or a managed service"
 			reasonCode = "unknown_completion"
 			errorClass = "process"
 		} else if lingeringGroup {
@@ -606,7 +632,37 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		TimedOut:   timedOut,
 	}
 	applyOutputResult(&resp, out.preview.Result())
-	if captureErr := out.Finish(&resp, s.cfg.EffectiveRuntime().TextFallbackBytes); captureErr != nil {
+	if req.Program != nil {
+		resp.ProcessStarted = boolPtr(cmd.Process != nil)
+		if cmd.ProcessState == nil {
+			resp.ExitCode = -1
+		} else if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			resp.Signal = int(status.Signal())
+		}
+	}
+	if req.Program != nil && req.ParseJSON {
+		setProgramJSONResult(&resp)
+	}
+	textBudget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	var stderrResponse Response
+	if stderr != nil {
+		stderrResponse.ExitCode = resp.ExitCode
+		applyOutputResult(&stderrResponse, stderr.preview.Result())
+		resp.Stderr = programStream(stderrResponse, nil)
+		// Text-only clients need both recovery IDs if the combined envelope
+		// is too large, even when each stream would individually fit.
+		wire, marshalErr := json.MarshalIndent(resp, "", "  ")
+		if marshalErr != nil || len(wire)+2048 > textBudget {
+			out.forceSpool, stderr.forceSpool = true, true
+		}
+	}
+	captureErr := out.Finish(&resp, textBudget)
+	if stderr != nil {
+		stderrErr := stderr.Finish(&stderrResponse, textBudget)
+		resp.Stderr = programStream(stderrResponse, stderrErr)
+		captureErr = errors.Join(captureErr, stderrErr)
+	}
+	if captureErr != nil {
 		resp.OK = false
 		resp.Status = "output_incomplete"
 		resp.ErrorClass = "data"
@@ -616,8 +672,12 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		}
 		resp.ReasonCode = resp.ErrorCode
 		resp.Error = "command may have run, but its complete output could not be retained: " + captureErr.Error()
+		if req.Program != nil && req.ParseJSON {
+			resp.JSONOutput = nil
+			resp.JSONStatus = "incomplete"
+		}
 	}
-	return s.finishActionAudit(req, "run", auditMode(req.Root), req.Command, dec.Category, started, resp)
+	return s.finishActionAudit(req, auditAction, auditMode(req.Root), intent, dec.Category, started, resp)
 }
 func encodeExecutorResponse(resp Response) []byte {
 	payload, err := json.Marshal(resp)
@@ -677,7 +737,7 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 	// connecting; otherwise the decoder would reject a valid raw-size batch
 	// with a transport error rather than a bounded resource result.
 	if req.Action == "workspace_write" || req.Action == "workspace_apply_edits" ||
-		req.Action == "workspace_read" || req.Action == "workspace_transfer" || req.Action == "workspace_text_search" || req.Action == "service_use" {
+		req.Action == "workspace_read" || req.Action == "workspace_transfer" || req.Action == "workspace_text_search" || req.Action == "service_use" || req.Action == "run_program" || req.Program != nil {
 		wire, err := json.Marshal(req)
 		if err != nil {
 			resp := fileError("invalid_request", "validation", err)
