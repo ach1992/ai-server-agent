@@ -357,3 +357,5 @@ func TestPreActionWriteFailureDoesNotLatchDegraded(t *testing.T) {
 		t.Fatalf("pre-action failure incorrectly latched degraded state: %v", err)
 	}
 }
+
+// Disposable CI incremental scope probe.
