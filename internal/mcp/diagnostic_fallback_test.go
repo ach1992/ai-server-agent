@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -159,5 +160,36 @@ func TestLocalMCPTextFallbackKeepsNativeDiagnosticTail(t *testing.T) {
 	}
 	if len(out) > 4096 {
 		t.Fatal("text fallback exceeded its bound")
+	}
+}
+
+func TestLocalMCPIdentityTextFallback(t *testing.T) {
+	identity := &executor.LocalMCPIdentity{Transport: "unix_http", ServerName: "Telyx"}
+	resp := executor.Response{OK: true, SessionID: "stdio_fixture", LocalMCPIdentity: identity, Output: strings.Repeat("x", 5000)}
+	result, structured, err := responseResultWithLimit(resp, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := result.Content[0].(*mcpsdk.TextContent).Text
+	if len(text) > 4096 || !strings.Contains(text, `local_mcp_transport="unix_http"`) || !strings.Contains(text, `local_mcp_server_name="Telyx"`) ||
+		structured.LocalMCPIdentity == nil || *structured.LocalMCPIdentity != *identity {
+		t.Fatalf("identity lost: %s", text)
+	}
+	inventory := executor.Response{OK: true, Status: "observed"}
+	for i := range 64 {
+		inventory.RuntimeEntries = append(inventory.RuntimeEntries, executor.RuntimeEntry{
+			Kind: "local_mcp", ID: fmt.Sprintf("stdio_%032x", i), Status: "connected",
+			LocalMCPIdentity: &executor.LocalMCPIdentity{Transport: "stdio", ServerName: "fixture" + strings.Repeat("x", 249), ServerNameTruncated: true},
+		})
+	}
+	result, structured, err = responseResultWithLimit(inventory, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text = result.Content[0].(*mcpsdk.TextContent).Text
+	if len(text) > 4096 || !strings.Contains(text, `local_mcp_session="stdio_00000000000000000000000000000000"`) ||
+		!strings.Contains(text, `transport="stdio"`) || !strings.Contains(text, "diagnostic_truncated=true") ||
+		len(structured.RuntimeEntries) != len(inventory.RuntimeEntries) {
+		t.Fatalf("inventory identity or truncation lost: %s", text)
 	}
 }

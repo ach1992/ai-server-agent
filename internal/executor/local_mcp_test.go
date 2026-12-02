@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ach1992/ai-server-agent/internal/localmcp"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -170,11 +172,133 @@ func TestLocalMCPWorkerSessionLifecycle(t *testing.T) {
 	if r := localMCPRequest(t, s, owner, "call", nil, "echo", raw); r.OK || r.Status != "outcome_uncertain" {
 		t.Fatalf("uncertain exchange was reused: %+v", r)
 	}
+	if r := localMCPRequest(t, s, owner, "status", nil, "", nil); !r.OK || r.Status != "outcome_uncertain" || r.LocalMCPIdentity == nil ||
+		r.LocalMCPIdentity.Transport != "stdio" || r.LocalMCPIdentity.ServerName != "local-test-fixture" {
+		t.Fatalf("uncertain session lost identity: %+v", r)
+	}
 	if r := localMCPRequest(t, s, owner, "close", nil, "", nil); !r.OK || r.Status != "closed" {
 		t.Fatalf("close: %+v", r)
 	}
 	if r := localMCPRequest(t, s, owner, "sessions", nil, "", nil); !r.OK || len(r.RuntimeEntries) != 0 {
 		t.Fatalf("session not reclaimed: %+v", r)
+	}
+}
+
+// Exercise actual handshakes on all supported transports, not configured
+// labels. The inventory is owner/workspace scoped and retains no raw target.
+func TestLocalMCPSessionInventoryIdentity(t *testing.T) {
+	s, owner, workspace := testStdioBroker(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := func(name string) http.Handler {
+		server := mcp.NewServer(&mcp.Implementation{Name: name, Version: "1"}, nil)
+		return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	}
+	tcp := httptest.NewServer(handler("tcp-fixture"))
+	defer tcp.Close()
+	dir, err := os.MkdirTemp("", "asa-local-identity-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "private-fixture.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	longName := "uds-fixture token=fixture-name-private " + strings.Repeat("界", 150)
+	unixServer := &http.Server{Handler: handler(longName)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = unixServer.Serve(listener)
+	}()
+	defer func() { _ = unixServer.Close(); <-done }()
+	fixtures := []struct {
+		target          localmcp.Target
+		transport, name string
+	}{
+		{localmcp.Target{Executable: exe, Args: []string{"local-mcp-fixture", "fixture-private-argv"}}, "stdio", "local-test-fixture"},
+		{localmcp.Target{Endpoint: tcp.URL + "?token=fixture-private-query"}, "http", "tcp-fixture"},
+		{localmcp.Target{Endpoint: "http://localhost/mcp", UnixSocket: socket}, "unix_http", longName},
+	}
+	want := map[string]LocalMCPIdentity{}
+	for _, f := range fixtures {
+		opened := localMCPRequest(t, s, owner, "open", &f.target, "", nil)
+		if !opened.OK || opened.LocalMCPIdentity == nil || opened.LocalMCPIdentity.Transport != f.transport {
+			t.Fatalf("open %s: %+v", f.transport, opened)
+		}
+		var initialized mcp.InitializeResult
+		if err := json.Unmarshal(opened.JSONOutput, &initialized); err != nil || initialized.ServerInfo == nil || initialized.ServerInfo.Name != f.name {
+			t.Fatal("original initialize payload changed")
+		}
+		id := *opened.LocalMCPIdentity
+		if f.transport == "unix_http" {
+			if !id.ServerNameTruncated || len(id.ServerName) > 256 || !utf8.ValidString(id.ServerName) ||
+				!strings.HasPrefix(id.ServerName, "uds-fixture token=[REDACTED]") || strings.Contains(id.ServerName, "fixture-name-private") {
+				t.Fatalf("unsafe or unbounded name: %+v", id)
+			}
+		} else if id.ServerName != f.name || id.ServerNameTruncated {
+			t.Fatalf("wrong server name: %+v", id)
+		}
+		want[opened.SessionID] = id
+		selected := owner
+		selected.SessionID = opened.SessionID
+		// Close before the independently owned transports are shut down.
+		defer func() { _ = localMCPRequest(t, s, selected, "close", nil, "", nil) }()
+		status := localMCPRequest(t, s, selected, "status", nil, "", nil)
+		if !status.OK || status.LocalMCPIdentity == nil || *status.LocalMCPIdentity != id {
+			t.Fatalf("status identity changed: %+v", status)
+		}
+		foreign := selected
+		foreign.PrincipalID = "foreign"
+		if r := localMCPRequest(t, s, foreign, "status", nil, "", nil); r.OK || r.LocalMCPIdentity != nil {
+			t.Fatal("foreign status exposed session identity")
+		}
+	}
+	inventory := localMCPRequest(t, s, owner, "sessions", nil, "", nil)
+	if !inventory.OK || len(inventory.RuntimeEntries) != len(want) {
+		t.Fatalf("inventory: %+v", inventory)
+	}
+	for _, entry := range inventory.RuntimeEntries {
+		expected, ok := want[entry.ID]
+		if !ok || entry.LocalMCPIdentity == nil || *entry.LocalMCPIdentity != expected {
+			t.Fatalf("inventory identity mismatch: %+v", entry)
+		}
+	}
+	raw, err := json.Marshal(inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{exe, "fixture-private-argv", tcp.URL, "fixture-private-query", socket, "fixture-name-private"} {
+		if strings.Contains(string(raw), private) {
+			t.Fatal("inventory copied a raw target or credential field")
+		}
+	}
+	foreign := owner
+	foreign.PrincipalID = "foreign"
+	if r := localMCPRequest(t, s, foreign, "sessions", nil, "", nil); !r.OK || len(r.RuntimeEntries) != 0 {
+		t.Fatal("foreign principal inventory exposed sessions")
+	}
+	otherWorkspace := owner
+	otherWorkspace.Workspace = filepath.Join(filepath.Dir(workspace), "other")
+	if err := os.Mkdir(otherWorkspace.Workspace, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if r := localMCPRequest(t, s, otherWorkspace, "sessions", nil, "", nil); !r.OK || len(r.RuntimeEntries) != 0 {
+		t.Fatal("foreign workspace inventory exposed sessions")
+	}
+	for id := range want {
+		selected := owner
+		selected.SessionID = id
+		if r := localMCPRequest(t, s, selected, "close", nil, "", nil); !r.OK {
+			t.Fatalf("close: %+v", r)
+		}
+	}
+	if r := localMCPRequest(t, s, owner, "sessions", nil, "", nil); !r.OK || len(r.RuntimeEntries) != 0 {
+		t.Fatal("closed session identity retained")
 	}
 }
 

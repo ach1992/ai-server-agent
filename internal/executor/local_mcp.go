@@ -40,13 +40,42 @@ type localMCPWorkerReply struct {
 	Status       string
 	Error        string
 	PayloadBytes int64
+	// A bounded descriptive name from the native initialize result, separate
+	// from the lossless (possibly spooled) downstream payload.
+	ServerName          string
+	ServerNameTruncated bool
+}
+
+// LocalMCPIdentity is descriptive session metadata, not an authenticated
+// downstream identity. Never populate it from launch arguments or addresses.
+type LocalMCPIdentity struct {
+	Transport           string `json:"transport"`
+	ServerName          string `json:"server_name,omitempty"`
+	ServerNameTruncated bool   `json:"server_name_truncated,omitempty"`
+}
+
+func localMCPTransport(target *localmcp.Target) string {
+	if target == nil {
+		return ""
+	}
+	switch {
+	case target.Executable != "" && target.Endpoint == "" && target.UnixSocket == "":
+		return "stdio"
+	case target.Executable == "" && target.Endpoint != "" && target.UnixSocket != "":
+		return "unix_http"
+	case target.Executable == "" && target.Endpoint != "":
+		return "http"
+	default:
+		return ""
+	}
 }
 
 type localMCPState struct {
-	gate        chan struct{} // one complete helper exchange at a time
-	initialized bool          // protected by entry.mu
-	uncertain   bool          // protected by entry.mu
-	stderrSeen  int64         // native bytes before broker retention/redaction, protected by entry.mu
+	identity    LocalMCPIdentity // protected by entry.mu
+	gate        chan struct{}    // one complete helper exchange at a time
+	initialized bool             // protected by entry.mu
+	uncertain   bool             // protected by entry.mu
+	stderrSeen  int64            // native bytes before broker retention/redaction, protected by entry.mu
 }
 
 // Reuse the authenticated Executor frame budget for small IPC headers and
@@ -158,7 +187,14 @@ func RunLocalMCPWorker(in io.Reader, out, stderr io.Writer) int {
 				}
 				session, err = localmcp.Open(ctx, *spec.Target, stderr)
 				if err == nil {
-					value = session.InitializeResult()
+					init := session.InitializeResult()
+					value = init
+					if init != nil && init.ServerInfo != nil {
+						// The name is server-declared, not verified. Reuse targeted
+						// diagnostic masking and bound only the presentation.
+						name, omitted := secretoutput.BoundedDiagnosticText(init.ServerInfo.Name, 256)
+						reply.ServerName, reply.ServerNameTruncated = name, omitted > 0
+					}
 				}
 			case "list_tools":
 				if session == nil {
@@ -249,7 +285,8 @@ func (s *Server) localMCPStatus(e *stdioSession) Response {
 	if e.localMCP.uncertain || e.cleanupErr != nil {
 		status = "outcome_uncertain"
 	}
-	return Response{OK: true, Status: status, SessionID: e.id, Running: boolPtr(running), ExitCode: e.exitCode}
+	identity := e.localMCP.identity
+	return Response{OK: true, Status: status, SessionID: e.id, Running: boolPtr(running), ExitCode: e.exitCode, LocalMCPIdentity: &identity}
 }
 
 // The helper's protocol stdout is a separate pipe. The ordinary broker event
@@ -318,7 +355,7 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 		for _, e := range s.sessions.sessions {
 			if e.kind == "local_mcp" && e.ownerID == req.PrincipalID && e.ownerClass == req.PrincipalClass && e.workspace == cwd {
 				state := s.localMCPStatus(e)
-				result.RuntimeEntries = append(result.RuntimeEntries, RuntimeEntry{Kind: "local_mcp", ID: e.id, Workspace: cwd, Status: state.Status})
+				result.RuntimeEntries = append(result.RuntimeEntries, RuntimeEntry{Kind: "local_mcp", ID: e.id, Workspace: cwd, Status: state.Status, LocalMCPIdentity: state.LocalMCPIdentity})
 			}
 		}
 		return result
@@ -422,6 +459,9 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 	if spec.Operation == "open" && resp.OK {
 		e.mu.Lock()
 		e.localMCP.initialized = true
+		if resp.LocalMCPIdentity != nil {
+			e.localMCP.identity = *resp.LocalMCPIdentity
+		}
 		e.mu.Unlock()
 		resp.Status = "connected"
 		resp.Running = boolPtr(true)
@@ -532,6 +572,13 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 		return r
 	}
 	r := Response{OK: reply.Status == "completed", Status: reply.Status, SessionID: e.id, Error: reply.Error}
+	if request.Spec.Operation == "open" && r.OK {
+		r.LocalMCPIdentity = &LocalMCPIdentity{
+			Transport:           localMCPTransport(request.Spec.Target),
+			ServerName:          reply.ServerName,
+			ServerNameTruncated: reply.ServerNameTruncated,
+		}
+	}
 	switch reply.Status {
 	case "completed":
 	case "tool_error":

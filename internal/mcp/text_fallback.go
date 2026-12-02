@@ -156,6 +156,26 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 			add(" audit_recovery=inspect_audit_and_operation_status")
 		}
 	}
+	// Keep owner-visible Local MCP identity useful even when stderr or an
+	// inventory exceeds the ordinary serialized text budget. Do not displace
+	// earlier error/recovery metadata or truncate an entry into an ambiguous ID.
+	if id := resp.LocalMCPIdentity; id != nil {
+		addQuoted("local_mcp_transport", id.Transport, 32)
+		if id.ServerName != "" {
+			addQuoted("local_mcp_server_name", id.ServerName, 256)
+		}
+		if id.ServerNameTruncated {
+			add(" local_mcp_server_name_truncated=true")
+		}
+	}
+	for _, entry := range resp.RuntimeEntries {
+		if entry.Kind != "local_mcp" || entry.LocalMCPIdentity == nil {
+			continue
+		}
+		id := entry.LocalMCPIdentity
+		add(fmt.Sprintf("\nlocal_mcp_session=%q status=%q transport=%q server_name=%q server_name_truncated=%t",
+			entry.ID, entry.Status, id.Transport, id.ServerName, id.ServerNameTruncated))
+	}
 	if shortened {
 		b.WriteString(truncatedMarker)
 	}

@@ -463,6 +463,9 @@ func (s *Server) startProcessSessionWithOptions(req Request, kind, workspace, bi
 	}
 	if kind == "local_mcp" {
 		entry.localMCP = &localMCPState{gate: make(chan struct{}, 1)}
+		if req.LocalMCP != nil {
+			entry.localMCP.identity.Transport = localMCPTransport(req.LocalMCP.Target)
+		}
 	}
 	if kind == "browser" {
 		// Attach before broker reservation, process spawn, and completion

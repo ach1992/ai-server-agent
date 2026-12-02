@@ -148,6 +148,7 @@ type Response struct {
 	JobID               string                     `json:"job_id,omitempty"`
 	JobStream           string                     `json:"job_stream,omitempty"`
 	RuntimeEntries      []RuntimeEntry             `json:"runtime_entries,omitempty"`
+	LocalMCPIdentity    *LocalMCPIdentity          `json:"local_mcp_identity,omitempty"`
 	RuntimeCapacity     *RuntimeCapacity           `json:"runtime_capacity,omitempty"`
 	BrowserAdmission    *BrowserAdmissionSnapshot  `json:"browser_admission,omitempty"`
 	SessionID           string                     `json:"session_id,omitempty"`

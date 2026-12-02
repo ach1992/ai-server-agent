@@ -230,9 +230,17 @@ sudo install -m 0755 "$scratch/local-mcp.test" "$fixture/local-mcp.test"
 mcp_call local_mcp "$(jq -cn --arg w "$fixture" '{operation:"open",workspace:$w,target:{executable:($w+"/local-mcp.test"),args:["local-mcp-fixture"]}}')"
 check_ok 'Installed Local MCP open'
 local_session="$(jq -er '.result.structuredContent.session_id' "$scratch/response")"
+jq -e '.result.structuredContent.local_mcp_identity=={transport:"stdio",server_name:"local-test-fixture"}' "$scratch/response" >/dev/null || fail 'Installed Local MCP open identity missing'
 local_call(){
   mcp_call local_mcp "$(jq -cn --arg w "$fixture" --arg s "$local_session" --arg op "$1" --arg tool "$2" '{workspace:$w,session_id:$s,operation:$op} + (if $tool=="" then {} else {tool:$tool,arguments:{}} end)')"
 }
+local_call status ""
+check_ok 'Installed Local MCP status'
+jq -e '.result.structuredContent.local_mcp_identity=={transport:"stdio",server_name:"local-test-fixture"}' "$scratch/response" >/dev/null || fail 'Installed Local MCP status identity missing'
+mcp_call local_mcp "$(jq -cn --arg w "$fixture" '{operation:"sessions",workspace:$w}')"
+check_ok 'Installed Local MCP inventory'
+jq -e --arg s "$local_session" '.result.structuredContent.runtime_entries | any(.id==$s and .local_mcp_identity=={transport:"stdio",server_name:"local-test-fixture"})' "$scratch/response" >/dev/null || fail 'Installed Local MCP inventory identity missing'
+echo 'INSTALLED_LOCAL_MCP_SESSION_IDENTITY_PASS'
 local_call list_tools ""
 check_ok 'Installed Local MCP discovery'
 jq -e '.result.structuredContent.json_output.tools | any(.name=="identity")' "$scratch/response" >/dev/null || fail 'Live catalog missing identity'
