@@ -266,7 +266,11 @@ git -C "$graph_repo" config user.email scope-test@example.invalid
   GO111MODULE=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off go run "$ROOT/scripts/ci-go-test-scope.go" --inventory |
     awk '$1=="internal/browser" { printf "func %s() { middle() }\n", $2 }'
 } > "$graph_repo/internal/browser/hosted_test.go"
-printf 'package browser\nfunc middle() { leaf() }\n' > "$graph_repo/internal/browser/middle_test.go"
+# The root refers to a test-defined type, but not its method name.
+# Include its method set so implicit interface dispatch in product code
+# cannot hide a transitive dependency in a different test file.
+printf 'package browser\ntype fixture struct{}\nfunc middle() { _ = fixture{} }\n' > "$graph_repo/internal/browser/middle_test.go"
+printf 'package browser\nfunc (fixture) Run() { leaf() }\n' > "$graph_repo/internal/browser/method_test.go"
 printf 'package browser\nfunc leaf() { _ = 1 }\n' > "$graph_repo/internal/browser/leaf_test.go"
 printf 'package browser\nfunc TestOrdinary() { _ = 1 }\n' > "$graph_repo/internal/browser/ordinary_test.go"
 git -C "$graph_repo" add .
@@ -284,7 +288,7 @@ grep -qx 'browser_flow_changed=true' <<< "$graph_output"
 grep -qx 'root_trust_security_changed=false' <<< "$graph_output"
 leaf_head="$(git -C "$graph_repo" rev-parse HEAD)"
 git -C "$graph_repo" rm -q internal/browser/leaf_test.go
-sed -i 's/leaf()/_ = 2/' "$graph_repo/internal/browser/middle_test.go"
+sed -i 's/leaf()/_ = 2/' "$graph_repo/internal/browser/method_test.go"
 git -C "$graph_repo" commit -qam removed-leaf
 graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$leaf_head" HEAD)"
 grep -qx 'browser_flow_changed=true' <<< "$graph_output"

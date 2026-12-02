@@ -98,12 +98,37 @@ func sources(ref, dir string) (map[string][]byte, error) {
 	return out, nil
 }
 
+func receiverName(expr ast.Expr) string {
+	switch v := expr.(type) {
+	case *ast.Ident:
+		return v.Name
+	case *ast.StarExpr:
+		return receiverName(v.X)
+	case *ast.IndexExpr:
+		return receiverName(v.X)
+	case *ast.IndexListExpr:
+		return receiverName(v.X)
+	case *ast.ParenExpr:
+		return receiverName(v.X)
+	}
+	return ""
+}
+
 func buildIndex(files map[string][]byte) (index, error) {
 	idx := index{names: map[string][]*declaration{}}
 	for p, data := range files {
-		f, err := parser.ParseFile(token.NewFileSet(), p, data, parser.SkipObjectResolution)
+		f, err := parser.ParseFile(token.NewFileSet(), p, data, parser.SkipObjectResolution|parser.ParseComments)
 		if err != nil {
 			return idx, err
+		}
+		// Nonstandard linkage/embedding directives can create dependencies
+		// outside this source graph. Do not assert a narrow fixture plan.
+		for _, group := range f.Comments {
+			for _, comment := range group.List {
+				if strings.HasPrefix(comment.Text, "//go:") && !strings.HasPrefix(comment.Text, "//go:build ") {
+					return idx, fmt.Errorf("unresolved compiler directive in %s", p)
+				}
+			}
 		}
 		for _, d := range f.Decls {
 			n := &declaration{p, d}
@@ -113,6 +138,18 @@ func buildIndex(files map[string][]byte) (index, error) {
 			switch d := d.(type) {
 			case *ast.FuncDecl:
 				add(d.Name.Name)
+				if d.Recv != nil {
+					if len(d.Recv.List) != 1 {
+						return idx, fmt.Errorf("unresolved receiver in %s", p)
+					}
+					receiver := receiverName(d.Recv.List[0].Type)
+					if receiver == "" {
+						return idx, fmt.Errorf("unresolved receiver in %s", p)
+					}
+					// A test-defined type may implement an interface whose
+					// methods are invoked by product code, not a test.
+					add(receiver)
+				}
 				if d.Recv == nil && (d.Name.Name == "init" || d.Name.Name == "TestMain") {
 					idx.globals = append(idx.globals, n)
 				}
