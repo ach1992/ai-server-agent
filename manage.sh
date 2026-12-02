@@ -2771,7 +2771,7 @@ menu(){
   while true; do
     header
     ui_section 'Connection and status'
-    ui_option 1 'Status and health'
+    ui_option 1 'View status and health'
     ui_option 2 'ChatGPT / MCP client setup'
     ui_option 3 'Connection / TLS setup'
     ui_option 4 'Renew Cloudflare certificate' caution
