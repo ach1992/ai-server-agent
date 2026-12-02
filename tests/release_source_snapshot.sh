@@ -54,3 +54,6 @@ tar -xOzf "$archive" ai-server-agent_0.0.2_linux_amd64/README.md | grep -Fxq 'di
 echo 'Release source snapshot: exact clean source, ignored-file exclusion and dirty identity PASS'
 
 printf "TEMPORARY_SNAPSHOT_PROBE_EXECUTED\n"
+
+printf "INTENTIONAL_SNAPSHOT_FAILURE\n" >&2
+exit 23
