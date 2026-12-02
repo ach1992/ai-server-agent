@@ -64,7 +64,7 @@ func TestSameCommandHasStableKeyedFingerprint(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	logger := New(path)
 	for i := 0; i < 2; i++ {
-		if err := logger.Write(Entry{Phase: "start", Action: "run", Command: "printf stable"}); err != nil {
+		if err := logger.Write(Entry{Phase: "start", Action: "run", Command: "printf stable-probe"}); err != nil {
 			t.Fatal(err)
 		}
 	}
