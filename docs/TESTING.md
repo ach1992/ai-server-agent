@@ -127,13 +127,14 @@ acceptance suites after every edit:
 | Ordinary Go test | Owning package; opt-in hosted fixtures additionally select their real acceptance gate. |
 | Go source | Affected package and consumers; binary/native checks when the Agent binary is affected. |
 | SQL, LSP, Terminal, transfer or Browser code | Relevant real worker, gopls, tmux, Landlock or Chromium proof; shared runtime changes select affected paths together. |
+| Ordinary Go comment-only edits (same regular file, identical native token stream, formatted source) | No product tests or builds. The preinstalled Go lexical scanner proves the change; directives, block comments, raw-source-dependent files and unproved changes retain normal scope. |
 | Literal existing manager menu labels only (number, intent, file mode and all other lines unchanged) | Shell syntax and focused terminal presentation; no binary build or installed/security suites. |
 | Installer, manager, updater, release builder | Relevant platform, installed lifecycle, credential, operator, transaction or Stable trust proofs. |
 | Automation implementation | Classifier/reuse/Go planner validation and affected CI contracts. Workflow or routing changes receive the conservative full plan. |
 | Unknown executable/data input | Conservative validation; a new file is not exempt merely because it is under docs. |
 
 The protected `test` job requires success from every selected core, Go and
-Browser acceptance job. Irrelevant protected jobs, including the three
+Browser acceptance job. Classification failure overrides any evidence-reuse output, even if the failure occurs after that output was written. Irrelevant protected jobs, including the three
 literal Debian check names, skip before a runner is allocated. Each classifier, exact-tree reuse and Go-package planner test runs only when its automation changes, not on ordinary commits. Manual Python fixtures and optional resource JSON receive syntax/metadata checks; actual provisioned adapter acceptance remains host-specific.
 
 The dedicated release marker is `scripts/release-candidate-version.txt`.
@@ -368,6 +369,12 @@ confirmed credential cleanup, the **protected updater** must still reject the
 actual published immutable `v0.1.14` release installer because that version
 predates the new privileged helper and systemd startup trust contract, while
 preserving the active binary, config, credential/identity state and services.
+The disposable runner downloads the actual immutable release metadata and
+installer once using its read-only Actions token and verifies the asset digest.
+Both installed rollback scenarios replay those exact verified bytes through a
+fixture-local transport seam, with the real updater's trust and state checks
+unchanged. This avoids unauthenticated API quota failures and does not claim
+that the live production download path was tested by the replay.
 The historical source-built `v0.1.14` binary remains a separate fixture for
 credential and configuration compatibility testing; it is neither a published
 release artifact nor proof that a legacy Stable downgrade is supported.
@@ -465,7 +472,7 @@ bash scripts/dev-check.sh --base origin/main --head HEAD
 bash scripts/dev-check.sh --base origin/main --head HEAD --plan
 ```
 
-Use the actual integration base for stacked/alternate-target work. The helper validates the committed base-to-head range, runs the safe local Go/shell checks selected by `scripts/ci-change-scope.sh`, and prints the remaining CI/dedicated-environment obligations. When the host has no C compiler, it runs ordinary Go tests locally and leaves race detection explicitly to CI rather than forcing a host-wide compiler install for the fast path. During active editing, keep using the narrowest discriminating test first. For a deliberately full local sweep, use:
+Use the actual integration base for stacked/alternate-target work. The helper runs safe local checks from the shared classifier and reports remaining CI obligations. Execution targets the checked-out HEAD; a dirty worktree includes its actual tracked and untracked changes using conservative path scope and is not exact-commit evidence. Use `--plan` for arbitrary committed ranges. When the host has no C compiler, it runs ordinary Go tests locally and leaves race detection explicitly to CI rather than forcing a host-wide compiler install for the fast path. During active editing, keep using the narrowest discriminating test first. For a deliberately full local sweep, use:
 
 ```bash
 test -z "$(gofmt -l .)"

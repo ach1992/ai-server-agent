@@ -13,12 +13,12 @@ TAG="v$VERSION"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Both release packaging and the isolated security fixture use this renderer.
 render_installer(){
-  local output="$1"
+  local output="$1" input="${2:-$ROOT/install.sh}"
   {
     printf '#!/usr/bin/env bash\n'
     printf 'export AI_SERVER_AGENT_VERSION=%q\n' "$TAG"
     printf 'export AI_SERVER_AGENT_REF=%q\n' "$TAG"
-    tail -n +2 "$ROOT/install.sh"
+    tail -n +2 "$input"
   } > "$output"
   chmod 0755 "$output"
 }
@@ -32,25 +32,31 @@ fi
 SOURCE_REVISION=""
 if [ "$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)" = "$ROOT" ]; then
   SOURCE_REVISION="$(git -C "$ROOT" rev-parse HEAD)"
-  if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=all -- . ':(exclude)dist/' )" ]; then
+  worktree_status="$(git -C "$ROOT" status --porcelain --untracked-files=all -- . ':(exclude)dist/')"
+  if [ -n "$worktree_status" ]; then
     SOURCE_REVISION="${SOURCE_REVISION}-dirty"
   fi
 fi
-DEV_VERSION="$(sed -n 's/.*const version = "\([0-9][0-9.]*-dev\)".*/\1/p' "$ROOT/internal/mcp/server.go" | head -n1)"
 DIST="$ROOT/dist"
-ARCH_FILE="$ROOT/scripts/release-arches.txt"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+SRC="$TMP/src"
+mkdir -p "$SRC"
+if [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+  git -C "$ROOT" archive "$SOURCE_REVISION" | tar -C "$SRC" -xf -
+else
+  # Explicit local/dirty/source-tarball builds remain supported. They
+  # cannot claim a clean exact Git revision.
+  tar -C "$ROOT" --exclude='./.git' --exclude='./dist' -cf - . | tar -C "$SRC" -xf -
+fi
+DEV_VERSION="$(sed -n 's/.*const version = "\([0-9][0-9.]*-dev\)".*/\1/p' "$SRC/internal/mcp/server.go" | head -n1)"
+ARCH_FILE="$SRC/scripts/release-arches.txt"
 mapfile -t RELEASE_ARCHES < <(grep -Ev '^[[:space:]]*(#|$)' "$ARCH_FILE")
 [ "${#RELEASE_ARCHES[@]}" -gt 0 ] || { echo "release architecture list is empty: $ARCH_FILE" >&2; exit 1; }
 for arch in "${RELEASE_ARCHES[@]}"; do
   [[ "$arch" =~ ^[a-z0-9]+$ ]] || { echo "invalid release architecture: $arch" >&2; exit 1; }
 done
 [ "$(printf '%s\n' "${RELEASE_ARCHES[@]}" | sort -u | wc -l)" -eq "${#RELEASE_ARCHES[@]}" ] || { echo "duplicate release architecture" >&2; exit 1; }
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-SRC="$TMP/src"
-mkdir -p "$SRC"
-
-tar -C "$ROOT" --exclude='./.git' --exclude='./dist' -cf - . | tar -C "$SRC" -xf -
 [ -n "$DEV_VERSION" ] || { echo "release development version marker not found" >&2; exit 1; }
 grep -qF "const version = \"$DEV_VERSION\"" "$SRC/internal/mcp/server.go" || { echo "release development version marker '$DEV_VERSION' not found" >&2; exit 1; }
 sed -i "s/const version = \"$DEV_VERSION\"/const version = \"$VERSION\"/" "$SRC/internal/mcp/server.go"
@@ -65,12 +71,12 @@ for ARCH in "${RELEASE_ARCHES[@]}"; do
     cd "$SRC"
     CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w -X github.com/ach1992/ai-server-agent/internal/mcp.buildRevision=$SOURCE_REVISION" -o "$OUT/ai-server-agent" ./cmd/ai-server-agent
   )
-  cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/manage.sh" "$ROOT/update.sh" "$ROOT/uninstall.sh" "$ROOT/ensure-lifecycle-lock.sh" "$OUT/"
+  cp "$SRC/README.md" "$SRC/LICENSE" "$SRC/manage.sh" "$SRC/update.sh" "$SRC/uninstall.sh" "$SRC/ensure-lifecycle-lock.sh" "$OUT/"
   tar -C "$DIST" -czf "$DIST/ai-server-agent_${VERSION}_linux_${ARCH}.tar.gz" "$(basename "$OUT")"
   rm -rf "$OUT"
 done
 
-render_installer "$DIST/install.sh"
+render_installer "$DIST/install.sh" "$SRC/install.sh"
 
 (
   cd "$DIST"

@@ -12,7 +12,8 @@ sudo test -x "$TRUSTED_SOURCE_BINARY"
 sudo test ! -e "$TRUSTED_OLD_BINARY"
 sudo test ! -e /etc/ai-server-agent/config.json
 SCRATCH="$(mktemp -d)"
-trap 'sudo rm -f -- "$TRUSTED_OLD_BINARY"; rm -rf -- "$SCRATCH"; unset direct_token gateway_token secondary_token' EXIT
+release_fixture=""
+trap 'if [ -n "$release_fixture" ]; then sudo rm -rf -- "$release_fixture"; fi; sudo rm -f -- "$TRUSTED_OLD_BINARY"; rm -rf -- "$SCRATCH"; unset direct_token gateway_token secondary_token' EXIT
 baseline="${ASA_CREDENTIAL_BASELINE_DIR:-$SCRATCH}"
 if [ -z "${ASA_CREDENTIAL_BASELINE_DIR:-}" ]; then
   bash tests/credential_baseline.sh "$baseline"
@@ -20,6 +21,41 @@ fi
 test -x "$baseline/old-agent"
 sudo install -o root -g root -m 0755 "$baseline/old-agent" "$TRUSTED_OLD_BINARY"
 sudo cmp -s "$baseline/old-agent" "$TRUSTED_OLD_BINARY"
+# Preserve the real published installer and digest; avoid repeated live
+# unauthenticated API/CDN calls during stateful systemd scenarios.
+if [ ! -f "$baseline/historical-release.json" ] || [ ! -f "$baseline/install.sh" ]; then
+  bash tests/credential_baseline.sh --published-installer "$baseline"
+fi
+release_fixture="$(sudo mktemp -d /run/asa-historical-release.XXXXXXXX)"
+sudo install -d -o root -g root -m 0755 "$release_fixture/bin"
+sudo install -o root -g root -m 0600 "$baseline/historical-release.json" "$release_fixture/release.json"
+sudo install -o root -g root -m 0600 "$baseline/install.sh" "$release_fixture/install.sh"
+# A root-only, fixture-local transport seam. The real updater still must
+# authenticate the metadata and digest, reject the historical trust
+# marker, and preserve the live installed identity and services.
+sudo tee "$release_fixture/bin/curl" >/dev/null <<'CURL'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+fixture="$(dirname "$(dirname "$0")")"
+url='' output=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) output="$2"; shift 2 ;;
+    -H|--retry|--retry-delay|--retry-max-time|--connect-timeout|--max-time|--proto) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+[ -n "$output" ] || exit 2
+case "$url" in
+  https://api.github.com/repos/ach1992/ai-server-agent/releases/tags/v0.1.14)
+    cp -- "$fixture/release.json" "$output" ;;
+  https://github.com/ach1992/ai-server-agent/releases/download/v0.1.14/install.sh)
+    cp -- "$fixture/install.sh" "$output" ;;
+  *) echo "Unexpected historical fixture request: $url" >&2; exit 2 ;;
+esac
+CURL
+sudo chmod 0755 "$release_fixture/bin/curl"
 # systemd restart returning does not prove that the old/new HTTP listener
 # has rebound its port yet. Wait for a real healthy listener, but never treat
 # an unresponsive or crashing service as successful authentication.
@@ -87,7 +123,7 @@ assert_bootstrap_rejected_preserving_install(){
 assert_protected_update_refused(){
   local before_binary before_config before_store before_identity
   before_binary="$(binary_digest)"; before_config="$(config_digest)"; before_store="$(store_digest)"; before_identity="$(identity_digest)"
-  if sudo env AI_SERVER_AGENT_UPDATE_CHANNEL=stable AI_SERVER_AGENT_VERSION=v0.1.14 \
+  if sudo env PATH="$release_fixture/bin:/usr/sbin:/usr/bin:/sbin:/bin" AI_SERVER_AGENT_UPDATE_CHANNEL=stable AI_SERVER_AGENT_VERSION=v0.1.14 \
       bash "$ROOT/update.sh" > "$SCRATCH/update-refused.log" 2>&1; then
     echo 'UNSAFE_PROTECTED_UPDATER_ACCEPTED' >&2; exit 1
   fi

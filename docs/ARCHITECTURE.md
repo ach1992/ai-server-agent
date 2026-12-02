@@ -311,6 +311,9 @@ Source updates resolve the selected source ref to a commit SHA and remain a sepa
 
 ## 8. Release provenance
 
+Clean Git builds stage the committed tree with `git archive`, excluding ignored/untracked local files; binaries, release helpers and installer come from that same staged source. Explicit dirty/local builds retain their distinct provenance. Publication requires the latest complete successful exact-main push CI and Security runs (a newer failed or pending attempt cannot be hidden by filtering only successful runs).
+
+
 Release publication is manual-dispatch and exact-SHA based. The workflow requires:
 
 - an exact validated `main` SHA;

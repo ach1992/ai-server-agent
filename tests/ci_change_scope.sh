@@ -59,7 +59,7 @@ check 'runtime_changed=true browser_flow_changed=true stable_provenance_changed=
 check 'runtime_changed=false core_changed=false automation_changed=true go_changed=false scope_checks=true reuse_checks=false package_plan_checks=false' tests/ci_change_scope.sh scripts/dev-check.sh
 check 'runtime_changed=false automation_changed=true scope_checks=false reuse_checks=true package_plan_checks=false' tests/ci_pr_validation_reuse.sh
 check 'runtime_changed=false automation_changed=true scope_checks=false reuse_checks=false package_plan_checks=true' scripts/ci-go-packages.py
-check 'runtime_changed=false automation_changed=true scope_checks=false reuse_checks=false package_plan_checks=false' scripts/dev-check.sh
+check 'runtime_changed=false automation_changed=true scope_checks=true reuse_checks=false package_plan_checks=false' scripts/dev-check.sh
 check 'resource_manifest_changed=true go_changed=true go_targets=test:internal/systemexec binary_changed=false browser_flow_changed=false lsp_changed=false root_trust_security_changed=false' resources/optional-adapters/profiles/linux-amd64/rust-lsp.json
 check 'fixture_changed=true go_changed=false root_trust_security_changed=false' tests/integrated_data_path.py
 check 'runtime_changed=true automation_changed=true go_changed=true go_targets=all lsp_changed=true browser_flow_changed=true platform_changed=true arm64_lifecycle_changed=true cloudflare_security_changed=true root_trust_security_changed=true stable_provenance_changed=true stable_update_trust_changed=true' scripts/ci-change-scope.sh
@@ -69,6 +69,7 @@ done
 
 # Scope independence: each bounded fixture selects its own evidence.
 check 'go_targets=test:internal/browser browser_flow_changed=false core_changed=false' internal/browser/browser_test.go
+check 'go_targets=test:internal/mcp lsp_changed=true sql_changed=true browser_flow_changed=false core_changed=false' internal/mcp/server_test.go
 check 'go_targets=test:internal/browser browser_flow_changed=true' internal/browser/session_runner_test.go
 check 'root_workspace_changed=true root_install_changed=false root_runtime_changed=false installed_acceptance=false' internal/executor/workspace_root_acceptance_test.go
 check 'root_probe_changed=true root_install_changed=false root_execution_changed=false installed_go_changed=true installed_runtime_changed=false installed_profile_changed=false credential_changed=false' internal/executor/environment_version.go
@@ -83,7 +84,9 @@ check 'root_runtime_changed=true root_install_changed=false root_workspace_chang
 check 'cloudflare_guidance_changed=true cloudflare_pagination_changed=false cloudflare_security_changed=false root_trust_security_changed=false' tests/cloudflare_conflict_guidance.sh
 check 'cloudflare_pagination_changed=true cloudflare_guidance_changed=false cloudflare_security_changed=false root_trust_security_changed=false' tests/cloudflare_rulesets_pagination.sh
 check 'stable_bootstrap_changed=true stable_installer_changed=false release_artifact_changed=false' tests/stable_bootstrap.sh
-check 'stable_bootstrap_changed=false stable_installer_changed=true release_artifact_changed=true' scripts/build-release.sh
+check 'stable_bootstrap_changed=false stable_installer_changed=true release_artifact_changed=true release_source_checks=true' scripts/build-release.sh
+check 'runtime_changed=false automation_changed=true release_source_checks=true release_artifact_changed=false core_changed=false' tests/release_source_snapshot.sh
+check 'runtime_changed=false automation_changed=true reuse_checks=true core_changed=false' scripts/ci-latest-main-run.sh
 check 'go_changed=true go_targets=all automation_changed=false stable_provenance_changed=false cloudflare_security_changed=false installed_runtime_changed=true' go.mod
 check 'go_targets=all automation_changed=false' unknown-runtime.file
 check 'go_targets=source:internal/executor installed_runtime_changed=true installed_profile_changed=false installed_console_changed=false credential_changed=false' internal/executor/job_capacity.go
@@ -176,5 +179,93 @@ git -C "$range_tmp" update-index --chmod=+x manage.sh
 git -C "$range_tmp" commit -qm manager-mode
 range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$manager_base" HEAD)"
 grep -Fxq 'root_install_changed=true' <<<"$range_output"
+
+# Prove comment-only exemption with real committed blobs, not paths or
+# textual diff guesses. The ordinary Go compiler token stream (including
+# inserted semicolons) must remain identical.
+mkdir -p "$range_tmp/internal/audit"
+go_file="$range_tmp/internal/audit/comment_probe.go"
+cat > "$go_file" <<'GO'
+package audit
+
+// Initial documentation.
+func sample() string {
+	return "value" // inline note
+}
+GO
+gofmt -w "$go_file"
+git -C "$range_tmp" add internal/audit/comment_probe.go
+git -C "$range_tmp" commit -qm go-comment-base
+go_base="$(git -C "$range_tmp" rev-parse HEAD)"
+sed -i 's/Initial documentation./Updated documentation./;s/inline note/updated inline note/' "$go_file"
+git -C "$range_tmp" commit -qam ordinary-comments
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$go_base" HEAD)"
+! grep -q '=true$' <<<"$range_output"
+go_comment_head="$(git -C "$range_tmp" rev-parse HEAD)"
+# A changed string on a line containing a comment is not a prose change.
+sed -i 's/"value"/"changed"/' "$go_file"
+git -C "$range_tmp" commit -qam go-value-change
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$go_comment_head" HEAD)"
+grep -qx 'binary_changed=true' <<<"$range_output"
+grep -qx 'go_targets=source:internal/audit' <<<"$range_output"
+# Special comments affect compilation or tool behavior.
+git -C "$range_tmp" checkout -q --detach "$go_comment_head"
+sed -i '1i//go:build arm64\n' "$go_file"
+git -C "$range_tmp" commit -qam go-build-directive
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$go_comment_head" HEAD)"
+grep -qx 'go_changed=true' <<<"$range_output"
+git -C "$range_tmp" checkout -q --detach "$go_comment_head"
+sed -i '1i// +build arm64\n' "$go_file"
+git -C "$range_tmp" commit -qam legacy-build-directive
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$go_comment_head" HEAD)"
+grep -qx 'go_changed=true' <<<"$range_output"
+git -C "$range_tmp" checkout -q --detach "$go_comment_head"
+sed -i '1i//line alternate.go:100' "$go_file"
+git -C "$range_tmp" commit -qam line-directive
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$go_comment_head" HEAD)"
+grep -qx 'go_changed=true' <<<"$range_output"
+git -C "$range_tmp" checkout -q --detach "$go_comment_head"
+cat > "$go_file" <<'GO'
+package audit
+
+var raw = `
+// This is a string, not a comment.
+`
+GO
+git -C "$range_tmp" commit -qam raw-string-base
+raw_base="$(git -C "$range_tmp" rev-parse HEAD)"
+sed -i 's/This is a string/Changed runtime value/' "$go_file"
+git -C "$range_tmp" commit -qam raw-string-change
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$raw_base" HEAD)"
+grep -qx 'go_changed=true' <<<"$range_output"
+# A source-mode change must not inherit the ordinary-comment proof.
+git -C "$range_tmp" checkout -q --detach "$go_comment_head"
+git -C "$range_tmp" update-index --chmod=+x internal/audit/comment_probe.go
+git -C "$range_tmp" commit -qm go-mode-change
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$go_comment_head" HEAD)"
+grep -qx 'go_changed=true' <<<"$range_output"
+
+# The local validator must not report no runtime checks if uncommitted
+# work exists. A tiny isolated operator fixture proves actual execution.
+local_repo="$range_tmp/local-check"
+mkdir -p "$local_repo/scripts" "$local_repo/tests"
+cp "$ROOT/scripts/dev-check.sh" "$ROOT/scripts/ci-change-scope.sh" "$local_repo/scripts/"
+git -C "$local_repo" init -q
+git -C "$local_repo" config user.name scope-test
+git -C "$local_repo" config user.email scope-test@example.invalid
+git -C "$local_repo" add scripts
+git -C "$local_repo" commit -qm local-base
+local_base="$(git -C "$local_repo" rev-parse HEAD)"
+printf 'README\n' > "$local_repo/README.md"
+git -C "$local_repo" add README.md
+git -C "$local_repo" commit -qm docs
+printf '#!/usr/bin/env bash\necho DIRTY_PRESENTATION_WITNESS\n' > "$local_repo/tests/operator_presentation.sh"
+local_output="$(cd "$local_repo" && bash scripts/dev-check.sh --base "$local_base" --head HEAD)"
+grep -Fxq 'operator_presentation_changed=true' <<< "$local_output"
+grep -Fxq 'DIRTY_PRESENTATION_WITNESS' <<< "$local_output"
+if (cd "$local_repo" && bash scripts/dev-check.sh --base "$local_base" --head "$local_base"); then
+  echo 'Local validation accepted a non-checked-out target' >&2; exit 1
+fi
+(cd "$local_repo" && bash scripts/dev-check.sh --base "$local_base" --head "$local_base" --plan >/dev/null)
 
 echo 'CI change-scope tests passed'

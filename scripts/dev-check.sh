@@ -60,7 +60,27 @@ fi
 git rev-parse --verify "$BASE^{commit}" >/dev/null
 git rev-parse --verify "$HEAD_REF^{commit}" >/dev/null
 
+if [ "$PLAN_ONLY" = false ] &&
+   [ "$(git rev-parse "$HEAD_REF^{commit}")" != "$(git rev-parse HEAD)" ]; then
+  echo 'Local execution uses the checked-out worktree. Check out --head first, or use --plan for an arbitrary commit.' >&2
+  exit 2
+fi
 scope="$(bash "$SCOPE" --range "$BASE" "$HEAD_REF")"
+if [ "$PLAN_ONLY" = false ] && [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+  inventory="$(mktemp)"
+  trap 'rm -f -- "$inventory"' EXIT
+  git diff --no-renames --name-only -z "$BASE" -- . > "$inventory"
+  git ls-files --others --exclude-standard -z >> "$inventory"
+  mapfile -d '' -t paths < "$inventory"
+  rm -f -- "$inventory"
+  trap - EXIT
+  if [ "${#paths[@]}" -gt 0 ]; then
+    scope="$(bash "$SCOPE" --files "${paths[@]}")"
+  else
+    scope="$(bash "$SCOPE" --range "$BASE" "$BASE")"
+  fi
+  echo 'Local validation includes the actual dirty worktree; it is not exact-commit evidence.' >&2
+fi
 printf '%s\n' "$scope"
 
 flag(){
@@ -97,6 +117,7 @@ if [ "$(flag automation_changed)" = true ]; then
   if [ "$(flag package_plan_checks)" = true ]; then
     python3 -B -m unittest discover -s tests -p 'test_ci_go_packages.py'
   fi
+  if [ "$(flag release_source_checks)" = true ]; then bash tests/release_source_snapshot.sh; fi
 fi
 
 if [ "$(flag go_changed)" = true ]; then

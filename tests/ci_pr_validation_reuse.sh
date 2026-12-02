@@ -310,6 +310,16 @@ grep -qF 'reuse_validated_pr: ${{ steps.reuse.outputs.reuse_validated_pr }}' "$R
 grep -qF "needs.change-scope.outputs.reuse_validated_pr != 'true'" "$ROOT/.github/workflows/ci.yml"
 grep -qF "needs.change-scope.outputs.reuse_validated_pr != 'true'" "$ROOT/.github/workflows/security.yml"
 grep -qF "needs.change-scope.outputs.reuse_validated_pr == 'true'" "$ROOT/.github/workflows/ci.yml"
+# Failure must dominate reuse for every required check (including the
+# aggregate). A classifier can emit outputs before a post-action fails.
+for spec in "ci.yml:6" "security.yml:4"; do
+  workflow="${spec%:*}"
+  count="${spec#*:}"
+  [ "$(grep -Fc "always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true'" "$ROOT/.github/workflows/$workflow")" -eq "$count" ] || {
+    echo "Required check may mask classifier failure in $workflow" >&2
+    exit 1
+  }
+done
 grep -qF 'gh run download "$run_id"' "$ROOT/.github/workflows/release.yml"
 # The branch-protected `test` check must aggregate every independently
 # selected acceptance job. Parallelizing installed tests must not leave their
@@ -548,4 +558,39 @@ check_sync matching_squash reuse_validated_pr=false
 
 # Valid GitHub squash/merge associations are also checked against real
 # read-only API evidence during developer smoke validation.
+# Release eligibility must inspect the latest exact push, not a filtered
+# list of successful runs. Use the same production selector against paged
+# offline responses, including a later failure or pending run.
+mkdir -p "$tmp/release-bin"
+cat > "$tmp/release-bin/gh" <<'GH'
+#!/usr/bin/env bash
+cat "$RELEASE_RUN_FIXTURE"
+GH
+chmod +x "$tmp/release-bin/gh"
+export RELEASE_RUN_FIXTURE="$tmp/release-runs.json"
+release_run="$(jq -n --arg sha "$base" --arg repo "$GITHUB_REPOSITORY" '
+  {id:123,event:"push",head_sha:$sha,head_branch:"main",path:".github/workflows/ci.yml",
+   repository:{full_name:$repo},head_repository:{full_name:$repo},status:"completed",
+   conclusion:"success",created_at:"2026-10-09T05:16:57Z",updated_at:"2026-10-09T05:20:51Z",run_attempt:1}')"
+check_release(){
+  local expected="$1" fixture="$2" result
+  ((cases_checked += 1))
+  printf '%s\n' "$fixture" > "$RELEASE_RUN_FIXTURE"
+  if result="$(PATH="$tmp/release-bin:$PATH" bash "$ROOT/scripts/ci-latest-main-run.sh" ci.yml "$base" 2>/dev/null)"; then
+    [ "$expected" = "$result" ] || { echo "Unexpected release evidence: $result" >&2; exit 1; }
+  else
+    [ "$expected" = refused ] || { echo "Expected valid release evidence: $expected" >&2; exit 1; }
+  fi
+}
+check_release 123 "$(jq -n --argjson run "$release_run" '[{total_count:1,workflow_runs:[$run]}]')"
+for outcome in failure pending; do
+  check_release refused "$(jq -n --argjson run "$release_run" --arg outcome "$outcome" '
+    [{total_count:2,workflow_runs:[$run]},
+     {total_count:2,workflow_runs:[($run | .id=124 | .created_at="2026-10-09T06:16:57Z" | .updated_at="2026-10-09T06:20:51Z"
+       | if $outcome == "pending" then .status="in_progress" | .conclusion=null else .conclusion=$outcome end)]}]')"
+done
+check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:2,workflow_runs:[$run]}]')"
+check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:2,workflow_runs:[$run,($run|.id=124|.run_attempt=2)]}]')"
+check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:1,workflow_runs:[($run|.head_branch="other")]}]')"
+
 echo "CI PR evidence reuse tests passed ($cases_checked valid, adversarial and fail-closed scenarios)."

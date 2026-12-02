@@ -389,7 +389,7 @@ jobs:
   core-test:
     name: CI core acceptance
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.core_changed != 'false') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.core_changed != 'false'))) }}
     runs-on: ubuntu-22.04
     steps:
       - name: Require successful change classification
@@ -484,6 +484,11 @@ jobs:
           fixture="$(mktemp -d "$RUNNER_TEMP/asa-credential-baseline.XXXXXXXX")"
           bash tests/credential_baseline.sh "$fixture"
           printf 'ASA_CREDENTIAL_BASELINE_DIR=%s\n' "$fixture" >> "$GITHUB_ENV"
+      - name: Authenticate the published historical rollback fixture once
+        if: needs.change-scope.outputs.credential_rollback_changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/credential_baseline.sh --published-installer "$ASA_CREDENTIAL_BASELINE_DIR"
       - name: Historical binary credential compatibility and updater safety
         if: needs.change-scope.outputs.credential_compatibility_changed == 'true'
         run: ASA_CREDENTIAL_TEST_BINARY=/tmp/ai-server-agent bash tests/credential_version_compatibility.sh
@@ -1316,7 +1321,7 @@ jobs:
   test:
     name: test
     needs: [change-scope, core-test, go-race, browser-e2e-acceptance]
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.runtime_changed != 'false' || needs.change-scope.outputs.automation_changed == 'true') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.runtime_changed != 'false' || needs.change-scope.outputs.automation_changed == 'true'))) }}
     runs-on: ubuntu-22.04
     steps:
       - name: Require complete exact-candidate validation
@@ -1395,7 +1400,7 @@ jobs:
   debian-11-compatibility:
     name: Debian 11 stable compatibility
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.debian_changed == 'true') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.debian_changed == 'true'))) }}
     runs-on: ubuntu-24.04
     steps:
       - name: Require successful change classification
@@ -1416,7 +1421,7 @@ jobs:
   debian-12-compatibility:
     name: Debian 12 stable compatibility
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.debian_changed == 'true') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.debian_changed == 'true'))) }}
     runs-on: ubuntu-24.04
     steps:
       - name: Require successful change classification
@@ -1437,7 +1442,7 @@ jobs:
   debian-13-compatibility:
     name: Debian 13 stable compatibility
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.debian_changed == 'true') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.debian_changed == 'true'))) }}
     runs-on: ubuntu-24.04
     steps:
       - name: Require successful change classification
@@ -1457,7 +1462,7 @@ jobs:
 
   arm64-lifecycle:
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.native_test_changed == 'true' || needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.arm64_lifecycle_changed == 'true') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.native_test_changed == 'true' || needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.arm64_lifecycle_changed == 'true'))) }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Require successful change classification

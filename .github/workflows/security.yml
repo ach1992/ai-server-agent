@@ -68,7 +68,7 @@ jobs:
 
   cloudflare-transaction:
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.cloudflare_security_changed != 'false') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.cloudflare_security_changed != 'false'))) }}
     runs-on: ubuntu-22.04
     steps:
       - name: Require successful change classification
@@ -94,7 +94,7 @@ jobs:
 
   root-trust-boundary:
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.root_trust_security_changed != 'false') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.root_trust_security_changed != 'false'))) }}
     runs-on: ubuntu-22.04
     steps:
       - name: Require successful change classification
@@ -189,7 +189,7 @@ jobs:
 
   stable-provenance:
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.stable_provenance_changed != 'false') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.stable_provenance_changed != 'false'))) }}
     runs-on: ubuntu-22.04
     steps:
       - name: Require successful change classification
@@ -277,7 +277,7 @@ jobs:
 
   stable-update-trust:
     needs: change-scope
-    if: ${{ always() && needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.result != 'success' || needs.change-scope.outputs.stable_update_trust_changed != 'false') }}
+    if: ${{ always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true' && (needs.change-scope.outputs.stable_update_trust_changed != 'false'))) }}
     runs-on: ubuntu-22.04
     steps:
       - name: Require successful change classification

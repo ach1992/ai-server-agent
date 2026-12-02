@@ -79,8 +79,9 @@ jobs:
         run: |
           set -Eeuo pipefail
           artifact="ai-server-agent-$RELEASE_TAG-$RELEASE_SHA"
-          push_run_id="$(gh api "/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&status=success&head_sha=$RELEASE_SHA&event=push&per_page=20" --jq '.workflow_runs[] | select(.event == "push" and .head_branch == "main") | .id' | head -n1)"
-          test -n "$push_run_id" || { echo "No successful main-push CI for $RELEASE_SHA" >&2; exit 1; }
+          push_run_id="$(bash scripts/ci-latest-main-run.sh ci.yml "$RELEASE_SHA")" || {
+            echo "Latest exact main-push CI is not proven successful for $RELEASE_SHA" >&2; exit 1;
+          }
           run_ids="$(gh api "/repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&status=success&head_sha=$RELEASE_SHA&per_page=100" --jq '.workflow_runs[] | select((.event == "push" or .event == "workflow_dispatch") and .head_branch == "main") | .id')"
           run_id=''
           while IFS= read -r candidate; do
@@ -92,8 +93,9 @@ jobs:
           actual_sha="$(gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$run_id" --jq '.head_sha')"
           test "$actual_sha" = "$RELEASE_SHA" || { echo "Selected CI run is for $actual_sha, expected $RELEASE_SHA" >&2; exit 1; }
 
-          security_run_id="$(gh api "/repos/$GITHUB_REPOSITORY/actions/workflows/security.yml/runs?branch=main&status=success&head_sha=$RELEASE_SHA&per_page=20" --jq '.workflow_runs[] | select(.event == "push" and .head_branch == "main") | .id' | head -n1)"
-          test -n "$security_run_id" || { echo "No successful High Assurance Security run found for main SHA $RELEASE_SHA" >&2; exit 1; }
+          security_run_id="$(bash scripts/ci-latest-main-run.sh security.yml "$RELEASE_SHA")" || {
+            echo "Latest exact main-push High Assurance Security is not proven successful for $RELEASE_SHA" >&2; exit 1;
+          }
           security_sha="$(gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$security_run_id" --jq '.head_sha')"
           test "$security_sha" = "$RELEASE_SHA" || { echo "Selected security run is for $security_sha, expected $RELEASE_SHA" >&2; exit 1; }
 

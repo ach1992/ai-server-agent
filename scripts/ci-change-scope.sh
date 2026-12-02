@@ -10,16 +10,17 @@ flags=(runtime_changed go_changed binary_changed native_test_changed lsp_changed
   installed_profile_changed installed_runtime_changed installed_console_changed installed_go_changed
   operator_profile_changed operator_runtime_changed operator_menu_changed operator_presentation_changed
   root_install_changed root_runtime_changed root_execution_changed root_workspace_changed root_probe_changed root_cloudflare_handoff_changed
-  stable_bootstrap_changed stable_installer_changed source_ref_changed cloudflare_guidance_changed cloudflare_pagination_changed automation_changed scope_checks reuse_checks package_plan_checks workflow_checks fixture_changed resource_manifest_changed release_artifact_changed installed_lifecycle_changed)
+  stable_bootstrap_changed stable_installer_changed source_ref_changed cloudflare_guidance_changed cloudflare_pagination_changed automation_changed scope_checks reuse_checks package_plan_checks workflow_checks release_source_checks fixture_changed resource_manifest_changed release_artifact_changed installed_lifecycle_changed)
 for flag in "${flags[@]}"; do printf -v "$flag" false; done
 go_targets=()
 menu_labels_only=false
+declare -A go_comment_only=()
 
 set_all_runtime(){
   local flag
   for flag in "${flags[@]}"; do
     case "$flag" in
-      automation_changed|scope_checks|reuse_checks|package_plan_checks|workflow_checks) ;;
+      automation_changed|scope_checks|reuse_checks|package_plan_checks|workflow_checks|release_source_checks) ;;
       *) printf -v "$flag" true ;;
     esac
   done
@@ -33,6 +34,7 @@ set_all(){
   reuse_checks=true
   package_plan_checks=true
   workflow_checks=true
+  release_source_checks=true
 }
 
 # Independent acceptance surfaces, not a single "anything Go" switch.
@@ -155,6 +157,7 @@ emit_scope(){
 classify_paths(){
   local path
   while IFS= read -r -d '' path; do
+    if [ "${go_comment_only[$path]:-false}" = true ]; then continue; fi
     case "$path" in
       README.md|AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
         continue ;;
@@ -162,11 +165,11 @@ classify_paths(){
       # inherit the prose exemption.
       internal/*.go|cmd/*.go|examples/*.go|tests/*.go)
         mark_go "$path" ;;
-      scripts/dev-check.sh|tests/ci_change_scope.sh|tests/ci_pr_validation_reuse.sh|scripts/ci-reuse-pr-validation.sh) ;;
+      scripts/dev-check.sh|tests/ci_change_scope.sh|tests/ci_pr_validation_reuse.sh|scripts/ci-reuse-pr-validation.sh|scripts/ci-latest-main-run.sh|tests/release_source_snapshot.sh) ;;
       *.sh) shell_changed=true ;;
     esac
     case "$path" in
-      internal/browser/flow_test.go|internal/browser/flow_review_test.go|internal/browser/session_capture_test.go|internal/browser/session_crash_test.go|internal/browser/session_credential_acceptance_test.go|internal/browser/session_image_test.go|internal/browser/session_runner_test.go|internal/browser/profile_isolation_acceptance_test.go|internal/browser/session_sandbox_acceptance_test.go|internal/executor/browser_session_test.go|internal/executor/browser_host_uid_test.go|internal/executor/terminal_test.go|internal/executor/terminal_wait_test.go|internal/executor/workspace_transfer_landlock_test.go|internal/executor/workspace_root_acceptance_test.go|internal/mcp/workspace_transfer_acceptance_test.go|internal/executor/code_sql_materialized_test.go|internal/executor/code_sql_relation_moves_test.go|internal/executor/code_sql_select_alias_test.go|internal/mcp/code_sql_select_alias_acceptance_test.go|internal/executor/code_inspect_test.go|internal/executor/lsp_client_test.go|internal/mcp/code_inspect_acceptance_test.go|internal/executor/dap_shell_installed_ci_test.go|internal/executor/dap_shell_ipc_test.go|internal/executor/environment_test.go|internal/executor/executor_test.go|internal/executor/shared_runtime_fixtures_test.go)
+      internal/browser/flow_test.go|internal/browser/flow_review_test.go|internal/browser/session_capture_test.go|internal/browser/session_crash_test.go|internal/browser/session_credential_acceptance_test.go|internal/browser/session_image_test.go|internal/browser/session_runner_test.go|internal/browser/profile_isolation_acceptance_test.go|internal/browser/session_sandbox_acceptance_test.go|internal/executor/browser_session_test.go|internal/executor/browser_host_uid_test.go|internal/executor/terminal_test.go|internal/executor/terminal_wait_test.go|internal/executor/workspace_transfer_landlock_test.go|internal/executor/workspace_root_acceptance_test.go|internal/mcp/workspace_transfer_acceptance_test.go|internal/executor/code_sql_materialized_test.go|internal/executor/code_sql_relation_moves_test.go|internal/executor/code_sql_select_alias_test.go|internal/mcp/code_sql_select_alias_acceptance_test.go|internal/executor/code_inspect_test.go|internal/executor/lsp_client_test.go|internal/mcp/code_inspect_acceptance_test.go|internal/mcp/server_test.go|internal/executor/dap_shell_installed_ci_test.go|internal/executor/dap_shell_ipc_test.go|internal/executor/environment_test.go|internal/executor/executor_test.go|internal/executor/shared_runtime_fixtures_test.go)
         # These files contain hosted opt-in proofs or shared fixture code.
         ;;
       internal/*_test.go|cmd/*_test.go|examples/*_test.go|tests/*_test.go)
@@ -221,6 +224,11 @@ classify_paths(){
       internal/executor/repository*|internal/mcp/repository*|internal/executor/environment*|internal/mcp/environment*)
         root_probe_changed=true
         installed_go_changed=true ;;
+      internal/mcp/server_test.go)
+        # testConfig and bearerRoundTripper are used by the real gopls
+        # and SQL MCP acceptance tests, not just ordinary unit tests.
+        lsp_changed=true
+        sql_changed=true ;;
       internal/executor/executor_test.go)
         root_execution_changed=true ;;
       internal/executor/job_capacity*|internal/executor/worker_admission*|internal/executor/runtime_list*)
@@ -303,7 +311,10 @@ classify_paths(){
         installed_lifecycle_changed=true ;;
       scripts/release-candidate-version.txt)
         runtime_changed=true; release_artifact_changed=true ;;
+      tests/release_source_snapshot.sh)
+        automation_changed=true; release_source_checks=true ;;
       scripts/build-release.sh)
+        automation_changed=true; release_source_checks=true
         runtime_changed=true; shell_changed=true; stable_installer_changed=true
         release_artifact_changed=true ;;
       scripts/release-arches.txt)
@@ -364,14 +375,14 @@ classify_paths(){
       tests/installed_browser_auth_smoke.py|tests/test_installed_browser_auth_smoke.py)
         runtime_changed=true; browser_client_changed=true ;;
       scripts/dev-check.sh)
-        automation_changed=true ;;
+        automation_changed=true; scope_checks=true ;;
       tests/ci_change_scope.sh)
         automation_changed=true; scope_checks=true ;;
-      scripts/ci-reuse-pr-validation.sh|tests/ci_pr_validation_reuse.sh)
+      scripts/ci-reuse-pr-validation.sh|scripts/ci-latest-main-run.sh|tests/ci_pr_validation_reuse.sh)
         automation_changed=true; reuse_checks=true ;;
       scripts/ci-go-packages.py|tests/test_ci_go_packages.py)
         automation_changed=true; package_plan_checks=true ;;
-      scripts/ci-change-scope.sh|scripts/ci-menu-labels.py|scripts/ci-prepare-trusted-install-paths.sh|.github/workflows/*)
+      scripts/ci-change-scope.sh|scripts/ci-menu-labels.py|scripts/ci-go-comments.go|scripts/ci-prepare-trusted-install-paths.sh|.github/workflows/*)
         # A routing/workflow edit can affect every gate. Validate it once.
         set_all ;;
       go.mod|go.sum)
@@ -393,7 +404,28 @@ classify_paths(){
   emit_scope
 }
 
-classify_range(){
+possible_go_comment_edit(){
+  local base="$1" head="$2" path="$3"
+  # These specific Go files are also read as raw source by existing CI
+  # assertions or the release builder. Their comments are not proven inert.
+  case "$path" in
+    internal/executor/executor.go|internal/executor/foundation.go|internal/executor/jobs.go|internal/executor/sync_output.go|internal/executor/protocol.go|internal/audit/audit.go|internal/browser/browser.go|internal/browser/runtimepin/paths.go|internal/mcp/server.go|cmd/ai-server-agent/main.go)
+      return 1 ;;
+  esac
+  [[ "$path" =~ ^(internal|cmd|examples|tests)/[a-zA-Z0-9_./-]+\.go$ ]] || return 1
+  git diff --no-ext-diff --no-textconv --unified=0 "$base" "$head" -- "$path" |
+    awk '
+      /^diff --git/ { hunk=0 }
+      /^@@/ { hunk=1; next }
+      hunk && /^[+-]/ {
+        line=substr($0,2); changed++
+        if (line !~ /\/\// && line !~ /^[[:space:]]*$/) bad=1
+      }
+      END { exit !(changed && !bad) }
+    '
+}
+
+classify_range() (
   local base="$1" head="$2" sha
   for sha in "$base" "$head"; do
     git cat-file -e "$sha^{commit}" 2>/dev/null || {
@@ -401,23 +433,47 @@ classify_range(){
       exit 2
     }
   done
-  local result native=false path ref raw oldmode newmode ignored
+  local result native=false path ref raw oldmode newmode oldsha newsha status proof
+  local -a comment_candidates=() paths=()
+  local inventory
+  inventory="$(mktemp)"
+  trap 'rm -f -- "$inventory"' EXIT
+  git diff --raw --no-renames -z "$base" "$head" > "$inventory"
   while IFS= read -r -d '' raw && IFS= read -r -d '' path; do
+    read -r oldmode newmode oldsha newsha status <<< "${raw#:}"
+    paths+=("$path")
     case "$path" in
       README.md|AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
-        read -r oldmode newmode ignored <<< "${raw#:}"
         if [[ ! "$oldmode" =~ ^(000000|100644)$ || ! "$newmode" =~ ^(000000|100644)$ ]]; then
           set_all_runtime
           emit_scope
           return
         fi ;;
+      *.go)
+        if [ "$oldmode" = 100644 ] && [ "$newmode" = "$oldmode" ] &&
+           [ "$status" = M ] && possible_go_comment_edit "$base" "$head" "$path"; then
+          comment_candidates+=("$path")
+        fi ;;
     esac
-  done < <(git diff --raw --no-renames -z "$base" "$head")
+  done < "$inventory"
+  if [ "${#paths[@]}" -eq 0 ]; then
+    emit_scope
+    return
+  fi
+  if [ "${#comment_candidates[@]}" -gt 0 ] && command -v go >/dev/null 2>&1; then
+    # No setup-go, module download, product compilation or test is needed.
+    # Toolchain/proof failures leave the ordinary validation plan intact.
+    if proof="$(GO111MODULE=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off go run "$(dirname "${BASH_SOURCE[0]}")/ci-go-comments.go" "$base" "$head" "${comment_candidates[@]}" 2>/dev/null)"; then
+      while IFS= read -r path; do
+        [ -z "$path" ] || go_comment_only["$path"]=true
+      done <<<"$proof"
+    fi
+  fi
   if ! git diff --quiet "$base" "$head" -- manage.sh &&
      python3 -B "$(dirname "${BASH_SOURCE[0]}")/ci-menu-labels.py" "$base" "$head"; then
     menu_labels_only=true
   fi
-  result="$(git diff --no-renames --name-only -z "$base" "$head" | classify_paths)"
+  result="$(printf '%s\0' "${paths[@]}" | classify_paths)"
   if ! grep -qE "^[a-z_]+_changed=true$" <<<"$result"; then
     printf '%s\n' "$result"
     return
@@ -429,7 +485,7 @@ classify_range(){
     ':(exclude)LICENSE' \
     ':(exclude).gitignore' \
     ':(exclude,glob)docs/**/*.md'
-  while IFS= read -r -d '' path; do
+  for path in "${paths[@]}"; do
     [[ "$path" == *_test.go ]] || continue
     for ref in "$base" "$head"; do
       if git cat-file -e "$ref:$path" 2>/dev/null &&
@@ -437,12 +493,12 @@ classify_range(){
         native=true
       fi
     done
-  done < <(git diff --no-renames --name-only -z "$base" "$head")
+  done
   if [ "$native" = true ]; then
     result="${result/native_test_changed=false/native_test_changed=true}"
   fi
   printf '%s\n' "$result"
-}
+)
 
 if [ "${1:-}" = "--files" ]; then
   shift

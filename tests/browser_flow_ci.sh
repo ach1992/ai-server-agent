@@ -61,40 +61,44 @@ printf 'EXACT_BROWSER_ACCEPTANCE_HEAD=%s\n' "$(git rev-parse HEAD)"
 printf 'PINNED_RUNTIME node=%s playwright=%s chromium_revision=%s\n' "$node_version" "$playwright_version" "$chromium_revision"
 log="$root/browser-e2e-acceptance.log"
 export AI_SERVER_AGENT_BROWSER_FLOW_RUNTIME="$root"
-go test ./internal/browser -run '^(TestBrowserFlow(PinnedRuntimeAcceptance|ReviewAcceptance|RefLifecyclePinnedRuntime|SnapshotIssuanceRacePinnedRuntime|AccessibilityPrivacyPinnedRuntime)|TestManagedBrowserSession(RunnerPinnedRuntime|CrashCleanupPinnedRuntime|CapturePinnedRuntime)|TestManagedBrowserLargeImageContinuationPinnedChromium|TestManagedBrowserNormalCloseDefersExecutorTraceCleanup|TestIsolatedManagedBrowserRealProfileSeparation|TestIsolatedBrowserProfileReclaimedAfterSIGKILLPinnedRuntime|TestManagedCredentialLoginPinnedChromium)$' -v -count=1 | tee "$log"
-# Real pinned Chromium sandbox compatibility as the runner UID.
-ASA_BROWSER_SANDBOX_PINNED_WORKER_TEST=1 go test ./internal/browser -run '^TestIsolatedChromiumSandboxPinnedWorkerCompatibility$' -v -count=1 | tee -a "$log"
-# Only this broker test needs the actual runner-owned pinned Node.
-# Ordinary broker/audit/MCP tests already run in the selected Go race job.
-go test ./internal/executor -run '^TestBrowserSessionLeaseAndPrincipalBinding$' -v -count=1 | tee -a "$log"
-# Actual peer metadata integrity needs two different host UIDs, which an
-# ordinary non-root Go test cannot create. Compile the current source as the
-# unprivileged runner, then run only this disposable fixture under sudo.
+# One authoritative set of exact tests drives both execution and proof.
+# The sandbox compatibility flag is only read by its named test.
+browser_tests=(
+  TestBrowserFlowPinnedRuntimeAcceptance
+  TestBrowserFlowReviewAcceptance
+  TestBrowserFlowRefLifecyclePinnedRuntime
+  TestBrowserFlowSnapshotIssuanceRacePinnedRuntime
+  TestBrowserFlowAccessibilityPrivacyPinnedRuntime
+  TestManagedBrowserSessionRunnerPinnedRuntime
+  TestManagedBrowserSessionCrashCleanupPinnedRuntime
+  TestManagedBrowserSessionCapturePinnedRuntime
+  TestManagedBrowserLargeImageContinuationPinnedChromium
+  TestManagedBrowserNormalCloseDefersExecutorTraceCleanup
+  TestIsolatedManagedBrowserRealProfileSeparation
+  TestIsolatedBrowserProfileReclaimedAfterSIGKILLPinnedRuntime
+  TestManagedCredentialLoginPinnedChromium
+  TestIsolatedChromiumSandboxPinnedWorkerCompatibility
+)
+browser_pattern="$(IFS='|'; printf '%s' "${browser_tests[*]}")"
+ASA_BROWSER_SANDBOX_PINNED_WORKER_TEST=1 go test ./internal/browser -run "^($browser_pattern)$" -v -count=1 | tee "$log"
+# Build the executor test binary once. Run the actual Node-dependent lease
+# test as the unprivileged runner, and the separate cross-UID fixture as root.
 # No Agent service, OS account or host configuration is created/changed.
-go test -c -o "$root/mapped-browser-peer-integrity.test" ./internal/executor
-sudo env ASA_REQUIRE_BROWSER_MAPPED_HOST_UID=1 "$root/mapped-browser-peer-integrity.test" -test.run '^TestMappedBrowserSessionHostUIDAcrossPeers$' -test.v | tee -a "$log"
-# A stale regex or environment cannot make a critical new Browser test
-# silently SKIP while the pinned acceptance job still reports SUCCESS.
-for name in \
-  TestManagedBrowserSessionRunnerPinnedRuntime \
-  TestIsolatedChromiumSandboxPinnedWorkerCompatibility \
-  TestManagedBrowserSessionCrashCleanupPinnedRuntime \
-  TestManagedBrowserSessionCapturePinnedRuntime \
-  TestManagedBrowserLargeImageContinuationPinnedChromium \
-  TestManagedBrowserNormalCloseDefersExecutorTraceCleanup \
-  TestMappedBrowserSessionHostUIDAcrossPeers \
-  TestIsolatedManagedBrowserRealProfileSeparation \
-  TestIsolatedBrowserProfileReclaimedAfterSIGKILLPinnedRuntime \
-  TestManagedCredentialLoginPinnedChromium \
-  TestBrowserSessionLeaseAndPrincipalBinding; do
+executor_tests=(
+  TestBrowserSessionLeaseAndPrincipalBinding
+  TestMappedBrowserSessionHostUIDAcrossPeers
+)
+go test -c -o "$root/browser-executor.test" ./internal/executor
+(
+  cd internal/executor
+  "$root/browser-executor.test" -test.run "^${executor_tests[0]}$" -test.v -test.timeout=10m
+) | tee -a "$log"
+sudo env ASA_REQUIRE_BROWSER_MAPPED_HOST_UID=1 "$root/browser-executor.test" -test.run "^${executor_tests[1]}$" -test.v -test.timeout=10m | tee -a "$log"
+for name in "${browser_tests[@]}" "${executor_tests[@]}"; do
   grep -Fq -- "--- PASS: $name (" "$log" || {
     echo "Missing pinned Browser gate result: $name" >&2
     exit 1
   }
 done
-if grep -Eq '^--- SKIP: (TestManagedBrowserSession|TestBrowserSession|TestIsolatedManagedBrowser|TestIsolatedBrowserProfile)' "$log"; then
-  echo "Managed Browser acceptance test unexpectedly skipped" >&2
-  exit 1
-fi
 printf 'PINNED_BROWSER_ACCEPTANCE_LOG_SHA256='
 sha256sum "$log" | awk '{print $1}'
