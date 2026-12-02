@@ -445,6 +445,93 @@ select_fixture octopus-case
 check matching_merge false
 select_fixture main
 
+# A prior green PR changes the selected range, not the validation contract.
+git switch -q candidate
+printf 'docs only\n' > README.md
+git add README.md
+git commit -qm 'documentation follow-up'
+docs_head="$(git rev-parse HEAD)"
+export GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/91/merge
+export GITHUB_SHA="$docs_head" TEST_HEAD="$candidate" TEST_BASE="$base"
+export GITHUB_EVENT_PATH="$tmp/synchronize.json"
+write_sync(){
+  jq -n --arg old "$1" --arg head "$2" --arg base "$3" --arg repo "$GITHUB_REPOSITORY" '
+    {action:"synchronize",number:91,before:$old,after:$head,repository:{full_name:$repo},
+      pull_request:{number:91,state:"open",head:{sha:$head,ref:"candidate",repo:{full_name:$repo}},
+        base:{sha:$base,ref:"main",repo:{full_name:$repo}}}}' > "$GITHUB_EVENT_PATH"
+}
+check_sync(){
+  local what="$1" want="$2" got
+  ((cases_checked += 1))
+  export MOCK_CASE="$what"
+  : > "$MOCK_API_LOG"
+  got="$(bash "$SCRIPT" 2>"$tmp/last-stderr")" || { cat "$tmp/last-stderr" >&2; exit 1; }
+  [ "$got" = "$want" ] || {
+    echo "bad incremental evidence: case=$what got=$got want=$want" >&2
+    cat "$tmp/last-stderr" >&2
+    exit 1
+  }
+}
+write_sync "$candidate" "$docs_head" "$base"
+check_sync matching_squash "validated_pr_base=$candidate"
+for scenario in missing_ci latest_ci_failure latest_ci_pending failed_security wrong_base_ci wrong_base_ref_security wrong_number_ci newer_ci_missing_link truncated_ci_list newer_ci_exact_failed_attempt; do
+  check_sync "$scenario" reuse_validated_pr=false
+done
+git switch -qc incremental-fixture "$candidate"
+mkdir -p tests
+printf '#!/bin/bash\ntrue\n' > tests/operator_presentation.sh
+git add tests/operator_presentation.sh
+git commit -qm 'independent presentation fixture'
+fixture_head="$(git rev-parse HEAD)"
+write_sync "$candidate" "$fixture_head" "$base"
+check_sync matching_squash "validated_pr_base=$candidate"
+scope="$(bash "$ROOT/scripts/ci-change-scope.sh" --range "$candidate" "$fixture_head")"
+grep -qx 'operator_presentation_changed=true' <<< "$scope"
+grep -qx 'go_changed=false' <<< "$scope"
+grep -qx 'root_trust_security_changed=false' <<< "$scope"
+write_sync "$candidate" "$fixture_head" "$docs_head"
+check_sync matching_squash reuse_validated_pr=false
+git switch -q candidate
+write_sync "$candidate" "$docs_head" "$base"
+for mutation in '.action="opened"' '.pull_request.head.repo.full_name="fork/other"' '.pull_request.base.repo.full_name="fork/other"' '.number=92' '.before=.after' '.after="0000000000000000000000000000000000000000"'; do
+  jq "$mutation" "$GITHUB_EVENT_PATH" > "$tmp/mutated.json"
+  GITHUB_EVENT_PATH="$tmp/mutated.json" check_sync matching_squash reuse_validated_pr=false
+done
+git switch -qc incremental-source "$candidate"
+printf 'new runtime change\n' > source.txt
+git add source.txt
+git commit -qm 'new source'
+write_sync "$candidate" "$(git rev-parse HEAD)" "$base"
+check_sync matching_squash reuse_validated_pr=false
+[ ! -s "$MOCK_API_LOG" ] || { echo 'Unchanged scope unnecessarily queried API' >&2; exit 1; }
+git switch -qc incremental-revert "$candidate"
+git checkout -q "$base" -- source.txt
+git commit -qm 'revert source change'
+write_sync "$candidate" "$(git rev-parse HEAD)" "$base"
+check_sync matching_squash reuse_validated_pr=false
+[ ! -s "$MOCK_API_LOG" ] || { echo 'Revert unnecessarily queried API' >&2; exit 1; }
+
+# Real package-shaped test paths: only the newly changed owning package.
+git switch -qc incremental-go "$base"
+mkdir -p internal/audit internal/executor
+printf 'package audit\n' > internal/audit/audit_test.go
+git add internal/audit/audit_test.go
+git commit -qm 'first package test'
+go_prior="$(git rev-parse HEAD)"
+export TEST_HEAD="$go_prior"
+printf 'package executor\n' > internal/executor/code_sql_columns_test.go
+git add internal/executor/code_sql_columns_test.go
+git commit -qm 'independent package test'
+write_sync "$go_prior" "$(git rev-parse HEAD)" "$base"
+check_sync matching_squash "validated_pr_base=$go_prior"
+scope="$(bash "$ROOT/scripts/ci-change-scope.sh" --range "$go_prior" HEAD)"
+grep -qx 'go_targets=test:internal/executor' <<< "$scope"
+grep -qx 'core_changed=false' <<< "$scope"
+# Divergent history cannot use the previous green run.
+git switch -q candidate
+write_sync "$go_prior" "$docs_head" "$base"
+check_sync matching_squash reuse_validated_pr=false
+
 # Valid GitHub squash/merge associations are also checked against real
 # read-only API evidence during developer smoke validation.
 echo "CI PR evidence reuse tests passed ($cases_checked valid, adversarial and fail-closed scenarios)."

@@ -1,25 +1,31 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Fail-closed, read-only admission check for reusing completed PR CI/Security
-# evidence on a same-tree squash or two-parent PR merge to main. The release
-# builder still runs for the exact main SHA. Missing/ambiguous proof runs full suites.
+# Fail-closed, read-only admission for completed exact-PR CI/Security
+# evidence. On main: same-tree squash/merge reuse. On PR synchronization:
+# select the previous successful head as the validation base, so only newly
+# affected inputs are retested. Missing/ambiguous proof retains normal scope.
+# Exact-main release artifact preparation is independent of test reuse.
 refuse(){
   printf 'reuse_validated_pr=false\n'
-  printf 'CI reuse: full validation required (%s).\n' "$1" >&2
+  printf 'CI reuse: normal change scope required (%s).\n' "$1" >&2
   exit 0
 }
 
-[ "${GITHUB_EVENT_NAME:-}" = push ] || refuse 'not a main push'
-[ "${GITHUB_REF:-}" = refs/heads/main ] || refuse 'not a main push'
-[ -n "${GITHUB_EVENT_PATH:-}" ] && [ -r "$GITHUB_EVENT_PATH" ] || refuse 'missing push event'
+event="${GITHUB_EVENT_NAME:-}"
+case "$event" in push|pull_request) ;; *) refuse 'unsupported event' ;; esac
+[ -n "${GITHUB_EVENT_PATH:-}" ] && [ -r "$GITHUB_EVENT_PATH" ] || refuse 'missing event'
 command -v gh >/dev/null 2>&1 || refuse 'GitHub API client unavailable'
 command -v jq >/dev/null 2>&1 || refuse 'JSON parser unavailable'
 [ -n "${GH_TOKEN:-}" ] || refuse 'read-only Actions token unavailable'
 
 repo="${GITHUB_REPOSITORY:-}"
-sha="${GITHUB_SHA:-}"
 [[ "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || refuse 'invalid repository identity'
+base_ref=main
+
+if [ "$event" = push ]; then
+[ "${GITHUB_REF:-}" = refs/heads/main ] || refuse 'not a main push'
+sha="${GITHUB_SHA:-}"
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || refuse 'invalid main commit SHA'
 
 # A push must introduce exactly one commit on top of the event's previous main.
@@ -87,6 +93,69 @@ jq -e --arg base "$before" '
   and (.status == "ahead" or .status == "identical")
 ' <<< "$compare" >/dev/null 2>&1 || refuse 'PR head not verified against merged main parent'
 
+else
+  # The GitHub synchronize payload binds the previous and current heads to
+  # one open same-repository PR. Never accept a caller-provided arbitrary
+  # SHA, a different PR, or evidence recorded against a changed base.
+  pr="$(jq -cer --arg repo "$repo" '
+    select(.action == "synchronize" and .repository.full_name == $repo)
+    | select(.number == .pull_request.number
+        and (.number | type) == "number" and .number > 0 and .number == (.number | floor))
+    | select(.pull_request.state == "open"
+        and .pull_request.base.repo.full_name == $repo
+        and .pull_request.head.repo.full_name == $repo
+        and .after == .pull_request.head.sha)
+  ' "$GITHUB_EVENT_PATH" 2>/dev/null)" || refuse 'not an exact same-repository PR synchronization'
+  pr_number="$(jq -r '.number' <<< "$pr")"
+  [ "${GITHUB_REF:-}" = "refs/pull/$pr_number/merge" ] || refuse 'PR ref mismatch'
+  before="$(jq -r '.pull_request.base.sha' <<< "$pr")"
+  base_ref="$(jq -r '.pull_request.base.ref' <<< "$pr")"
+  branch="$(jq -r '.pull_request.head.ref' <<< "$pr")"
+  head="$(jq -r '.before' <<< "$pr")"
+  current_head="$(jq -r '.after' <<< "$pr")"
+  for value in "$before" "$head" "$current_head"; do
+    [[ "$value" =~ ^[0-9a-f]{40}$ ]] && [ "$value" != 0000000000000000000000000000000000000000 ] || refuse 'invalid PR commit identity'
+  done
+  [ "$head" != "$current_head" ] || refuse 'no PR head transition'
+  [ -n "$base_ref" ] && [ "$base_ref" != null ] && [ -n "$branch" ] && [ "$branch" != null ] || refuse 'invalid PR refs'
+  [ "$(git rev-parse HEAD 2>/dev/null)" = "$current_head" ] || refuse 'checkout does not match current PR head'
+  # A depth-two checkout normally already has the previous head. Fetch only
+  # the specific missing object for a multi-commit update. No full clone.
+  for value in "$before" "$head"; do
+    if ! git cat-file -e "$value^{commit}" 2>/dev/null; then
+      git fetch -q --no-tags --depth=1 origin "$value" >/dev/null 2>&1 || refuse 'previous/base commit unavailable'
+    fi
+  done
+  # Do not make routine code changes pay for API lookups if their selected
+  # scope is identical to the cumulative plan. The classifier owns the
+  # actual test dependency selection for either exact range.
+  scope="$(dirname "${BASH_SOURCE[0]}")/ci-change-scope.sh"
+  cumulative="$(bash "$scope" --range "$before" "$current_head" 2>/dev/null)" || refuse 'cumulative range unavailable'
+  delta="$(bash "$scope" --range "$head" "$current_head" 2>/dev/null)" || refuse 'incremental range unavailable'
+  # Only reduce work: a revert may have a larger delta than its cumulative change.
+  [ "$delta" != "$cumulative" ] || refuse 'incremental scope would not reduce work'
+  while IFS= read -r flag; do
+    if [[ "$flag" == *=true ]]; then
+      grep -Fxq "$flag" <<< "$cumulative" || refuse 'incremental scope adds a gate'
+    fi
+  done <<< "$delta"
+  cumulative_go="$(sed -n 's/^go_targets=//p' <<< "$cumulative")"
+  delta_go="$(sed -n 's/^go_targets=//p' <<< "$delta")"
+  if [ -n "$delta_go" ] && [[ ",$cumulative_go," != *,all,* ]]; then
+    IFS=, read -r -a delta_targets <<< "$delta_go"
+    for target in "${delta_targets[@]}"; do
+      case ",$cumulative_go," in *",$target,"*) ;; *) refuse 'incremental scope adds a Go target' ;; esac
+    done
+  fi
+  # A local ancestry proof is enough; shallow multi-commit updates may
+  # require the same exact GitHub compare proof used by main merges.
+  if ! git merge-base --is-ancestor "$head" "$current_head" 2>/dev/null; then
+    compare="$(gh api "repos/$repo/compare/$head...$current_head" 2>/dev/null)" || refuse 'PR update ancestry lookup failed'
+    jq -e --arg ancestor "$head" '.merge_base_commit.sha == $ancestor and .behind_by == 0 and .status == "ahead"' <<< "$compare" >/dev/null 2>&1 || refuse 'PR update does not descend from the prior head'
+  fi
+  merged_at="$(date -u +%FT%TZ)"
+fi
+
 # The trust decision has three states, not a Boolean filter:
 #   exact      -- a run provably belongs to the uniquely merged PR;
 #   foreign    -- a different, positively identified PR using this SHA/ref;
@@ -100,10 +169,10 @@ jq -e --arg base "$before" '
 # provides the persisted PR/base/head identity; an absent array does not.
 for workflow in ci.yml security.yml; do
   if [ "$workflow" = ci.yml ]; then kind=CI; else kind=Security; fi
-  expected_title="$kind pull_request PR:$pr_number REF:main BASE:$before HEAD:$head"
+  expected_title="$kind pull_request PR:$pr_number REF:$base_ref BASE:$before HEAD:$head"
   runs="$(gh api "repos/$repo/actions/workflows/$workflow/runs?head_sha=$head&event=pull_request&per_page=100" 2>/dev/null)" || refuse "$workflow PR run lookup failed"
   jq -e --arg repo "$repo" --arg head "$head" --arg branch "$branch" --arg base "$before" \
-    --argjson number "$pr_number" --arg title "$expected_title" --arg kind "$kind" \
+    --argjson number "$pr_number" --arg title "$expected_title" --arg kind "$kind" --arg base_ref "$base_ref" --arg mode "$event" \
     --arg merged "$merged_at" --arg path ".github/workflows/$workflow" '
       def is_sha: type == "string" and test("^[0-9a-f]{40}$");
       def timestamp_ok:
@@ -146,7 +215,7 @@ for workflow in ci.yml security.yml; do
                    and .display_title != $linked_title
                 then "unresolved"
                 elif $link.number == $number then
-                  if $link.base.ref == "main" and $link.base.sha == $base
+                  if $link.base.ref == $base_ref and $link.base.sha == $base
                   then "exact" else "unresolved" end
                 else "foreign" end
             end
@@ -160,6 +229,7 @@ for workflow in ci.yml security.yml; do
       and (
         (.workflow_runs | map(select(coarse_run))) as $same
         | all($same[]; (.created_at | timestamp_ok) and valid_attempt)
+          and ($mode == "push" or all($same[]; .created_at <= $merged))
           and (
             ($same | map(select(.created_at <= $merged) | . + {pr_identity: classify})) as $prior
             | ([$prior[] | select(.pr_identity == "unresolved")] | length) == 0
@@ -180,5 +250,10 @@ for workflow in ci.yml security.yml; do
   ' <<< "$runs" >/dev/null 2>&1 || refuse "$workflow has unresolved or unsuccessful exact-PR workflow evidence"
 done
 
-printf 'reuse_validated_pr=true\n'
-printf 'CI reuse: verified squash/merge topology, exact Git tree, merged PR base/head, and successful CI/Security runs.\n' >&2
+if [ "$event" = push ]; then
+  printf 'reuse_validated_pr=true\n'
+  printf 'CI reuse: verified squash/merge topology, exact Git tree, merged PR base/head, and successful CI/Security runs.\n' >&2
+else
+  printf 'validated_pr_base=%s\n' "$head"
+  printf 'CI reuse: verified prior exact PR head %s, unchanged base and successful CI/Security; validate only the new dependency scope.\n' "$head" >&2
+fi

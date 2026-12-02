@@ -75,9 +75,22 @@ jobs:
           actual_sha="$(git rev-parse HEAD)"
           printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$actual_sha"
           test "$actual_sha" = "$EXPECTED_SOURCE_SHA"
+      - name: Verify prior successful PR head for incremental validation
+        id: prior-pr
+        if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-reuse-pr-validation.sh >> "$GITHUB_OUTPUT"
       - name: Classify changed paths
         id: scope
-        run: bash scripts/ci-change-scope.sh >> "$GITHUB_OUTPUT"
+        env:
+          VALIDATED_PR_BASE: ${{ steps.prior-pr.outputs.validated_pr_base }}
+        run: |
+          if [ -n "$VALIDATED_PR_BASE" ]; then
+            bash scripts/ci-change-scope.sh --range "$VALIDATED_PR_BASE" HEAD >> "$GITHUB_OUTPUT"
+          else
+            bash scripts/ci-change-scope.sh >> "$GITHUB_OUTPUT"
+          fi
       - name: Reuse validated exact-tree PR evidence after PR merge
         id: reuse
         if: github.event_name == 'push' && (steps.scope.outputs.runtime_changed == 'true' || steps.scope.outputs.automation_changed == 'true')
