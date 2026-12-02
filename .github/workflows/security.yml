@@ -162,7 +162,12 @@ jobs:
           sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" ASA_DISPOSABLE_MANAGER_TRUST=1 bash tests/installed_manager_trust.sh
       - name: Privileged shell startup-file isolation
         if: needs.change-scope.outputs.root_execution_changed == 'true'
-        run: sudo env PATH="$PATH" go test ./internal/executor -run '^TestRootCommandIgnoresWorkerStartupFiles$' -count=1
+        run: |
+          set -Eeuo pipefail
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          sudo env PATH="$PATH" go test ./internal/executor -run '^TestRootCommandIgnoresWorkerStartupFiles$' -count=1 -v 2>&1 | tee "$log"
+          grep -Fq -- '--- PASS: TestRootCommandIgnoresWorkerStartupFiles (' "$log"
       - name: Provision isolated worker identity when needed
         if: needs.change-scope.outputs.root_workspace_changed == 'true' && needs.change-scope.outputs.root_install_changed != 'true'
         run: |
@@ -172,12 +177,20 @@ jobs:
           test "$(id -u aiworker)" -ne 0
       - name: Root executor to worker workspace delegation (isolated fixture)
         if: needs.change-scope.outputs.root_workspace_changed == 'true'
-        run: sudo env PATH="$PATH" ASA_WORKSPACE_ROOT_ACCEPTANCE=1 ASA_WORKSPACE_TEST_BINARY=/tmp/ai-server-agent go test ./internal/executor -run '^TestWorkerWorkspaceRootDelegation$' -count=1
+        run: |
+          set -Eeuo pipefail
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          sudo env PATH="$PATH" ASA_WORKSPACE_ROOT_ACCEPTANCE=1 ASA_WORKSPACE_TEST_BINARY=/tmp/ai-server-agent go test ./internal/executor -run '^TestWorkerWorkspaceRootDelegation$' -count=1 -v 2>&1 | tee "$log"
+          grep -Fq -- '--- PASS: TestWorkerWorkspaceRootDelegation (' "$log"
       - name: Real Go probe telemetry cleanup under root-to-worker credentials (isolated fixture)
         if: needs.change-scope.outputs.root_probe_changed == 'true'
         run: |
           set -Eeuo pipefail
-          sudo env PATH="$PATH" ASA_ENV_ROOT_PROBE_REQUIRED=1 go test ./internal/executor -run '^TestEnvironmentToolVersionGoRootDelegatesTelemetryFreeProbe$' -count=1 -v
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          sudo env PATH="$PATH" ASA_ENV_ROOT_PROBE_REQUIRED=1 go test ./internal/executor -run '^TestEnvironmentToolVersionGoRootDelegatesTelemetryFreeProbe$' -count=1 -v 2>&1 | tee "$log"
+          grep -Fq -- '--- PASS: TestEnvironmentToolVersionGoRootDelegatesTelemetryFreeProbe (' "$log"
       - name: Cleanup test installation
         if: always() && needs.change-scope.outputs.root_install_changed == 'true'
         run: sudo env AI_SERVER_AGENT_YES=1 bash uninstall.sh --purge || true

@@ -86,43 +86,22 @@ jobs:
         env:
           VALIDATED_PR_BASE: ${{ steps.prior-pr.outputs.validated_pr_base }}
         run: |
+          plan="$RUNNER_TEMP/asa-validation-plan"
           if [ -n "$VALIDATED_PR_BASE" ]; then
-            bash scripts/ci-change-scope.sh --range "$VALIDATED_PR_BASE" HEAD >> "$GITHUB_OUTPUT"
+            bash scripts/ci-change-scope.sh --range "$VALIDATED_PR_BASE" HEAD > "$plan"
           else
-            bash scripts/ci-change-scope.sh >> "$GITHUB_OUTPUT"
+            bash scripts/ci-change-scope.sh > "$plan"
           fi
+          cat "$plan" >> "$GITHUB_OUTPUT"
       - name: Reuse validated exact-tree PR evidence after PR merge
         id: reuse
         if: github.event_name == 'push' && (steps.scope.outputs.runtime_changed == 'true' || steps.scope.outputs.automation_changed == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-reuse-pr-validation.sh >> "$GITHUB_OUTPUT"
-      - name: Validate change-scope and reuse proofs
-        if: steps.scope.outputs.automation_changed == 'true' && steps.reuse.outputs.reuse_validated_pr != 'true'
-        run: |
-          for source in scripts/ci-change-scope.sh tests/ci_change_scope.sh scripts/ci-reuse-pr-validation.sh tests/ci_pr_validation_reuse.sh scripts/dev-check.sh; do
-            bash -n "$source"
-          done
-          if [ "${{ steps.scope.outputs.scope_checks }}" = true ]; then bash tests/ci_change_scope.sh; fi
-          if [ "${{ steps.scope.outputs.reuse_checks }}" = true ]; then bash tests/ci_pr_validation_reuse.sh; fi
-          if [ "${{ steps.scope.outputs.package_plan_checks }}" = true ]; then
-            python3 -B -m unittest discover -s tests -p 'test_ci_go_packages.py'
-          fi
-
-      - name: GitHub Actions immutable pinning contract
-        if: steps.scope.outputs.workflow_checks == 'true' && steps.reuse.outputs.reuse_validated_pr != 'true'
-        run: |
-          bad=0
-          while IFS= read -r ref; do
-            if [[ "$ref" == ./* ]]; then
-              continue
-            fi
-            if [[ ! "$ref" =~ @[0-9a-f]{40}$ ]]; then
-              echo "GitHub Action is not pinned to a full commit SHA: $ref" >&2
-              bad=1
-            fi
-          done < <(sed -nE 's/^[[:space:]]*- uses:[[:space:]]+([^[:space:]#]+).*/\1/p' .github/workflows/*.yml)
-          test "$bad" -eq 0
+      - name: Validate selected lightweight checks
+        if: steps.reuse.outputs.reuse_validated_pr != 'true'
+        run: bash scripts/ci-run-automation.sh < "$RUNNER_TEMP/asa-validation-plan"
 
   browser-e2e-acceptance:
     name: Pinned Chromium Browser/E2E acceptance
@@ -300,7 +279,20 @@ jobs:
           worker_log="$(mktemp)"
           mcp_log="$(mktemp)"
           trap 'rm -f -- "$worker_log" "$mcp_log"' EXIT
-          go test -v ./internal/executor -run '^TestSQLSelectAliasWorkerCrossFileNavigation$' -count=1 -timeout 240s 2>&1 | tee "$worker_log"
+          worker_tests=(
+            TestSQLSelectAliasWorkerCrossFileNavigation
+            TestSQLDirectDMLWorkerCrossFileNavigation
+            TestSQLColumnWorkerCrossFileVersionAndLifecycle
+            TestSQLConstraintWorkerCrossFileQualifiedVersions
+            TestSQLSourceNavigationWorkerCrossFileVersionsAndHistory
+          )
+          worker_pattern="$(IFS='|'; printf '%s' "${worker_tests[*]}")"
+          go test -v ./internal/executor -run "^($worker_pattern)$" -count=1 -timeout 240s 2>&1 | tee "$worker_log"
+          for test_name in "${worker_tests[@]}"; do
+            grep -Fq -- "--- PASS: $test_name (" "$worker_log" || {
+              echo "Required SQL worker proof missing: $test_name" >&2; exit 1;
+            }
+          done
           grep -Fq -- '--- PASS: TestSQLSelectAliasWorkerCrossFileNavigation (' "$worker_log"
           if grep -Fq -- '--- SKIP: TestSQLSelectAliasWorkerCrossFileNavigation' "$worker_log"; then
             echo 'Required SQL alias worker proof was skipped' >&2

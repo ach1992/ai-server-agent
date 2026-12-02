@@ -1,0 +1,260 @@
+//go:build ignore
+
+// Select real hosted acceptance whose test declarations or shared fixtures
+// changed. Use Go's AST (no module resolution, compilation of product code,
+// or platform-specific type checking). Identifier/method matches are
+// conservative; include package initializers and subprocess test-name strings.
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"os/exec"
+	"path"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// These are the named hosted proof entrypoints, not all optional/manual
+// acceptance tests. The routing regression checks this inventory against
+// the actual workflow and Browser runner selections.
+type suite struct {
+	dir, gates, names string
+}
+
+var suites = []suite{
+	{"internal/browser", "browser_flow_changed", "TestBrowserFlowPinnedRuntimeAcceptance TestBrowserFlowReviewAcceptance TestBrowserFlowRefLifecyclePinnedRuntime TestBrowserFlowSnapshotIssuanceRacePinnedRuntime TestBrowserFlowAccessibilityPrivacyPinnedRuntime TestManagedBrowserSessionRunnerPinnedRuntime TestManagedBrowserSessionCrashCleanupPinnedRuntime TestManagedBrowserSessionCapturePinnedRuntime TestManagedBrowserLargeImageContinuationPinnedChromium TestManagedBrowserNormalCloseDefersExecutorTraceCleanup TestIsolatedManagedBrowserRealProfileSeparation TestIsolatedBrowserProfileReclaimedAfterSIGKILLPinnedRuntime TestManagedCredentialLoginPinnedChromium TestIsolatedChromiumSandboxPinnedWorkerCompatibility"},
+	{"internal/executor", "browser_flow_changed", "TestBrowserSessionLeaseAndPrincipalBinding TestMappedBrowserSessionHostUIDAcrossPeers"},
+	{"internal/executor", "terminal_changed", "TestWorkerTmuxLongPasteByteIntegrity"},
+	{"internal/executor", "transfer_changed", "TestWorkspaceTransferActualWorkerHelperLandlock"},
+	{"internal/executor", "sql_changed", "TestSQLMaterializedViewWorkerCrossFileHistory TestSQLPostgresOrdinaryMovesRealWorkerDefinition TestSQLSelectAliasWorkerCrossFileNavigation TestSQLDirectDMLWorkerCrossFileNavigation TestSQLColumnWorkerCrossFileVersionAndLifecycle TestSQLConstraintWorkerCrossFileQualifiedVersions TestSQLSourceNavigationWorkerCrossFileVersionsAndHistory"},
+	{"internal/mcp", "sql_changed", "TestDirectMCPSQLSelectAliasClientAcceptance"},
+	{"internal/executor", "lsp_changed", "TestCodeGoRealWorkerReadAndGopls"},
+	{"internal/mcp", "lsp_changed", "TestDirectMCPGoSemanticClientAcceptance"},
+	{"internal/executor", "shell_dap_changed installed_lifecycle_changed", "TestShellDAPRootOwnedIPCRejectsSameUIDPeerAndPreservesActivation TestShellDAPInstalledPrivateCgroupLifecycleCI"},
+	{"internal/executor", "root_execution_changed", "TestRootCommandIgnoresWorkerStartupFiles"},
+	{"internal/executor", "root_workspace_changed", "TestWorkerWorkspaceRootDelegation"},
+	{"internal/executor", "root_probe_changed", "TestEnvironmentToolVersionGoRootDelegatesTelemetryFreeProbe"},
+}
+
+type declaration struct {
+	file string
+	node ast.Decl
+}
+
+type index struct {
+	names   map[string][]*declaration
+	globals []*declaration
+}
+
+func git(args ...string) ([]byte, error) {
+	return exec.Command("git", args...).Output()
+}
+
+func sources(ref, dir string) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	if ref == "WORKTREE" {
+		files, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return out, nil
+			}
+			return nil, err
+		}
+		for _, f := range files {
+			if !strings.HasSuffix(f.Name(), "_test.go") {
+				continue
+			}
+			if !f.Type().IsRegular() {
+				return nil, fmt.Errorf("nonregular test input: %s", f.Name())
+			}
+			p := path.Join(dir, f.Name())
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return nil, err
+			}
+			out[p] = data
+		}
+		return out, nil
+	}
+	list, err := git("ls-tree", "-r", "-z", "--name-only", ref, "--", dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range strings.Split(string(list), "\x00") {
+		if path.Dir(p) != dir || !strings.HasSuffix(p, "_test.go") {
+			continue
+		}
+		data, err := git("show", ref+":"+p)
+		if err != nil {
+			return nil, err
+		}
+		out[p] = data
+	}
+	return out, nil
+}
+
+func buildIndex(files map[string][]byte) (index, error) {
+	idx := index{names: map[string][]*declaration{}}
+	for p, data := range files {
+		f, err := parser.ParseFile(token.NewFileSet(), p, data, parser.SkipObjectResolution)
+		if err != nil {
+			return idx, err
+		}
+		for _, d := range f.Decls {
+			n := &declaration{p, d}
+			add := func(name string) {
+				idx.names[name] = append(idx.names[name], n)
+			}
+			switch d := d.(type) {
+			case *ast.FuncDecl:
+				add(d.Name.Name)
+				if d.Recv == nil && (d.Name.Name == "init" || d.Name.Name == "TestMain") {
+					idx.globals = append(idx.globals, n)
+				}
+			case *ast.GenDecl:
+				// Package variable initializers execute even with -run.
+				if d.Tok == token.VAR {
+					idx.globals = append(idx.globals, n)
+				}
+				for _, spec := range d.Specs {
+					switch spec := spec.(type) {
+					case *ast.TypeSpec:
+						add(spec.Name.Name)
+					case *ast.ValueSpec:
+						for _, id := range spec.Names {
+							add(id.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	return idx, nil
+}
+
+var testName = regexp.MustCompile("\\bTest[A-Z][A-Za-z0-9_]*\\b")
+
+func (idx index) reaches(names string, changed map[string]bool) (bool, error) {
+	stack := append([]*declaration(nil), idx.globals...)
+	for _, name := range strings.Fields(names) {
+		roots := idx.names[name]
+		if len(roots) == 0 {
+			return false, fmt.Errorf("hosted test %s absent", name)
+		}
+		stack = append(stack, roots...)
+	}
+	seen := map[*declaration]bool{}
+	for len(stack) != 0 {
+		n := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		if changed[n.file] {
+			return true, nil
+		}
+		ast.Inspect(n.node, func(node ast.Node) bool {
+			switch v := node.(type) {
+			case *ast.Ident:
+				stack = append(stack, idx.names[v.Name]...)
+			case *ast.BasicLit:
+				if v.Kind == token.STRING {
+					for _, name := range testName.FindAllString(v.Value, -1) {
+						stack = append(stack, idx.names[name]...)
+					}
+				}
+			}
+			return true
+		})
+	}
+	return false, nil
+}
+
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--inventory" {
+		for _, s := range suites {
+			for _, n := range strings.Fields(s.names) {
+				fmt.Println(s.dir, n, s.gates)
+			}
+		}
+		return
+	}
+	if len(os.Args) < 4 {
+		os.Exit(2)
+	}
+	changed := map[string]map[string]bool{}
+	for _, p := range os.Args[3:] {
+		dir := path.Dir(p)
+		if changed[dir] == nil {
+			changed[dir] = map[string]bool{}
+		}
+		changed[dir][p] = true
+	}
+	flags := map[string]bool{}
+	for dir, files := range changed {
+		var relevant []suite
+		for _, s := range suites {
+			if s.dir == dir {
+				relevant = append(relevant, s)
+			}
+		}
+		if len(relevant) == 0 {
+			continue
+		}
+		// Compare both sides: a removed/moved declaration can invalidate
+		// an old proof even if the new tree has no remaining reference.
+		found := map[string]bool{}
+		for _, ref := range []string{os.Args[1], os.Args[2]} {
+			if ref == "-" {
+				continue
+			}
+			input, err := sources(ref, dir)
+			for p := range input {
+				if files[p] {
+					found[p] = true
+				}
+			}
+			var idx index
+			if err == nil {
+				idx, err = buildIndex(input)
+			}
+			// Incomplete sources, parse failures or unknown proof identities
+			// retain every hosted proof for this package, not the whole repo.
+			for _, s := range relevant {
+				selected := true
+				if err == nil {
+					match, proofErr := idx.reaches(s.names, files)
+					selected = proofErr != nil || match
+				}
+				if selected {
+					for _, g := range strings.Fields(s.gates) {
+						flags[g] = true
+					}
+				}
+			}
+		}
+		// A path-only query without either source image is not proof that
+		// the fixture is independent (e.g. deleted, renamed or missing file).
+		if len(found) != len(files) {
+			for _, s := range relevant {
+				for _, g := range strings.Fields(s.gates) {
+					flags[g] = true
+				}
+			}
+		}
+	}
+	var result []string
+	for flag := range flags {
+		result = append(result, flag)
+	}
+	sort.Strings(result)
+	for _, flag := range result {
+		fmt.Println(flag + "=true")
+	}
+}

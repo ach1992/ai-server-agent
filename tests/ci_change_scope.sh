@@ -18,16 +18,23 @@ check(){
 }
 for path in README.md AGENTS.md SECURITY.md LICENSE .gitignore docs/ARCHITECTURE.md docs/nested/example.md; do
   output="$(bash "$SCOPE" --files "$path")"
-  if grep -q '=true$' <<<"$output"; then
-    printf 'Prose triggered validation: %s\n%s\n' "$path" "$output" >&2
+  if grep -v '^install_docs_checks=' <<<"$output" | grep -q '=true$'; then
+    printf 'Prose triggered product validation: %s\n%s\n' "$path" "$output" >&2
     exit 1
   fi
 done
-check 'runtime_changed=false automation_changed=false core_changed=false go_acceptance_changed=false' README.md docs/TESTING.md
+check 'runtime_changed=false automation_changed=false core_changed=false go_acceptance_changed=false install_docs_checks=true' README.md docs/TESTING.md
 check 'runtime_changed=true go_changed=true go_targets=test:internal/audit core_changed=false native_test_changed=false root_trust_security_changed=false browser_flow_changed=false sql_changed=false' internal/audit/audit_test.go
 check 'runtime_changed=true go_targets=source:internal/executor sql_changed=true go_acceptance_changed=true browser_flow_changed=false terminal_changed=false transfer_changed=false lsp_changed=false root_trust_security_changed=false cloudflare_security_changed=false stable_provenance_changed=false installed_lifecycle_changed=false' internal/executor/code_sql_select_alias.go
 check 'go_targets=test:internal/executor sql_changed=true binary_changed=false' internal/executor/code_sql_select_alias_test.go
-check 'go_targets=test:internal/executor sql_changed=false core_changed=false' internal/executor/code_sql_columns_test.go
+check 'go_targets=test:internal/executor sql_changed=true core_changed=false' internal/executor/code_sql_columns_test.go
+check 'go_targets=test:internal/executor sql_changed=true core_changed=false' internal/executor/code_sql_dml_worker_test.go
+check 'go_targets=test:internal/executor sql_changed=true core_changed=false' internal/executor/code_sql_constraints_test.go
+check 'go_targets=test:internal/executor sql_changed=true core_changed=false' internal/executor/code_sql_navigation_test.go
+check 'go_targets=test:internal/executor browser_flow_changed=true terminal_changed=true lsp_changed=true sql_changed=true core_changed=false cloudflare_security_changed=false stable_provenance_changed=false' internal/executor/sessions_test.go
+check 'go_targets=test:internal/executor transfer_changed=true lsp_changed=true sql_changed=true' internal/executor/workspace_landlock_test.go
+check 'go_targets=test:internal/executor root_execution_changed=true root_workspace_changed=true root_probe_changed=true shell_dap_changed=true installed_lifecycle_changed=true' internal/executor/dap_php_http_root_acceptance_test.go
+check 'go_targets=test:internal/executor browser_flow_changed=true terminal_changed=true sql_changed=true root_probe_changed=true' internal/executor/unknown_fixture_test.go
 check 'go_targets=source:internal/browser browser_flow_changed=true sql_changed=false cloudflare_security_changed=false root_trust_security_changed=false stable_provenance_changed=false' internal/browser/browser.go
 check 'go_targets=source:internal/browser browser_flow_changed=true' internal/browser/runtime/package-lock.json
 check 'go_targets=test:internal/managedincus go_changed=true' internal/managedincus/testdata/incus.py.tmpl
@@ -69,6 +76,7 @@ done
 
 # Scope independence: each bounded fixture selects its own evidence.
 check 'go_targets=test:internal/browser browser_flow_changed=false core_changed=false' internal/browser/browser_test.go
+check 'go_targets=test:internal/executor browser_flow_changed=false terminal_changed=false lsp_changed=false sql_changed=false core_changed=false' internal/executor/capacity_regression_test.go
 check 'go_targets=test:internal/mcp lsp_changed=true sql_changed=true browser_flow_changed=false core_changed=false' internal/mcp/server_test.go
 check 'go_targets=test:internal/browser browser_flow_changed=true' internal/browser/session_runner_test.go
 check 'root_workspace_changed=true root_install_changed=false root_runtime_changed=false installed_acceptance=false' internal/executor/workspace_root_acceptance_test.go
@@ -245,15 +253,53 @@ git -C "$range_tmp" commit -qm go-mode-change
 range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$go_comment_head" HEAD)"
 grep -qx 'go_changed=true' <<<"$range_output"
 
+# A synthetic complete Browser proof inventory makes this a real graph
+# regression, not a missing-root fallback. Ordinary tests remain narrow;
+# transitive and removed helpers retain the relevant real acceptance.
+graph_repo="$range_tmp/fixture-graph"
+mkdir -p "$graph_repo/internal/browser"
+git -C "$graph_repo" init -q
+git -C "$graph_repo" config user.name scope-test
+git -C "$graph_repo" config user.email scope-test@example.invalid
+{
+  printf 'package browser\n'
+  GO111MODULE=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off go run "$ROOT/scripts/ci-go-test-scope.go" --inventory |
+    awk '$1=="internal/browser" { printf "func %s() { middle() }\n", $2 }'
+} > "$graph_repo/internal/browser/hosted_test.go"
+printf 'package browser\nfunc middle() { leaf() }\n' > "$graph_repo/internal/browser/middle_test.go"
+printf 'package browser\nfunc leaf() { _ = 1 }\n' > "$graph_repo/internal/browser/leaf_test.go"
+printf 'package browser\nfunc TestOrdinary() { _ = 1 }\n' > "$graph_repo/internal/browser/ordinary_test.go"
+git -C "$graph_repo" add .
+git -C "$graph_repo" commit -qm complete-graph
+graph_base="$(git -C "$graph_repo" rev-parse HEAD)"
+sed -i 's/_ = 1/_ = 2/' "$graph_repo/internal/browser/ordinary_test.go"
+git -C "$graph_repo" commit -qam ordinary-test
+graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$graph_base" HEAD)"
+grep -qx 'go_changed=true' <<< "$graph_output"
+grep -qx 'browser_flow_changed=false' <<< "$graph_output"
+sed -i 's/_ = 1/_ = 2/' "$graph_repo/internal/browser/leaf_test.go"
+git -C "$graph_repo" commit -qam shared-leaf
+graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$graph_base" HEAD)"
+grep -qx 'browser_flow_changed=true' <<< "$graph_output"
+grep -qx 'root_trust_security_changed=false' <<< "$graph_output"
+leaf_head="$(git -C "$graph_repo" rev-parse HEAD)"
+git -C "$graph_repo" rm -q internal/browser/leaf_test.go
+sed -i 's/leaf()/_ = 2/' "$graph_repo/internal/browser/middle_test.go"
+git -C "$graph_repo" commit -qam removed-leaf
+graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$leaf_head" HEAD)"
+grep -qx 'browser_flow_changed=true' <<< "$graph_output"
+
 # The local validator must not report no runtime checks if uncommitted
 # work exists. A tiny isolated operator fixture proves actual execution.
 local_repo="$range_tmp/local-check"
-mkdir -p "$local_repo/scripts" "$local_repo/tests"
-cp "$ROOT/scripts/dev-check.sh" "$ROOT/scripts/ci-change-scope.sh" "$local_repo/scripts/"
+mkdir -p "$local_repo/scripts" "$local_repo/tests" "$local_repo/docs"
+cp "$ROOT/scripts/dev-check.sh" "$ROOT/scripts/ci-change-scope.sh" "$ROOT/scripts/ci-run-automation.sh" "$local_repo/scripts/"
+cp "$ROOT/tests/install_docs_contract.py" "$local_repo/tests/"
+printf 'Operator documentation.\n' > "$local_repo/docs/OPERATIONS.md"
 git -C "$local_repo" init -q
 git -C "$local_repo" config user.name scope-test
 git -C "$local_repo" config user.email scope-test@example.invalid
-git -C "$local_repo" add scripts
+git -C "$local_repo" add scripts tests docs
 git -C "$local_repo" commit -qm local-base
 local_base="$(git -C "$local_repo" rev-parse HEAD)"
 printf 'README\n' > "$local_repo/README.md"
@@ -267,5 +313,50 @@ if (cd "$local_repo" && bash scripts/dev-check.sh --base "$local_base" --head "$
   echo 'Local validation accepted a non-checked-out target' >&2; exit 1
 fi
 (cd "$local_repo" && bash scripts/dev-check.sh --base "$local_base" --head "$local_base" --plan >/dev/null)
+
+# The dirty classifier retains index and filesystem modes, including when
+# the repository's usual core.filemode setting ignores exec-bit changes.
+dirty_plan(){
+  (cd "$local_repo" && bash scripts/ci-change-scope.sh --worktree "$local_base")
+}
+rm "$local_repo/tests/operator_presentation.sh"
+local_docs="$(git -C "$local_repo" rev-parse HEAD)"
+ordinary="$(dirty_plan)"
+grep -qx 'runtime_changed=false' <<< "$ordinary"
+grep -qx 'install_docs_checks=true' <<< "$ordinary"
+git -C "$local_repo" config core.filemode false
+chmod +x "$local_repo/README.md"
+grep -qx 'runtime_changed=true' <<< "$(dirty_plan)"
+git -C "$local_repo" update-index --chmod=+x README.md
+chmod -x "$local_repo/README.md"
+grep -qx 'runtime_changed=true' <<< "$(dirty_plan)"
+git -C "$local_repo" update-index --chmod=-x README.md
+rm "$local_repo/README.md"
+ln -s docs/OPERATIONS.md "$local_repo/README.md"
+grep -qx 'runtime_changed=true' <<< "$(dirty_plan)"
+git -C "$local_repo" add README.md
+grep -qx 'runtime_changed=true' <<< "$(dirty_plan)"
+git -C "$local_repo" checkout "$local_docs" -- README.md
+printf 'Ordinary untracked docs.\n' > "$local_repo/docs/new.md"
+grep -qx 'runtime_changed=false' <<< "$(dirty_plan)"
+chmod +x "$local_repo/docs/new.md"
+grep -qx 'runtime_changed=true' <<< "$(dirty_plan)"
+rm "$local_repo/docs/new.md"
+ln -s OPERATIONS.md "$local_repo/docs/new.md"
+grep -qx 'runtime_changed=true' <<< "$(dirty_plan)"
+rm "$local_repo/docs/new.md"
+# Untracked scripts are selected AND syntax-checked before expensive tests.
+printf '#!/usr/bin/env bash\nif then\n' > "$local_repo/tests/untracked-broken.sh"
+if broken="$(cd "$local_repo" && bash scripts/dev-check.sh --base "$local_base" --head HEAD 2>&1)"; then
+  echo 'Local validation missed malformed untracked shell source' >&2; exit 1
+fi
+grep -Fq 'tests/untracked-broken.sh:' <<< "$broken"
+grep -Fq 'syntax error' <<< "$broken"
+rm "$local_repo/tests/untracked-broken.sh"
+# The common lightweight consumer rejects newly emitted unhandled checks.
+if { bash "$SCOPE" --files AGENTS.md; echo 'unknown_future_checks=false'; } |
+     bash "$ROOT/scripts/ci-run-automation.sh"; then
+  echo 'Unknown lightweight check was silently ignored' >&2; exit 1
+fi
 
 echo 'CI change-scope tests passed'

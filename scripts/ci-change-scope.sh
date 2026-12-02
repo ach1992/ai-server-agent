@@ -10,17 +10,20 @@ flags=(runtime_changed go_changed binary_changed native_test_changed lsp_changed
   installed_profile_changed installed_runtime_changed installed_console_changed installed_go_changed
   operator_profile_changed operator_runtime_changed operator_menu_changed operator_presentation_changed
   root_install_changed root_runtime_changed root_execution_changed root_workspace_changed root_probe_changed root_cloudflare_handoff_changed
-  stable_bootstrap_changed stable_installer_changed source_ref_changed cloudflare_guidance_changed cloudflare_pagination_changed automation_changed scope_checks reuse_checks package_plan_checks workflow_checks release_source_checks fixture_changed resource_manifest_changed release_artifact_changed installed_lifecycle_changed)
+  stable_bootstrap_changed stable_installer_changed source_ref_changed cloudflare_guidance_changed cloudflare_pagination_changed automation_changed scope_checks reuse_checks package_plan_checks workflow_checks release_source_checks install_docs_checks fixture_changed resource_manifest_changed release_artifact_changed installed_lifecycle_changed)
 for flag in "${flags[@]}"; do printf -v "$flag" false; done
 go_targets=()
 menu_labels_only=false
 declare -A go_comment_only=()
+fixture_base=-
+fixture_head=WORKTREE
+force_full_runtime=false
 
 set_all_runtime(){
   local flag
   for flag in "${flags[@]}"; do
     case "$flag" in
-      automation_changed|scope_checks|reuse_checks|package_plan_checks|workflow_checks|release_source_checks) ;;
+      automation_changed|scope_checks|reuse_checks|package_plan_checks|workflow_checks|release_source_checks|install_docs_checks) ;;
       *) printf -v "$flag" true ;;
     esac
   done
@@ -35,6 +38,7 @@ set_all(){
   package_plan_checks=true
   workflow_checks=true
   release_source_checks=true
+  install_docs_checks=true
 }
 
 # Independent acceptance surfaces, not a single "anything Go" switch.
@@ -154,24 +158,72 @@ emit_scope(){
   fi
 }
 
+# The native declaration graph owns actual hosted test fixture dependencies.
+# If the proof tool is unavailable, retain the affected package's hosted
+# suites; ordinary unrelated packages never need this analysis.
+select_test_fixtures(){
+  local proof line path
+  [ "$#" -gt 0 ] || return 0
+  if command -v go >/dev/null 2>&1 &&
+     proof="$(GO111MODULE=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off go run "$(dirname "${BASH_SOURCE[0]}")/ci-go-test-scope.go" "$fixture_base" "$fixture_head" "$@" 2>/dev/null)"; then
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      case "$line" in
+        browser_flow_changed=true|terminal_changed=true|transfer_changed=true|lsp_changed=true|sql_changed=true|shell_dap_changed=true|installed_lifecycle_changed=true|root_execution_changed=true|root_workspace_changed=true|root_probe_changed=true)
+          printf -v "${line%=*}" true ;;
+        *) echo 'invalid Go fixture scope output' >&2; return 1 ;;
+      esac
+    done <<<"$proof"
+    return
+  fi
+  echo 'Go fixture dependency proof unavailable; retaining affected hosted suites' >&2
+  for path in "$@"; do
+    case "$path" in
+      internal/browser/*) browser_flow_changed=true ;;
+      internal/mcp/*) lsp_changed=true; sql_changed=true ;;
+      internal/executor/*)
+        browser_flow_changed=true; terminal_changed=true; transfer_changed=true
+        lsp_changed=true; sql_changed=true; shell_dap_changed=true
+        installed_lifecycle_changed=true; root_execution_changed=true
+        root_workspace_changed=true; root_probe_changed=true ;;
+    esac
+  done
+}
+
 classify_paths(){
   local path
+  local -a fixture_tests=()
   while IFS= read -r -d '' path; do
     if [ "${go_comment_only[$path]:-false}" = true ]; then continue; fi
     case "$path" in
-      README.md|AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
+      README.md|docs/OPERATIONS.md)
+        install_docs_checks=true
+        continue ;;
+      AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
         continue ;;
       # Unrecognized executable/data files, including in docs/, must not
       # inherit the prose exemption.
       internal/*.go|cmd/*.go|examples/*.go|tests/*.go)
         mark_go "$path" ;;
-      scripts/dev-check.sh|tests/ci_change_scope.sh|tests/ci_pr_validation_reuse.sh|scripts/ci-reuse-pr-validation.sh|scripts/ci-latest-main-run.sh|tests/release_source_snapshot.sh) ;;
+      scripts/dev-check.sh|tests/ci_change_scope.sh|tests/ci_pr_validation_reuse.sh|scripts/ci-reuse-pr-validation.sh|scripts/ci-latest-main-run.sh|scripts/ci-run-automation.sh|tests/release_source_snapshot.sh) ;;
       *.sh) shell_changed=true ;;
     esac
     case "$path" in
-      internal/browser/flow_test.go|internal/browser/flow_review_test.go|internal/browser/session_capture_test.go|internal/browser/session_crash_test.go|internal/browser/session_credential_acceptance_test.go|internal/browser/session_image_test.go|internal/browser/session_runner_test.go|internal/browser/profile_isolation_acceptance_test.go|internal/browser/session_sandbox_acceptance_test.go|internal/executor/browser_session_test.go|internal/executor/browser_host_uid_test.go|internal/executor/terminal_test.go|internal/executor/terminal_wait_test.go|internal/executor/workspace_transfer_landlock_test.go|internal/executor/workspace_root_acceptance_test.go|internal/mcp/workspace_transfer_acceptance_test.go|internal/executor/code_sql_materialized_test.go|internal/executor/code_sql_relation_moves_test.go|internal/executor/code_sql_select_alias_test.go|internal/mcp/code_sql_select_alias_acceptance_test.go|internal/executor/code_inspect_test.go|internal/executor/lsp_client_test.go|internal/mcp/code_inspect_acceptance_test.go|internal/mcp/server_test.go|internal/executor/dap_shell_installed_ci_test.go|internal/executor/dap_shell_ipc_test.go|internal/executor/environment_test.go|internal/executor/executor_test.go|internal/executor/shared_runtime_fixtures_test.go)
-        # These files contain hosted opt-in proofs or shared fixture code.
-        ;;
+      internal/browser/*_test.go|internal/executor/*_test.go|internal/mcp/*_test.go)
+        fixture_tests+=("$path")
+        # Retain existing adjacent feature/installed proof selection for
+        # these test surfaces (some host-specific tests remain manual).
+        case "$path" in
+          internal/executor/terminal_wait_test.go) terminal_changed=true ;;
+          internal/executor/workspace_transfer_landlock_test.go|internal/mcp/workspace_transfer_acceptance_test.go)
+            transfer_changed=true; sql_changed=true; lsp_changed=true
+            root_workspace_changed=true; installed_runtime_changed=true ;;
+          internal/executor/code_inspect_test.go|internal/executor/lsp_client_test.go|internal/mcp/code_inspect_acceptance_test.go)
+            lsp_changed=true; sql_changed=true ;;
+          internal/executor/environment_test.go) root_probe_changed=true; installed_go_changed=true ;;
+          internal/executor/shared_runtime_fixtures_test.go) set_shared_runtime ;;
+        esac
+        continue ;;
       internal/*_test.go|cmd/*_test.go|examples/*_test.go|tests/*_test.go)
         continue ;;
     esac
@@ -197,8 +249,6 @@ classify_paths(){
         ;;
       internal/executor/terminal*|internal/mcp/terminal*|internal/executor/runtime_terminal*)
         terminal_changed=true ;;
-      internal/executor/workspace_root_acceptance_test.go)
-        root_workspace_changed=true ;;
       internal/executor/workspace*|internal/mcp/workspace*|internal/executor/files*|internal/executor/worktree*)
         transfer_changed=true
         sql_changed=true
@@ -224,13 +274,6 @@ classify_paths(){
       internal/executor/repository*|internal/mcp/repository*|internal/executor/environment*|internal/mcp/environment*)
         root_probe_changed=true
         installed_go_changed=true ;;
-      internal/mcp/server_test.go)
-        # testConfig and bearerRoundTripper are used by the real gopls
-        # and SQL MCP acceptance tests, not just ordinary unit tests.
-        lsp_changed=true
-        sql_changed=true ;;
-      internal/executor/executor_test.go)
-        root_execution_changed=true ;;
       internal/executor/job_capacity*|internal/executor/worker_admission*|internal/executor/runtime_list*)
         installed_runtime_changed=true ;;
       internal/executor/jobs*|internal/executor/job_claims*|internal/executor/sync_output*|internal/executor/output*)
@@ -267,12 +310,6 @@ classify_paths(){
       internal/mcp/server.go|internal/mcp/control_plane.go)
         set_shared_control ;;
       internal/mcp/text_fallback.go|internal/mcp/prerequisite_guidance.go|examples/*.go)
-        ;;
-      internal/executor/*_root_test.go|internal/executor/*_acceptance_test.go|internal/executor/shared_runtime_fixtures_test.go)
-        # Only hosted opt-ins above select hosted proofs. Unknown shared
-        # fixture changes retain dependent runtime acceptance.
-        set_shared_runtime ;;
-      internal/*_test.go|cmd/*_test.go|tests/*_test.go)
         ;;
       internal/executor/executor.go|internal/executor/identity.go)
         set_shared_runtime
@@ -311,6 +348,8 @@ classify_paths(){
         installed_lifecycle_changed=true ;;
       scripts/release-candidate-version.txt)
         runtime_changed=true; release_artifact_changed=true ;;
+      tests/install_docs_contract.py)
+        automation_changed=true; install_docs_checks=true ;;
       tests/release_source_snapshot.sh)
         automation_changed=true; release_source_checks=true ;;
       scripts/build-release.sh)
@@ -382,7 +421,7 @@ classify_paths(){
         automation_changed=true; reuse_checks=true ;;
       scripts/ci-go-packages.py|tests/test_ci_go_packages.py)
         automation_changed=true; package_plan_checks=true ;;
-      scripts/ci-change-scope.sh|scripts/ci-menu-labels.py|scripts/ci-go-comments.go|scripts/ci-prepare-trusted-install-paths.sh|.github/workflows/*)
+      scripts/ci-change-scope.sh|scripts/ci-menu-labels.py|scripts/ci-go-comments.go|scripts/ci-go-test-scope.go|scripts/ci-run-automation.sh|tests/ci_fixture_inventory.py|scripts/ci-prepare-trusted-install-paths.sh|.github/workflows/*)
         # A routing/workflow edit can affect every gate. Validate it once.
         set_all ;;
       go.mod|go.sum)
@@ -399,6 +438,11 @@ classify_paths(){
       *) set_all_runtime ;;
     esac
   done
+  if [ "$force_full_runtime" = true ]; then
+    set_all_runtime
+  elif [ "${#fixture_tests[@]}" -gt 0 ]; then
+    select_test_fixtures "${fixture_tests[@]}"
+  fi
   # A known empty tree diff needs no product tests. Missing/unknown event
   # identity is handled separately and remains a full-validation fallback.
   emit_scope
@@ -425,6 +469,20 @@ possible_go_comment_edit(){
     '
 }
 
+check_path_modes(){
+  local path="$1" oldmode="$2" newmode="$3"
+  case "$path" in
+    README.md|AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
+      if [[ ! "$oldmode" =~ ^(000000|100644)$ || ! "$newmode" =~ ^(000000|100644)$ ]]; then
+        force_full_runtime=true
+      fi ;;
+    *)
+      if [[ ! "$oldmode" =~ ^(000000|100644|100755)$ || ! "$newmode" =~ ^(000000|100644|100755)$ ]]; then
+        force_full_runtime=true
+      fi ;;
+  esac
+}
+
 classify_range() (
   local base="$1" head="$2" sha
   for sha in "$base" "$head"; do
@@ -433,6 +491,7 @@ classify_range() (
       exit 2
     }
   done
+  fixture_base="$base"; fixture_head="$head"
   local result native=false path ref raw oldmode newmode oldsha newsha status proof
   local -a comment_candidates=() paths=()
   local inventory
@@ -442,13 +501,8 @@ classify_range() (
   while IFS= read -r -d '' raw && IFS= read -r -d '' path; do
     read -r oldmode newmode oldsha newsha status <<< "${raw#:}"
     paths+=("$path")
+    check_path_modes "$path" "$oldmode" "$newmode"
     case "$path" in
-      README.md|AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
-        if [[ ! "$oldmode" =~ ^(000000|100644)$ || ! "$newmode" =~ ^(000000|100644)$ ]]; then
-          set_all_runtime
-          emit_scope
-          return
-        fi ;;
       *.go)
         if [ "$oldmode" = 100644 ] && [ "$newmode" = "$oldmode" ] &&
            [ "$status" = M ] && possible_go_comment_edit "$base" "$head" "$path"; then
@@ -499,6 +553,68 @@ classify_range() (
   fi
   printf '%s\n' "$result"
 )
+
+classify_worktree() (
+  local base="$1" inventory untracked raw path oldmode newmode ignored actual mode result native=false
+  local -a paths=()
+  local -A seen=()
+  git cat-file -e "$base^{commit}"
+  fixture_base="$base"; fixture_head=WORKTREE
+  inventory="$(mktemp)"
+  untracked="$(mktemp)"
+  trap 'rm -f -- "$inventory" "$untracked"' EXIT
+  git -c core.filemode=true diff --raw --no-renames -z "$base" -- . >"$inventory"
+  git -c core.filemode=true diff --cached --raw --no-renames -z "$base" -- . >>"$inventory"
+  git -c core.filemode=true diff --raw --no-renames -z -- . >>"$inventory"
+  git ls-files --others --exclude-standard -z -- . >"$untracked"
+  while IFS= read -r -d '' raw && IFS= read -r -d '' path; do
+    read -r oldmode newmode ignored <<<"${raw#:}"
+    check_path_modes "$path" "$oldmode" "$newmode"
+    seen["$path"]=true
+  done <"$inventory"
+  while IFS= read -r -d '' path; do
+    seen["$path"]=true
+  done <"$untracked"
+  for path in "${!seen[@]}"; do
+    # Inspect the actual worktree object, not just the index mode. The
+    # index can differ from the file read by local tests. Do not follow links.
+    actual=000000
+    if [ -L "$path" ]; then
+      actual=120000
+    elif [ -f "$path" ]; then
+      mode="$(stat -c '%a' -- "$path")"
+      actual=100644
+      if (( (8#$mode & 0111) != 0 )); then actual=100755; fi
+    elif [ -e "$path" ]; then
+      actual=040000
+    fi
+    check_path_modes "$path" 000000 "$actual"
+    paths+=("$path")
+    if [[ "$path" == *_test.go ]]; then
+      if { [ -f "$path" ] && [ ! -L "$path" ] &&
+           grep -Eq '^//(go:build| \+build)' "$path"; } ||
+         { git cat-file -e "$base:$path" 2>/dev/null &&
+           git show "$base:$path" | grep -E '^//(go:build| \+build)' >/dev/null; }; then
+        native=true
+      fi
+    fi
+  done
+  if [ "${#paths[@]}" -eq 0 ]; then
+    emit_scope
+    return
+  fi
+  result="$(printf '%s\0' "${paths[@]}" | classify_paths)"
+  if [ "$native" = true ]; then
+    result="${result/native_test_changed=false/native_test_changed=true}"
+  fi
+  printf '%s\n' "$result"
+)
+
+if [ "${1:-}" = "--worktree" ]; then
+  [ "$#" -eq 2 ] || { echo 'usage: ci-change-scope.sh --worktree BASE' >&2; exit 2; }
+  classify_worktree "$2"
+  exit 0
+fi
 
 if [ "${1:-}" = "--files" ]; then
   shift

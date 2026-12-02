@@ -65,21 +65,11 @@ if [ "$PLAN_ONLY" = false ] &&
   echo 'Local execution uses the checked-out worktree. Check out --head first, or use --plan for an arbitrary commit.' >&2
   exit 2
 fi
-scope="$(bash "$SCOPE" --range "$BASE" "$HEAD_REF")"
-if [ "$PLAN_ONLY" = false ] && [ -n "$(git status --porcelain --untracked-files=all)" ]; then
-  inventory="$(mktemp)"
-  trap 'rm -f -- "$inventory"' EXIT
-  git diff --no-renames --name-only -z "$BASE" -- . > "$inventory"
-  git ls-files --others --exclude-standard -z >> "$inventory"
-  mapfile -d '' -t paths < "$inventory"
-  rm -f -- "$inventory"
-  trap - EXIT
-  if [ "${#paths[@]}" -gt 0 ]; then
-    scope="$(bash "$SCOPE" --files "${paths[@]}")"
-  else
-    scope="$(bash "$SCOPE" --range "$BASE" "$BASE")"
-  fi
+if [ "$PLAN_ONLY" = false ] && [ -n "$(git -c core.filemode=true status --porcelain --untracked-files=all)" ]; then
+  scope="$(bash "$SCOPE" --worktree "$BASE")"
   echo 'Local validation includes the actual dirty worktree; it is not exact-commit evidence.' >&2
+else
+  scope="$(bash "$SCOPE" --range "$BASE" "$HEAD_REF")"
 fi
 printf '%s\n' "$scope"
 
@@ -108,16 +98,23 @@ if [ "$PLAN_ONLY" = true ]; then
   exit 0
 fi
 
-if [ "$(flag automation_changed)" = true ]; then
-  for source in scripts/ci-change-scope.sh scripts/dev-check.sh scripts/ci-reuse-pr-validation.sh tests/ci_change_scope.sh tests/ci_pr_validation_reuse.sh; do
+printf '%s\n' "$scope" | bash scripts/ci-run-automation.sh
+
+# Syntax-check actual existing tracked AND untracked shell sources before
+# expensive Go/build checks. A removed file is not an executable input.
+if [ "$(flag shell_changed)" = true ]; then
+  inventory="$(mktemp)"
+  trap 'rm -f -- "$inventory"' EXIT
+  git ls-files --cached --others --exclude-standard -z -- '*.sh' > "$inventory"
+  while IFS= read -r -d '' source; do
+    if [ ! -e "$source" ] && [ ! -L "$source" ]; then continue; fi
+    if [ -L "$source" ] || [ ! -f "$source" ]; then
+      echo "Cannot syntax-check nonregular shell input: $source" >&2; exit 1
+    fi
     bash -n "$source"
-  done
-  if [ "$(flag scope_checks)" = true ]; then bash tests/ci_change_scope.sh; fi
-  if [ "$(flag reuse_checks)" = true ]; then bash tests/ci_pr_validation_reuse.sh; fi
-  if [ "$(flag package_plan_checks)" = true ]; then
-    python3 -B -m unittest discover -s tests -p 'test_ci_go_packages.py'
-  fi
-  if [ "$(flag release_source_checks)" = true ]; then bash tests/release_source_snapshot.sh; fi
+  done < "$inventory"
+  rm -f -- "$inventory"
+  trap - EXIT
 fi
 
 if [ "$(flag go_changed)" = true ]; then
@@ -164,12 +161,8 @@ if [ "$(flag platform_policy_changed)" = true ]; then
   bash tests/platform_compatibility.sh
 fi
 
-if [ "$(flag shell_changed)" = true ]; then
-  while IFS= read -r -d '' source; do bash -n "$source"; done < <(git ls-files -z '*.sh')
-fi
-
 if [ "$(flag runtime_changed)" = false ] && [ "$(flag automation_changed)" = false ]; then
-  echo 'No runtime or automation changes: no tests required.'
+  echo 'No runtime or automation changes: no product tests required.'
 else
   echo 'Selected local development checks passed.'
   echo 'Privileged/platform/security suites shown in local_plan remain CI or dedicated-test-environment evidence.'

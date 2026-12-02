@@ -537,19 +537,19 @@ check_sync matching_squash reuse_validated_pr=false
 
 # Real package-shaped test paths: only the newly changed owning package.
 git switch -qc incremental-go "$base"
-mkdir -p internal/audit internal/executor
+mkdir -p internal/audit internal/config
 printf 'package audit\n' > internal/audit/audit_test.go
 git add internal/audit/audit_test.go
 git commit -qm 'first package test'
 go_prior="$(git rev-parse HEAD)"
 export TEST_HEAD="$go_prior"
-printf 'package executor\n' > internal/executor/code_sql_columns_test.go
-git add internal/executor/code_sql_columns_test.go
+printf 'package config\n' > internal/config/config_test.go
+git add internal/config/config_test.go
 git commit -qm 'independent package test'
 write_sync "$go_prior" "$(git rev-parse HEAD)" "$base"
 check_sync matching_squash "validated_pr_base=$go_prior"
 scope="$(bash "$ROOT/scripts/ci-change-scope.sh" --range "$go_prior" HEAD)"
-grep -qx 'go_targets=test:internal/executor' <<< "$scope"
+grep -qx 'go_targets=test:internal/config' <<< "$scope"
 grep -qx 'core_changed=false' <<< "$scope"
 # Divergent history cannot use the previous green run.
 git switch -q candidate
