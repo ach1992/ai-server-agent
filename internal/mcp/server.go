@@ -214,7 +214,7 @@ func instructions(cfg config.Config) string {
 	return fmt.Sprintf(`Configured workspace root is persistent.
 Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
 
-Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP). Build/test: run_command or start_job with job_status/job_output. Direct argv/JSON: run_program. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL; Host run_root_command, Guest managed_environment; verify role/login. Browser: browser_session_credential_login. Workspace labels are not project ACLs.
+Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP). Build/test: run_command or start_job with job_status/job_output. argv=run_program. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
 Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. Use run_root_command or privileged read_file/write_file only when necessary. On approval_required obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role)
 }
@@ -250,6 +250,19 @@ func textResult(text string, isError bool) *mcpsdk.CallToolResult {
 	}
 }
 
+// SDK v1.9 only auto-populates typed structured content on successful
+// calls. Agent failures carry a meaningful, existing executor envelope
+// (including operation identity, recovery offsets and error classification).
+// Explicitly attach that envelope for errors rather than losing it or
+// changing IsError. Ordinary successful calls use SDK schema validation.
+func executorTextResult(text string, resp executor.Response) *mcpsdk.CallToolResult {
+	result := textResult(text, !resp.OK)
+	if !resp.OK {
+		result.StructuredContent = resp
+	}
+	return result
+}
+
 func responseResult(resp executor.Response) (*mcpsdk.CallToolResult, executor.Response, error) {
 	return responseResultWithLimit(resp, config.DefaultRuntimeSettings().TextFallbackBytes)
 }
@@ -269,13 +282,13 @@ func responseResultWithLimit(resp executor.Response, maxTextFallbackBytes int) (
 		// example, NUL becomes \\u0000). Bound the serialized text result,
 		// not just the unencoded output field.
 		if len(b) <= maxTextFallbackBytes {
-			return textResult(string(b), !resp.OK), resp, nil
+			return executorTextResult(string(b), resp), resp, nil
 		}
 	}
 	// Keep critical failure, audit and recovery metadata for text-only clients.
 	// The complete structuredContent remains unchanged.
 	summary := diagnosticTextFallback(resp, maxTextFallbackBytes)
-	return textResult(summary, !resp.OK), resp, nil
+	return executorTextResult(summary, resp), resp, nil
 }
 
 func executorTransportErrorResult(err error) (*mcpsdk.CallToolResult, executor.Response, error) {
@@ -305,7 +318,7 @@ func executorTransportErrorResult(err error) (*mcpsdk.CallToolResult, executor.R
 			resp.OperatorHint = "No executor operation was dispatched. Resolve the failure before retrying if still intended."
 		}
 	}
-	return textResult(fmt.Sprintf("%s (status=%s, retryable=%t%s). %s", resp.Error, resp.Status, resp.Retryable, correlation, resp.OperatorHint), true), resp, nil
+	return executorTextResult(fmt.Sprintf("%s (status=%s, retryable=%t%s). %s", resp.Error, resp.Status, resp.Retryable, correlation, resp.OperatorHint), resp), resp, nil
 }
 
 func (s *Server) commandTimeoutMS() int64 {

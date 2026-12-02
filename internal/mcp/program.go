@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -19,9 +18,8 @@ type RunProgramInput struct {
 }
 
 // This schema is generated from the real wire types, except RawMessage means
-// arbitrary JSON, not an array of bytes. The SDK's typed AddTool currently
-// validates via float64-valued generic maps and re-marshals object arguments.
-// The raw handler preserves integers and JSON values exactly.
+// arbitrary JSON, not an array of bytes. SDK v1.9 preserves JSON numbers
+// through schema validation and typed result decoding.
 func programSchema[T any]() *jsonschema.Schema {
 	schema, err := jsonschema.For[T](&jsonschema.ForOptions{
 		TypeSchemas: map[reflect.Type]*jsonschema.Schema{
@@ -35,34 +33,20 @@ func programSchema[T any]() *jsonschema.Schema {
 }
 
 func (s *Server) registerProgramTool() {
-	s.mcp.AddTool(&mcpsdk.Tool{
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:         "run_program",
 		Description:  "Execute a program directly as aiworker with exact argv and text/JSON/base64 stdin; no shell expansion. stdout and stderr are distinct, with job_output recovery IDs when needed. May modify files or external systems. Use run_command for Bash. " + s.commandTimeoutDescription(),
 		InputSchema:  programSchema[RunProgramInput](),
 		OutputSchema: programSchema[executor.Response](),
 		Annotations:  annotations(false, true, false, true),
-	}, func(ctx context.Context, req *mcpsdk.CallToolRequest) (*mcpsdk.CallToolResult, error) {
-		var in RunProgramInput
-		dec := json.NewDecoder(bytes.NewReader(req.Params.Arguments))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&in); err != nil {
-			return textResult("invalid program arguments: "+err.Error(), true), nil
-		}
+	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in RunProgramInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{
 			Action: "run_program", Program: &in.Program, Workspace: in.Workspace,
 			ParseJSON: in.ParseJSON, TimeoutMS: s.commandTimeoutMS(),
 		})
-		var result *mcpsdk.CallToolResult
 		if err != nil {
-			result, resp, err = executorTransportErrorResult(err)
-		} else {
-			result, resp, err = s.responseResult(resp)
+			return executorTransportErrorResult(err)
 		}
-		if err != nil {
-			return nil, err
-		}
-		// Do not round-trip arbitrary JSON through a float64 interface map.
-		result.StructuredContent = resp
-		return result, nil
+		return s.responseResult(resp)
 	})
 }

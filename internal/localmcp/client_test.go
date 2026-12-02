@@ -74,8 +74,8 @@ func TestLocalMCPDynamicCatalog(t *testing.T) {
 	}
 	exact := strings.Contains(string(b), "9007199254740993")
 	t.Logf("SDK arbitrary structuredContent exact integer: %t (%s)", exact, b)
-	if os.Getenv("ASA_REQUIRE_MCP_EXACT_JSON") == "1" && !exact {
-		t.Fatal("generic forwarding qualification blocked by SDK numeric conversion")
+	if !exact {
+		t.Fatal("SDK numeric precision regression")
 	}
 	if _, err := s.CallTool(ctx, "added_later", json.RawMessage("[]")); err == nil {
 		t.Fatal("invalid arguments accepted")

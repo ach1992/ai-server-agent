@@ -86,6 +86,10 @@ func TestRunProgramMCPExactRequestAndFallback(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	encoded, err := json.Marshal(result.StructuredContent)
+	if err != nil || !strings.Contains(string(encoded), `"id":9007199254740993`) {
+		t.Fatalf("lossy structured output: %s %v", encoded, err)
+	}
 	text, ok := result.Content[0].(*mcpsdk.TextContent)
 	if !ok || !strings.Contains(text.Text, "9007199254740993") || !strings.Contains(text.Text, "warning") {
 		t.Fatalf("lossy text fallback: %+v", result.Content)

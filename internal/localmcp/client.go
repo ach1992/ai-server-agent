@@ -110,9 +110,8 @@ func (s *Session) ListTools(ctx context.Context, cursor string) (*mcp.ListToolsR
 
 // CallTool forwards the original argument object. It does not turn an
 // application-level isError result into a transport error or retry a call.
-// Result decoding currently follows the SDK's typed result contract; exact
-// numeric fidelity of arbitrary downstream structuredContent must be
-// qualified before exposing a general-purpose Agent forwarding tool.
+// SDK v1.9 preserves numbers in arbitrary structuredContent; the
+// downstream catalog and other content types still require qualification.
 func (s *Session) CallTool(ctx context.Context, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
 	if name == "" {
 		return nil, errors.New("tool name is required")
