@@ -117,7 +117,7 @@ func connectionContext(c net.Conn) (context.Context, context.CancelFunc) {
 
 func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 	switch req.Action {
-	case "service_access", "service_use", "managed_environment", "browser_admission_status", "browser_session_open", "browser_session_credential_login", "browser_session_flow", "browser_session_script", "browser_session_capture", "browser_session_trace", "browser_session_image", "browser_session_status", "browser_session_close", "run", "run_program", "runtime_list", "code_inspect", "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop", "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search", "workspace_search", "repository_environment", "repository_discover", "repository_inspect", "worktree_create", "worktree_remove":
+	case "service_access", "service_use", "managed_environment", "browser_admission_status", "browser_session_open", "browser_session_credential_login", "browser_session_flow", "browser_session_script", "browser_session_capture", "browser_session_trace", "browser_session_image", "browser_session_status", "browser_session_close", "run", "run_program", "local_mcp", "runtime_list", "code_inspect", "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop", "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search", "workspace_search", "repository_environment", "repository_discover", "repository_inspect", "worktree_create", "worktree_remove":
 		if !s.auth(req.Token) {
 			return Response{Error: "unauthorized"}
 		}
@@ -134,6 +134,8 @@ func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 			return s.browserSessionAction(ctx, req)
 		case "run", "run_program":
 			return s.runContext(ctx, req)
+		case "local_mcp":
+			return s.localMCPAction(ctx, req)
 		case "runtime_list":
 			return s.runtimeListContext(ctx, req)
 		case "code_inspect":
@@ -245,7 +247,6 @@ func newShellCommandContext(ctx context.Context, command, home, dir string) *exe
 }
 
 func (s *Server) commandContext(ctx context.Context, req Request) (*exec.Cmd, policy.Decision) {
-	dec := s.guard.Evaluate(executionIntent(req), req.Root)
 	home := filepath.Join(s.cfg.StateDir, "worker-home")
 	dir := s.cfg.WorkspaceDir
 	if req.Workspace != "" {
@@ -255,6 +256,7 @@ func (s *Server) commandContext(ctx context.Context, req Request) (*exec.Cmd, po
 		home = "/root"
 		dir = "/root"
 	}
+	dec := s.executionPolicy(req, dir)
 	var cmd *exec.Cmd
 	if req.Program != nil {
 		cmd = configureProcessCommand(newProgramCommand(ctx, *req.Program, dir), home, dir)
@@ -445,20 +447,24 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		out.preview = newBoundedOutputCollector(maxSyncOutputBytes / 2)
 		stderr.preview = newBoundedOutputCollector(maxSyncOutputBytes / 2)
 	}
-	var secretFilter *credentialOutputRedactor
+	var secretFilter, secretStderrFilter *credentialOutputRedactor
 	if secretValue != "" {
 		secretFD, err := provisionPrivateHostFD(secretValue)
 		if err != nil {
-			return s.finishActionAudit(req, "run", "root", req.Command, dec.Category, started,
+			return s.finishActionAudit(req, auditAction, "root", intent, dec.Category, started,
 				fileError("private_root_descriptor_unavailable", "dependency", err))
 		}
 		defer secretFD.Close()
-		// Root Bash receives its script via stdin, so a dedicated inherited fd
-		// is necessary to avoid script corruption or secrets in process argv.
+		// Keep command/program stdin independent of the private credential.
+		// The selected root process explicitly consumes the inherited fd.
 		cmd.ExtraFiles = append(cmd.ExtraFiles, secretFD)
 		cmd.Env = append(cmd.Env, "ASA_SERVICE_SECRET_FD=3")
 		secretFilter = &credentialOutputRedactor{to: out, secret: []byte(secretValue)}
 		cmd.Stdout, cmd.Stderr = secretFilter, secretFilter
+		if stderr != nil {
+			secretStderrFilter = &credentialOutputRedactor{to: stderr, secret: []byte(secretValue)}
+			cmd.Stderr = secretStderrFilter
+		}
 	} else {
 		cmd.Stdout, cmd.Stderr = out, out
 		if stderr != nil {
@@ -526,7 +532,11 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		err = cmd.Run()
 	}
 	if secretFilter != nil {
-		if filterErr := secretFilter.Flush(); filterErr != nil {
+		filterErr := secretFilter.Flush()
+		if secretStderrFilter != nil {
+			filterErr = errors.Join(filterErr, secretStderrFilter.Flush())
+		}
+		if filterErr != nil {
 			err = errors.Join(err, fmt.Errorf("private command output filter failed: %w", filterErr))
 		}
 		// The exact bound reference is marked used only when execution started;
@@ -737,7 +747,7 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 	// connecting; otherwise the decoder would reject a valid raw-size batch
 	// with a transport error rather than a bounded resource result.
 	if req.Action == "workspace_write" || req.Action == "workspace_apply_edits" ||
-		req.Action == "workspace_read" || req.Action == "workspace_transfer" || req.Action == "workspace_text_search" || req.Action == "service_use" || req.Action == "run_program" || req.Program != nil {
+		req.Action == "workspace_read" || req.Action == "workspace_transfer" || req.Action == "workspace_text_search" || req.Action == "service_use" || req.Action == "run_program" || req.Program != nil || req.Action == "local_mcp" {
 		wire, err := json.Marshal(req)
 		if err != nil {
 			resp := fileError("invalid_request", "validation", err)

@@ -73,6 +73,7 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		"debug_launch":           "dap",
 		"run_command":            "bash",
 		"run_program":            "argv",
+		"local_mcp":              "downstream",
 		"start_job":              "persistent worker task",
 		"terminal_open":          "pty",
 		"browser_e2e":            "browser steps",
@@ -106,7 +107,7 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 	const maxAverageDescriptionBytes = 260
 	// Inventory changes require an explicit count update and current
 	// tool-reference contract; installed Stable catalogs remain versioned.
-	const expectedCatalogCount = 67
+	const expectedCatalogCount = 68
 	if len(rows) != expectedCatalogCount {
 		t.Fatalf("MCP tools/list count = %d; expected %d (update docs/TOOL-REFERENCE.md on intentional change)", len(rows), expectedCatalogCount)
 	}

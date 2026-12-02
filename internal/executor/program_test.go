@@ -12,6 +12,7 @@ import (
 
 	"github.com/ach1992/ai-server-agent/internal/config"
 	"github.com/ach1992/ai-server-agent/internal/policy"
+	"github.com/ach1992/ai-server-agent/internal/serviceaccess"
 )
 
 func programTestServer(t *testing.T) *Server {
@@ -88,7 +89,7 @@ func TestStructuredProgramBinaryAndValidation(t *testing.T) {
 	text := "text"
 	for _, req := range []Request{
 		{Action: "run_program"},
-		{Action: "run_program", Root: true, Program: &ProgramSpec{Executable: "true"}},
+		{Action: "run_program", CredentialRef: "svc_fixture", Program: &ProgramSpec{Executable: "true"}},
 		{Action: "run_program", Command: "true", Program: &ProgramSpec{Executable: "true"}},
 		{Action: "run_program", Program: &ProgramSpec{Executable: "cat", Stdin: &text, StdinJSON: json.RawMessage("null")}},
 		{Action: "run_program", Program: &ProgramSpec{Executable: "cat", Args: []string{"bad\x00arg"}}},
@@ -160,7 +161,7 @@ func TestStructuredProgramValidationWithoutRoot(t *testing.T) {
 	text := "text"
 	for _, req := range []Request{
 		{Action: "run_program"},
-		{Action: "run_program", Root: true, Program: &ProgramSpec{Executable: "true"}},
+		{Action: "run_program", CredentialRef: "svc_fixture", Program: &ProgramSpec{Executable: "true"}},
 		{Action: "run_program", Command: "true", Program: &ProgramSpec{Executable: "true"}},
 		{Action: "run_program", Program: &ProgramSpec{Executable: "cat", Stdin: &text, StdinJSON: json.RawMessage("null")}},
 		{Action: "run_program", Program: &ProgramSpec{Executable: "cat", Args: []string{"bad\x00arg"}}},
@@ -168,5 +169,127 @@ func TestStructuredProgramValidationWithoutRoot(t *testing.T) {
 		if bad := executionInputError(req); bad == nil || bad.ErrorClass != "validation" {
 			t.Fatalf("invalid structured input accepted: %+v", req)
 		}
+	}
+}
+
+func TestStructuredRootProgramPolicy(t *testing.T) {
+	// Guard decisions are exercised without executing privileged operations.
+	s := &Server{guard: policy.New([]string{"/etc/ai-server-agent"})}
+	for _, p := range []ProgramSpec{
+		{Executable: "/bin/systemctl", Args: []string{"restart", "ai-server-agent.service"}},
+		{Executable: "rm", Args: []string{"-r", "-f", "/tmp/disposable-fixture"}},
+		{Executable: "/bin/bash", StdinJSON: json.RawMessage(`"reboot"`)},
+		{Executable: "/usr/bin/cat", Args: []string{"/etc/ai-server-agent/config.json"}},
+	} {
+		req := Request{Action: "run_program", Root: true, Program: &p}
+		resp := s.runContext(context.Background(), req)
+		if resp.OK || resp.ErrorCode != "approval_required" || resp.ProcessStarted != nil {
+			t.Fatalf("root approval parity lost for %s: %+v", p.Executable, resp)
+		}
+	}
+	p := ProgramSpec{Executable: "/usr/bin/printf", Args: []string{"%s", "rm -rf /tmp/disposable-fixture"}}
+	if dec := s.executionPolicy(Request{Root: true, Program: &p}, "/root"); !dec.Allowed || dec.RequiresApproval {
+		t.Fatalf("literal external print wrongly gated: %+v", dec)
+	}
+}
+
+func TestStructuredRootProgramIdentity(t *testing.T) {
+	s := programTestServer(t)
+	resp := s.runContext(context.Background(), Request{Action: "run_program", Root: true, Program: &ProgramSpec{Executable: "id", Args: []string{"-u"}}})
+	if !resp.OK || strings.TrimSpace(resp.Output) != "0" || resp.Stderr == nil {
+		t.Fatalf("root identity: %+v", resp)
+	}
+}
+
+func TestStructuredRootProgramCredentialRedaction(t *testing.T) {
+	s := programTestServer(t)
+	s.cfg.InstanceID = "asa_program_fixture"
+	const private = "test-only-structured-root-secret"
+	store := serviceaccess.New(s.cfg.StateDir)
+	meta, err := store.Register(serviceaccess.Registration{HostID: s.cfg.InstanceID, Service: "fixture", Username: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Enroll(meta.ID, "password", "test", private, 7, false); err != nil {
+		t.Fatal(err)
+	}
+	input := "data remains stdin"
+	spec := ProgramSpec{Executable: "/bin/bash", Args: []string{"-c", `IFS= read -r password <&3; IFS= read -r data || true; printf 'stdout:%s:%s' "$data" "$password"; printf 'stderr:%s' "$password" >&2`}, Stdin: &input}
+	resp := s.runContext(context.Background(), Request{Action: "run_program", Root: true, Program: &spec, CredentialRef: meta.ID, PrincipalID: "direct-default", PrincipalClass: "direct"})
+	if !resp.OK || resp.Stderr == nil || resp.Output != "stdout:data remains stdin:[REDACTED]" || resp.Stderr.Output != "stderr:[REDACTED]" {
+		t.Fatalf("private root stream contract failed: ok=%t error=%q stdoutBytes=%d stderrPresent=%t", resp.OK, resp.Error, resp.BytesReturned, resp.Stderr != nil)
+	}
+}
+
+func TestStructuredPersistentJobHelper(t *testing.T) {
+	s := newSyncOutputTestServer(t)
+	s.workerGID = uint32(os.Getegid())
+	raw := json.RawMessage(`{"id":9007199254740993,"items":[null,true]}`)
+	for i, p := range []ProgramSpec{
+		{Executable: "/bin/bash", Args: []string{"-c", "cat; printf 'diagnostic' >&2; exit 7"}, StdinJSON: raw},
+		{Executable: "/bin/bash", Args: []string{"-c", "kill -TERM $$"}},
+		{Executable: "asa-job-fixture-nonexistent"},
+	} {
+		id := []string{"70001", "70002", "70003"}[i]
+		paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), id)
+		req := Request{Action: "start_job", Program: &p, Workspace: s.cfg.StateDir}
+		if err := s.prepareJobFiles(paths, req); err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := os.ReadFile(paths.command)
+		if err != nil || !json.Valid(encoded) {
+			t.Fatalf("structured handoff: %v", err)
+		}
+		code := RunJobHelper([]string{"--command-file", paths.command, "--log-file", paths.log, "--status-file", paths.status, "--started-file", paths.started, "--program", "--stderr-file", paths.stderr})
+		status, _, err := s.readJobStatusValue(paths.status)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := terminalJobResponse(status, id)
+		out := s.jobOutputBounded(Request{JobID: id})
+		stderr := s.jobOutputBounded(Request{JobID: id, JobStream: "stderr"})
+		if !resp.OK || resp.ProcessStarted == nil || !out.OK || !stderr.OK {
+			t.Fatalf("program job: %+v %+v %+v", resp, out, stderr)
+		}
+		switch i {
+		case 0:
+			if code != 7 || resp.ExitCode != 7 || !*resp.ProcessStarted || out.Output != string(raw) || stderr.Output != "diagnostic" {
+				t.Fatalf("structured job result: %+v %+v %+v", resp, out, stderr)
+			}
+		case 1:
+			if resp.Signal != 15 || resp.ExitCode != -1 || !*resp.ProcessStarted {
+				t.Fatalf("signal status: %+v", resp)
+			}
+		case 2:
+			if code != jobRunnerFailureExit || *resp.ProcessStarted || resp.ExitCode != -1 || !strings.Contains(stderr.Output, "program start failed") {
+				t.Fatalf("startup failure: %+v %+v", resp, stderr)
+			}
+		}
+		if b, err := os.ReadFile(paths.command); !os.IsNotExist(err) && (err != nil || len(b) != 0) {
+			t.Fatalf("handoff not retired: %v", err)
+		}
+		if err := removeJobPaths(paths); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(paths.stderr); !os.IsNotExist(err) {
+			t.Fatalf("stderr cleanup: %v", err)
+		}
+	}
+	legacy := terminalJobResponse("7", "legacy")
+	if !legacy.OK || legacy.ExitCode != 7 || legacy.ProcessStarted != nil {
+		t.Fatalf("legacy status changed: %+v", legacy)
+	}
+}
+
+func TestStructuredJobFingerprint(t *testing.T) {
+	s := &Server{token: "isolated-fingerprint-key", cfg: config.Config{WorkspaceDir: "/tmp"}}
+	base := Request{Root: true, Program: &ProgramSpec{Executable: "cat", StdinJSON: json.RawMessage("123")}}
+	p := *base.Program
+	p.StdinJSON = json.RawMessage("124")
+	different := base
+	different.Program = &p
+	legacy := Request{Root: true, Command: executionIntent(base)}
+	if s.jobFingerprint(base) == s.jobFingerprint(different) || s.jobFingerprint(base) == s.jobFingerprint(legacy) {
+		t.Fatal("structured idempotency fingerprint failed to bind input/mode")
 	}
 }

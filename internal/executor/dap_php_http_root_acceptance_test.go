@@ -1117,6 +1117,12 @@ func signalPinnedPHPHTTPFixtureRunner(ctx context.Context, pin *os.File, afterFi
 // as the original systemd service runner. Production uses the same
 // RunJobHelper entry point in cmd/ai-server-agent/main.go.
 func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "local-mcp-worker" {
+		os.Exit(RunLocalMCPWorker(os.Stdin, os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "local-mcp-fixture" {
+		os.Exit(runLocalMCPFixture())
+	}
 	if len(os.Args) > 1 && os.Args[1] == "job-runner" {
 		os.Exit(RunJobHelper(os.Args[2:]))
 	}

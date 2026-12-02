@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -20,11 +21,11 @@ import (
 // Telyx-specific knowledge. A worker-side caller owns authorization, process
 // lifecycle, configuration and the choice of workspace.
 type Target struct {
-	Executable string
-	Args       []string
-	Workspace  string
-	Endpoint   string
-	UnixSocket string
+	Executable string   `json:"executable,omitempty" jsonschema:"Explicit installed program or executable path for stdio"`
+	Args       []string `json:"args,omitempty" jsonschema:"Literal stdio launch arguments"`
+	Workspace  string   `json:"-"`
+	Endpoint   string   `json:"endpoint,omitempty" jsonschema:"Local Streamable HTTP endpoint; loopback address or HTTP Host with unix_socket"`
+	UnixSocket string   `json:"unix_socket,omitempty" jsonschema:"Absolute owner-accessible Unix socket path for private HTTP"`
 }
 
 // Session owns one native SDK client session. Keep it on the worker side;
@@ -48,6 +49,10 @@ func Open(ctx context.Context, target Target, stderr io.Writer) (*Session, error
 		cmd := exec.Command(target.Executable, target.Args...)
 		cmd.Dir = target.Workspace
 		cmd.Stderr = stderr
+		// The direct server shares its worker helper's process group. If
+		// the helper disappears, the direct child must not retain a new
+		// independently owned MCP session.
+		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 		transport = &mcp.CommandTransport{Command: cmd}
 	case target.Endpoint != "":
 		if len(target.Args) != 0 || target.Workspace != "" {

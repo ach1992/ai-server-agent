@@ -98,13 +98,14 @@ type RootRunInput struct {
 	Approval      bool   `json:"approval,omitempty" jsonschema:"Set true only after explicit user approval when a previous call returned approval_required"`
 }
 type StartJobInput struct {
-	Workspace   string `json:"workspace,omitempty" jsonschema:"Optional existing worker CWD under workspace root; forbidden for root jobs"`
-	Kind        string `json:"kind,omitempty" jsonschema:"task (default) or service; service is a long-running foreground process"`
-	Label       string `json:"label,omitempty" jsonschema:"Non-secret label (max 48 ASCII letters/digits/dot/dash/underscore; start alphanumeric); required for service"`
-	Command     string `json:"command" jsonschema:"Command to run as a persistent background job"`
-	Root        bool   `json:"root,omitempty" jsonschema:"Run as root instead of aiworker"`
-	Approval    bool   `json:"approval,omitempty" jsonschema:"Set true only after explicit user approval when a previous call returned approval_required"`
-	OperationID string `json:"operation_id,omitempty" jsonschema:"Optional caller-generated idempotency key; retry the same material request with the same key after a lost response"`
+	Workspace   string                `json:"workspace,omitempty" jsonschema:"Optional existing worker CWD under workspace root; forbidden for root jobs"`
+	Kind        string                `json:"kind,omitempty" jsonschema:"task (default) or service; service is a long-running foreground process"`
+	Label       string                `json:"label,omitempty" jsonschema:"Non-secret label (max 48 ASCII letters/digits/dot/dash/underscore; start alphanumeric); required for service"`
+	Command     string                `json:"command,omitempty" jsonschema:"Bash command; select either command or program"`
+	Program     *executor.ProgramSpec `json:"program,omitempty" jsonschema:"Direct program with literal argv and optional stdin instead of Bash"`
+	Root        bool                  `json:"root,omitempty" jsonschema:"Run as root instead of aiworker"`
+	Approval    bool                  `json:"approval,omitempty" jsonschema:"Set true only after explicit user approval when a previous call returned approval_required"`
+	OperationID string                `json:"operation_id,omitempty" jsonschema:"Optional caller-generated idempotency key; retry the same material request with the same key after a lost response"`
 }
 type RuntimeListInput struct {
 	Workspace string `json:"workspace,omitempty" jsonschema:"Optional exact canonical existing worker directory filter"`
@@ -114,6 +115,7 @@ type JobInput struct {
 	JobID string `json:"job_id" jsonschema:"Persistent job id"`
 }
 type JobOutputInput struct {
+	Stream string `json:"stream,omitempty" jsonschema:"Default stdout (merged log for Bash); stderr selects the separate structured-program log"`
 	JobID  string `json:"job_id" jsonschema:"Persistent job id"`
 	Offset int64  `json:"offset,omitempty" jsonschema:"Byte offset to start reading at"`
 	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum bytes to read; maximum 1048576"`
@@ -214,7 +216,7 @@ func instructions(cfg config.Config) string {
 	return fmt.Sprintf(`Configured workspace root is persistent.
 Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
 
-Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP). Build/test: run_command or start_job with job_status/job_output. argv=run_program. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
+Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP). Build/test: run_command or start_job with job_status/job_output. argv=run_program/local_mcp. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
 Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. Use run_root_command or privileged read_file/write_file only when necessary. On approval_required obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role)
 }
@@ -357,6 +359,7 @@ func (s *Server) registerTools() {
 	})
 
 	s.registerProgramTool()
+	s.registerLocalMCPTool()
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "run_root_command",
@@ -372,10 +375,11 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "start_job",
-		Description: "Start a persistent worker task or labeled service (optionally authorized root) through systemd; it survives MCP disconnect. Its Bash command may set task-local TMPDIR/GOTMPDIR without affecting other jobs. Provide stable operation_id to recover uncertain launches via job_status; do not retry with a new ID. A successful launch does not prove service readiness. Root jobs cannot use worker CWD.",
+		Description: "Start a persistent worker task or labeled service (optionally authorized root) through systemd; survives MCP disconnect. Select Bash command or direct program (argv/stdin; separate stderr via job_output). Provide stable operation_id for uncertain launch recovery; do not retry with a new ID. Bash may set task-local TMPDIR/GOTMPDIR. Launch does not prove readiness. Root jobs cannot use worker CWD.",
+		InputSchema: programSchema[StartJobInput](),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input StartJobInput) (*mcpsdk.CallToolResult, executor.Response, error) {
-		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "start_job", Command: input.Command, Workspace: input.Workspace, Kind: input.Kind, Label: input.Label, Root: input.Root, Approval: input.Approval, OperationID: input.OperationID})
+		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "start_job", Command: input.Command, Program: input.Program, Workspace: input.Workspace, Kind: input.Kind, Label: input.Label, Root: input.Root, Approval: input.Approval, OperationID: input.OperationID})
 		if err != nil {
 			return executorTransportErrorResult(err)
 		}
@@ -400,11 +404,14 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_output", Description: "Read a chunk of persistent job stdout/stderr without requiring the original MCP connection to remain open.", Annotations: annotations(true, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_output", Description: "Read an offset window of a persistent job or retained synchronous output. Default log is stdout for a structured job, merged output for Bash; select stream=stderr for the separate structured job stderr.", Annotations: annotations(true, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobOutputInput) (*mcpsdk.CallToolResult, executor.Response, error) {
-			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "job_output", JobID: input.JobID, Offset: input.Offset, Limit: input.Limit})
+			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "job_output", JobID: input.JobID, JobStream: input.Stream, Offset: input.Offset, Limit: input.Limit})
 			if err != nil {
 				return executorTransportErrorResult(err)
+			}
+			if input.Stream == "stderr" && resp.OK && resp.JobStream != "stderr" {
+				return s.responseResult(executor.Response{Error: "executor did not confirm the separate stderr stream", ErrorCode: "job_stream_unavailable", ReasonCode: "job_stream_unavailable", ErrorClass: "compatibility"})
 			}
 			return s.responseResult(resp)
 		})

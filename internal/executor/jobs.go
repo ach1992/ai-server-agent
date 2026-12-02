@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/config"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -103,6 +104,7 @@ func runBoundedJobSystemd(parent context.Context, timeout time.Duration, program
 type jobPaths struct {
 	command string
 	log     string
+	stderr  string
 	status  string
 	started string
 }
@@ -130,9 +132,10 @@ type jobLogHeader struct {
 }
 
 type jobLogWriter struct {
-	mu sync.Mutex
-	f  *os.File
-	h  jobLogHeader
+	mu      sync.Mutex
+	f       *os.File
+	h       jobLogHeader
+	failure error
 }
 
 type completedJobArtifact struct {
@@ -141,13 +144,16 @@ type completedJobArtifact struct {
 }
 
 func (s *Server) startJobBounded(req Request) (resp Response) {
-	if bad := commandInputError(req.Command); bad != nil {
+	if bad := executionInputError(req); bad != nil {
 		return *bad
+	}
+	if req.Program != nil && (req.ParseJSON || req.CredentialRef != "") {
+		return fileError("invalid_job_program_options", "validation", errors.New("persistent jobs deliver output through job_output; protected credential descriptors belong to synchronous root execution"))
 	}
 	if req.Root && req.Workspace != "" {
 		return fileError("invalid_workspace", "validation", errors.New("worker workspace cannot be supplied for a root job"))
 	}
-	dec := s.guard.Evaluate(req.Command, req.Root)
+	dec := s.executionPolicy(req, "/root")
 	if !dec.Allowed {
 		return Response{Error: dec.Reason, ReasonCode: "policy_denied", ErrorCode: "policy_denied", ErrorClass: "policy"}
 	}
@@ -199,11 +205,11 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 		req.OperationID = "@internal-" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	}
 	auditStarted := time.Now()
-	if blocked := s.beginActionAudit(req, "start_job", auditMode(req.Root), req.Command, dec.Category); blocked != nil {
+	if blocked := s.beginActionAudit(req, "start_job", auditMode(req.Root), executionIntent(req), dec.Category); blocked != nil {
 		return *blocked
 	}
 	defer func() {
-		resp = s.finishActionAudit(req, "start_job", auditMode(req.Root), req.Command, dec.Category, auditStarted, resp)
+		resp = s.finishActionAudit(req, "start_job", auditMode(req.Root), executionIntent(req), dec.Category, auditStarted, resp)
 	}()
 
 	jobsDir, claimsDir, err := s.ensureJobState()
@@ -513,6 +519,9 @@ func (s *Server) launchPreparedJobWithTimeout(req Request, paths jobPaths, id st
 		"--status-file", paths.status,
 		"--started-file", paths.started,
 	)
+	if req.Program != nil {
+		args = append(args, "--program", "--stderr-file", paths.stderr)
+	}
 
 	result, err := runBoundedJobSystemd(context.Background(), timeout, "systemd-run", args...)
 	if err != nil {
@@ -628,7 +637,11 @@ func (s *Server) prepareJobFiles(paths jobPaths, req Request) error {
 		fileUID, fileGID = s.workerUID, s.workerGID
 	}
 	created := []string{}
-	for _, path := range []string{paths.log, paths.status, paths.started, paths.command} {
+	files := []string{paths.log, paths.status, paths.started, paths.command}
+	if req.Program != nil {
+		files = append(files, paths.stderr)
+	}
+	for _, path := range files {
 		if err := createJobFile(path, fileUID, fileGID); err != nil {
 			for _, p := range created {
 				_ = os.Remove(p)
@@ -636,6 +649,17 @@ func (s *Server) prepareJobFiles(paths jobPaths, req Request) error {
 			return err
 		}
 		created = append(created, path)
+	}
+	if req.Program != nil {
+		// Reserve only the additional stream for this structured job.
+		// Existing Bash jobs and configured slot counts do not change.
+		s.syncSpoolMu.Lock()
+		err := s.reserveJobStderr(paths.stderr)
+		s.syncSpoolMu.Unlock()
+		if err != nil {
+			cleanupJobPaths(paths)
+			return err
+		}
 	}
 	if err := os.Chmod(paths.command, 0600); err != nil {
 		cleanupJobPaths(paths)
@@ -646,7 +670,12 @@ func (s *Server) prepareJobFiles(paths jobPaths, req Request) error {
 		cleanupJobPaths(paths)
 		return err
 	}
-	if _, err = io.WriteString(f, req.Command); err == nil {
+	if req.Program != nil {
+		err = json.NewEncoder(f).Encode(req.Program)
+	} else {
+		_, err = io.WriteString(f, req.Command)
+	}
+	if err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()
@@ -664,6 +693,7 @@ func jobPathsFor(jobsDir, id string) jobPaths {
 	return jobPaths{
 		command: filepath.Join(jobsDir, id+".cmd"),
 		log:     filepath.Join(jobsDir, id+".log"),
+		stderr:  filepath.Join(jobsDir, id+".stderr.log"),
 		status:  filepath.Join(jobsDir, id+".status"),
 		started: filepath.Join(jobsDir, id+".started"),
 	}
@@ -671,7 +701,7 @@ func jobPathsFor(jobsDir, id string) jobPaths {
 
 func removeJobPaths(paths jobPaths) error {
 	var firstErr error
-	for _, path := range []string{paths.command, paths.log, paths.status, paths.started} {
+	for _, path := range []string{paths.command, paths.log, paths.status, paths.started, paths.stderr} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
 			firstErr = fmt.Errorf("remove job artifact %s: %w", path, err)
 		}
@@ -735,7 +765,11 @@ func legacyOperationClaimName(operationID string) string {
 
 func (s *Server) jobFingerprint(req Request) string {
 	mac := hmac.New(sha256.New, []byte(s.token))
-	_, _ = io.WriteString(mac, "persistent-job-v1\x00")
+	if req.Program != nil {
+		_, _ = io.WriteString(mac, "persistent-program-job-v1\x00")
+	} else {
+		_, _ = io.WriteString(mac, "persistent-job-v1\x00")
+	}
 	if req.Root {
 		_, _ = io.WriteString(mac, "root\x00")
 	} else {
@@ -756,7 +790,7 @@ func (s *Server) jobFingerprint(req Request) string {
 		}
 	}
 	_, _ = io.WriteString(mac, cwd+"\x00"+kind+"\x00"+req.Label+"\x00")
-	_, _ = mac.Write([]byte(req.Command))
+	_, _ = mac.Write([]byte(executionIntent(req)))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
@@ -1070,20 +1104,29 @@ func terminalJobResponse(status, jobID string) Response {
 	if status == jobStatusUnknown || status == jobStatusStopped {
 		return unknownJobLaunchResponse(jobID, "persistent job ended without a trusted terminal exit status; completion cannot be proven")
 	}
-	code, err := strconv.Atoi(status)
+	result, err := parseJobExit(status)
 	if err != nil {
-		return jobStateError("job_status_unavailable", fmt.Errorf("invalid terminal job status for %s", jobID))
+		return jobStateError("job_status_unavailable", fmt.Errorf("invalid terminal job status for %s: %w", jobID, err))
 	}
-	return Response{
+	code := strconv.Itoa(result.ExitCode)
+	resp := Response{
 		OK:             true,
 		Status:         "completed",
-		Output:         status,
+		Output:         code,
 		OutputEncoding: "utf-8",
-		BytesSeen:      int64(len(status)),
-		BytesReturned:  int64(len(status)),
-		ExitCode:       code,
+		BytesSeen:      int64(len(code)),
+		BytesReturned:  int64(len(code)),
+		ExitCode:       result.ExitCode,
+		Signal:         result.Signal,
+		ProcessStarted: result.ProcessStarted,
 		JobID:          jobID,
 	}
+	if result.OutputIncomplete {
+		resp.OK = false
+		resp.Error, resp.ErrorCode, resp.ReasonCode, resp.ErrorClass =
+			"program job ended but its complete retained output could not be verified", "output_capture_unavailable", "output_capture_unavailable", "data"
+	}
+	return resp
 }
 
 func (s *Server) persistentTaskCapacity() int {
@@ -1289,7 +1332,7 @@ func (s *Server) cleanupCompletedJobArtifacts(jobsDir, claimsDir string) error {
 			}
 		}
 		if status != jobStatusUnknown && status != jobStatusStopped {
-			if _, err := strconv.Atoi(status); err != nil {
+			if _, err := parseJobExit(status); err != nil {
 				return fmt.Errorf("invalid job status file: %s", paths.status)
 			}
 		}
@@ -1379,7 +1422,7 @@ func (s *Server) readJobStatusValue(path string) (string, time.Time, error) {
 	}
 	status := strings.TrimSpace(string(b))
 	if status != "" && status != jobStatusUnknown && status != jobStatusStopped {
-		if _, err := strconv.Atoi(status); err != nil {
+		if _, err := parseJobExit(status); err != nil {
 			return "", time.Time{}, fmt.Errorf("invalid job status file: %s", path)
 		}
 	}
@@ -1592,17 +1635,34 @@ func jobStateError(code string, err error) Response {
 	}
 }
 
-func (s *Server) jobOutputBounded(req Request) Response {
+func (s *Server) jobOutputBounded(req Request) (resp Response) {
+	defer func() {
+		if resp.OK && req.JobStream == "stderr" {
+			resp.JobStream = "stderr"
+		}
+	}()
 	id, err := safeID(req.JobID)
 	if err != nil {
 		return Response{Error: err.Error(), ReasonCode: "invalid_job_id", ErrorCode: "invalid_job_id", ErrorClass: "validation"}
 	}
-	path := filepath.Join(s.cfg.StateDir, "jobs", id+".log")
+	paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), id)
+	path := paths.log
+	switch req.JobStream {
+	case "", "stdout":
+		// Default remains the merged log for Bash, stdout for a program.
+	case "stderr":
+		path = paths.stderr
+	default:
+		return fileError("invalid_job_stream", "validation", errors.New("stream must be stdout or stderr"))
+	}
 	f, err := s.openJobFile(path)
 	if err != nil {
 		code := "job_output_unavailable"
 		if os.IsNotExist(err) {
 			code = "job_not_found"
+			if req.JobStream == "stderr" {
+				code = "job_stream_unavailable"
+			}
 		}
 		return Response{Error: err.Error(), ReasonCode: code, ErrorCode: code, ErrorClass: "state"}
 	}
@@ -1713,21 +1773,46 @@ func RunJobHelper(args []string) int {
 	logPath := fs.String("log-file", "", "")
 	statusPath := fs.String("status-file", "", "")
 	startedPath := fs.String("started-file", "", "")
-	if err := fs.Parse(args); err != nil || *commandPath == "" || *logPath == "" || *statusPath == "" || *startedPath == "" {
+	program := fs.Bool("program", false, "")
+	stderrPath := fs.String("stderr-file", "", "")
+	if err := fs.Parse(args); err != nil || *commandPath == "" || *logPath == "" || *statusPath == "" || *startedPath == "" || (*program != (*stderrPath != "")) {
 		return jobRunnerFailureExit
 	}
 
 	logWriter, err := newJobLogWriter(*logPath)
 	if err != nil {
 		_ = retireRunnerCommandHandoff(*commandPath)
-		_ = writeJobStatus(*statusPath, jobRunnerFailureExit)
+		if *program {
+			_ = writeJobStatusText(*statusPath, (jobProgramExit{ExitCode: -1, ProcessStarted: boolPtr(false), OutputIncomplete: true}).status())
+		} else {
+			_ = writeJobStatus(*statusPath, jobRunnerFailureExit)
+		}
 		return jobRunnerFailureExit
 	}
 	defer logWriter.Close()
 
 	exitCode := jobRunnerFailureExit
+	var programExit *jobProgramExit
+	if *program {
+		programExit = &jobProgramExit{ExitCode: -1, ProcessStarted: boolPtr(false)}
+	}
 	defer func() {
-		if err := writeJobStatus(*statusPath, exitCode); err != nil {
+		var err error
+		if programExit != nil {
+			// Both structured streams must be flushed before a terminal
+			// record represents the captured result as complete.
+			if closeErr := logWriter.Close(); closeErr != nil {
+				programExit.OutputIncomplete = true
+			}
+			// Do not write to the already closed ring on status failure.
+			if err := writeJobStatusText(*statusPath, programExit.status()); err != nil {
+				fmt.Fprintf(os.Stderr, "[agent job runner could not persist exit status: %v]\n", err)
+			}
+			return
+		} else {
+			err = writeJobStatus(*statusPath, exitCode)
+		}
+		if err != nil {
 			_, _ = logWriter.Write([]byte("\n[agent job runner could not persist exit status]\n"))
 		}
 	}()
@@ -1739,12 +1824,20 @@ func RunJobHelper(args []string) int {
 		_, _ = logWriter.Write([]byte("\n[agent job runner could not persist start marker]\n"))
 		return exitCode
 	}
-	command, err := readAndRemoveJobCommand(*commandPath)
+	commandLimit := maxCommandBytes
+	if *program {
+		commandLimit = maxExecutorRequestBytes
+	}
+	command, err := readAndRemoveJobCommandBounded(*commandPath, commandLimit)
 	if err != nil {
 		_, _ = logWriter.Write([]byte("\n[agent job runner rejected protected command handoff]\n"))
 		return exitCode
 	}
 
+	if *program {
+		exitCode = runJobProgram(command, logWriter, *stderrPath, programExit)
+		return exitCode
+	}
 	cmd := exec.Command("/bin/bash", "--noprofile", "--norc", "-s")
 	cmd.Stdin = bytes.NewReader(command)
 	cmd.Stdout = logWriter
@@ -1766,7 +1859,11 @@ func commandExitCode(err error) int {
 	return jobRunnerFailureExit
 }
 
-func readAndRemoveJobCommand(path string) (command []byte, retErr error) {
+func readAndRemoveJobCommand(path string) ([]byte, error) {
+	return readAndRemoveJobCommandBounded(path, maxCommandBytes)
+}
+
+func readAndRemoveJobCommandBounded(path string, limit int) (command []byte, retErr error) {
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
@@ -1794,11 +1891,11 @@ func readAndRemoveJobCommand(path string) (command []byte, retErr error) {
 		return nil, errors.New("protected command handoff has unsafe mode")
 	}
 	validated = true
-	command, err = io.ReadAll(io.LimitReader(f, maxCommandBytes+1))
+	command, err = io.ReadAll(io.LimitReader(f, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(command) > maxCommandBytes {
+	if len(command) > limit {
 		return nil, errors.New("protected command handoff exceeds command size limit")
 	}
 	return command, nil
@@ -1856,6 +1953,10 @@ func writeJobMarker(path string) error {
 }
 
 func writeJobStatus(path string, code int) error {
+	return writeJobStatusText(path, strconv.Itoa(code))
+}
+
+func writeJobStatusText(path, status string) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
@@ -1871,10 +1972,122 @@ func writeJobStatus(path string, code int) error {
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(f, "%d\n", code); err != nil {
+	if _, err := fmt.Fprintf(f, "%s\n", status); err != nil {
 		return err
 	}
 	return f.Sync()
+}
+
+// Reserve the second ring's actual blocks before publishing a structured
+// job. This is the same filesystem reserve principle as sync output spools;
+// no global increase in the Bash admission budget or job slot count.
+func (s *Server) reserveJobStderr(path string) error {
+	bytes := int64(jobLogHeaderSize) + maxJobLogBytes
+	reserve := jobAuditSafetyReserveAtStartup(s.cfg) + bytes
+	ok, free, err := jobStateHasReserve(filepath.Dir(path), reserve)
+	if err != nil {
+		return fmt.Errorf("inspect stderr ring disk capacity: %w", err)
+	}
+	if !ok {
+		return fmt.Errorf("additional stderr ring needs %d bytes while preserving job reserve; %d available, %d required", bytes, free, reserve)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := unix.Fallocate(int(f.Fd()), 0, 0, bytes); err != nil {
+		return fmt.Errorf("reserve stderr ring blocks: %w", err)
+	}
+	if err := writeJobLogHeader(f, jobLogHeader{Capacity: maxJobLogBytes}); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// The legacy integer record remains unchanged for Bash. Structured jobs
+// additionally persist start/signal evidence within the existing small
+// status file, before the runner exits. No second recovery journal.
+type jobProgramExit struct {
+	ExitCode         int
+	Signal           int
+	ProcessStarted   *bool
+	OutputIncomplete bool
+}
+
+func (r jobProgramExit) status() string {
+	return fmt.Sprintf("program:%d:%d:%t:%t", r.ExitCode, r.Signal, r.ProcessStarted != nil && *r.ProcessStarted, r.OutputIncomplete)
+}
+
+func parseJobExit(status string) (jobProgramExit, error) {
+	if !strings.HasPrefix(status, "program:") {
+		code, err := strconv.Atoi(status)
+		return jobProgramExit{ExitCode: code}, err
+	}
+	fields := strings.Split(status, ":")
+	if len(fields) != 5 {
+		return jobProgramExit{}, errors.New("invalid structured job status")
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return jobProgramExit{}, err
+	}
+	signal, err := strconv.Atoi(fields[2])
+	if err != nil {
+		return jobProgramExit{}, err
+	}
+	started, err := strconv.ParseBool(fields[3])
+	incomplete, incompleteErr := strconv.ParseBool(fields[4])
+	if err != nil || incompleteErr != nil || signal < 0 || (!started && (code != -1 || signal != 0)) || (signal != 0 && code != -1) {
+		return jobProgramExit{}, errors.New("invalid structured job process evidence")
+	}
+	return jobProgramExit{ExitCode: code, Signal: signal, ProcessStarted: &started, OutputIncomplete: incomplete}, nil
+}
+
+func runJobProgram(command []byte, stdout *jobLogWriter, stderrPath string, result *jobProgramExit) int {
+	stderr, err := newJobLogWriter(stderrPath)
+	if err != nil {
+		result.OutputIncomplete = true
+		_, _ = stdout.Write([]byte("[agent job runner could not open separate stderr ring: " + err.Error() + "]\n"))
+		return jobRunnerFailureExit
+	}
+	defer func() {
+		// Release unused preallocation on normal runner completion; a
+		// stopped/crashed unit is reconciled by ordinary job retention.
+		size := int64(jobLogHeaderSize) + min(stderr.h.CurrentEnd, stderr.h.Capacity)
+		if err := errors.Join(stderr.failure, stderr.f.Truncate(size), stderr.Close(), stdout.failure); err != nil {
+			result.OutputIncomplete = true
+		}
+	}()
+	var spec ProgramSpec
+	if err := json.Unmarshal(command, &spec); err != nil {
+		_, _ = fmt.Fprintf(stderr, "[invalid structured program handoff: %v]\n", err)
+		return jobRunnerFailureExit
+	}
+	if err := spec.validate(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "[invalid structured program: %v]\n", err)
+		return jobRunnerFailureExit
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "[job working directory unavailable: %v]\n", err)
+		return jobRunnerFailureExit
+	}
+	cmd := newProgramCommand(context.Background(), spec, cwd)
+	cmd.Env = os.Environ()
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	err = cmd.Run()
+	result.ProcessStarted = boolPtr(cmd.Process != nil)
+	if cmd.ProcessState != nil {
+		result.ExitCode = cmd.ProcessState.ExitCode()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			result.Signal = int(status.Signal())
+		}
+	}
+	if err != nil && cmd.ProcessState == nil {
+		_, _ = fmt.Fprintf(stderr, "[program start failed: %v]\n", err)
+	}
+	return commandExitCode(err)
 }
 
 func newJobLogWriter(path string) (*jobLogWriter, error) {
@@ -1917,9 +2130,14 @@ func newJobLogWriter(path string) (*jobLogWriter, error) {
 	return &jobLogWriter{f: f, h: header}, nil
 }
 
-func (w *jobLogWriter) Write(p []byte) (int, error) {
+func (w *jobLogWriter) Write(p []byte) (n int, retErr error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	defer func() {
+		if retErr != nil && w.failure == nil {
+			w.failure = retErr
+		}
+	}()
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -1928,7 +2146,7 @@ func (w *jobLogWriter) Write(p []byte) (int, error) {
 	}
 	defer syscall.Flock(int(w.f.Fd()), syscall.LOCK_UN)
 
-	n := len(p)
+	n = len(p)
 	oldEnd := w.h.CurrentEnd
 	newEnd := oldEnd + int64(n)
 	start := oldEnd

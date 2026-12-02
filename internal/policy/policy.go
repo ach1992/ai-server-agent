@@ -126,6 +126,30 @@ func (g *Guard) Evaluate(command string, root bool) Decision {
 	if literalOutputCommand(s) {
 		return Decision{Allowed: true, Category: "root", Reason: "literal text output does not execute the quoted operation"}
 	}
+	return g.evaluateRootRisk(s)
+}
+
+// EvaluateProgram applies the same advisory approval categories to literal
+// program execution, including script/data supplied via stdin. A shell-style
+// print-only exception is not applied to arbitrary executable paths. Known
+// system print binaries handle their arguments as data without shell parsing.
+func (g *Guard) EvaluateProgram(path string, args []string, input string, root bool) Decision {
+	if path == "" {
+		return Decision{Allowed: false, Category: "invalid", Reason: "empty executable"}
+	}
+	if !root {
+		return Decision{Allowed: true, Category: "worker", Reason: "runs as the unprivileged worker user"}
+	}
+	switch path {
+	case "/usr/bin/echo", "/bin/echo", "/usr/bin/printf", "/bin/printf":
+		// These are external system binaries, not a caller-defined shell
+		// function or an executable discovered in a project directory.
+		return Decision{Allowed: true, Category: "root", Reason: "literal program output does not execute arguments"}
+	}
+	return g.evaluateRootRisk(path + " " + strings.Join(args, " ") + "\n" + input)
+}
+
+func (g *Guard) evaluateRootRisk(s string) Decision {
 	for _, p := range g.protected {
 		if p != "" && strings.Contains(s, p) {
 			return Decision{Allowed: true, RequiresApproval: true, Category: "connection-risk", Reason: "command references an AI Server Agent protected resource"}

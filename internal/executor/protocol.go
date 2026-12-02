@@ -27,6 +27,7 @@ type Request struct {
 	Action             string               `json:"action"`
 	Command            string               `json:"command,omitempty"`
 	Program            *ProgramSpec         `json:"program,omitempty"`
+	LocalMCP           *LocalMCPSpec        `json:"local_mcp,omitempty"`
 	ParseJSON          bool                 `json:"parse_json,omitempty"`
 	Root               bool                 `json:"root,omitempty"`
 	Approval           bool                 `json:"approval,omitempty"`
@@ -41,6 +42,7 @@ type Request struct {
 	PrincipalClass     string               `json:"principal_class,omitempty"`
 	PrincipalName      string               `json:"principal_name,omitempty"`
 	JobID              string               `json:"job_id,omitempty"`
+	JobStream          string               `json:"job_stream,omitempty"`
 	Kind               string               `json:"kind,omitempty"`
 	Label              string               `json:"label,omitempty"`
 	SessionID          string               `json:"session_id,omitempty"`
@@ -144,6 +146,7 @@ type Response struct {
 	JSONStatus          string                     `json:"json_status,omitempty"`
 	Approval            interface{}                `json:"approval,omitempty"`
 	JobID               string                     `json:"job_id,omitempty"`
+	JobStream           string                     `json:"job_stream,omitempty"`
 	RuntimeEntries      []RuntimeEntry             `json:"runtime_entries,omitempty"`
 	RuntimeCapacity     *RuntimeCapacity           `json:"runtime_capacity,omitempty"`
 	BrowserAdmission    *BrowserAdmissionSnapshot  `json:"browser_admission,omitempty"`

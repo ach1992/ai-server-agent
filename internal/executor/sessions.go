@@ -84,6 +84,8 @@ type stdioSession struct {
 	terminalRecordPersisted bool                     // guarded by entry.mu; PENDING or ACTIVE file owns capacity
 	dap                     *dapState                // DAP stream attaches to this same process identity and broker
 	dapStdout               *dapStdoutQueue          // bounded independent stdio transport; only selected DAP adapter
+	localMCP                *localMCPState           // optional worker SDK client, same broker owns its lifetime
+	localMCPOutput          *os.File                 // private, kernel-backpressured request/reply pipe
 	browser                 *browserStdioState       // managed Browser consumer; never a second process broker
 	browserLease            *browserSessionAdmission // release only after verified process cleanup, before broker deletion
 	browserMode             string                   // opening mode, immutable per session
@@ -418,7 +420,7 @@ func (s *Server) startProcessSessionWithOptions(req Request, kind, workspace, bi
 	if s.sessions == nil || req.PrincipalID == "" || req.PrincipalClass == "" || req.Root != (terminal != nil && terminal.root) || (req.Approval != req.Root && !recoveredRoot) {
 		return "", errors.New("session requires authenticated worker authority")
 	}
-	if kind != "lsp" && kind != "dap" && kind != "browser" && (kind != "terminal" || terminal == nil) {
+	if kind != "lsp" && kind != "dap" && kind != "browser" && kind != "local_mcp" && (kind != "terminal" || terminal == nil) {
 		return "", errors.New("unsupported session kind")
 	}
 	if !filepath.IsAbs(binary) || len(binary) > 4096 || len(args) > 64 {
@@ -458,6 +460,9 @@ func (s *Server) startProcessSessionWithOptions(req Request, kind, workspace, bi
 		id:                      priorID, kind: kind,
 		ownerID: req.PrincipalID, ownerClass: req.PrincipalClass,
 		workspace: cwd, done: make(chan struct{}), exitCode: -1, terminal: terminal,
+	}
+	if kind == "local_mcp" {
+		entry.localMCP = &localMCPState{gate: make(chan struct{}, 1)}
 	}
 	if kind == "browser" {
 		// Attach before broker reservation, process spawn, and completion
@@ -708,12 +713,31 @@ func (s *Server) startProcessSessionWithOptions(req Request, kind, workspace, bi
 	if directDAP {
 		entry.dapStdout = newDAPStdoutQueue()
 		cmd.Stdout = entry.dapStdout
+	} else if kind == "local_mcp" {
+		// The helper sends one framed reply per request, unlike unsolicited
+		// DAP events. Kernel pipe backpressure permits streaming to the
+		// existing output spool instead of retaining a second event ring.
+		output, err := cmd.StdoutPipe()
+		if err != nil {
+			_ = stdin.Close()
+			return "", err
+		}
+		f, ok := output.(*os.File)
+		if !ok {
+			_ = stdin.Close()
+			_ = output.Close()
+			return "", errors.New("local MCP helper stdout is not a pollable pipe")
+		}
+		entry.localMCPOutput = f
 	} else {
 		cmd.Stdout = sessionEventWriter{entry: entry, stream: "stdout"}
 	}
 	cmd.Stderr = sessionEventWriter{entry: entry, stream: "stderr"}
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
+		if entry.localMCPOutput != nil {
+			_ = entry.localMCPOutput.Close()
+		}
 		s.finishActionAudit(req, "session_create", auditMode(req.Root), kind+"\x00"+cwd+"\x00"+binary, "developer_session", start, Response{Error: err.Error()})
 		return "", err
 	}
@@ -1001,6 +1025,9 @@ func (b *stdioSessionBroker) removeAndStop(entry *stdioSession) error {
 	exited, cleanupErr := entry.exited, entry.cleanupErr
 	if entry.stdin != nil {
 		_ = entry.stdin.Close()
+	}
+	if entry.localMCPOutput != nil {
+		_ = entry.localMCPOutput.Close()
 	}
 	entry.mu.Unlock()
 

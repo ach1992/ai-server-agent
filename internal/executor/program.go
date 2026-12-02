@@ -11,13 +11,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/ach1992/ai-server-agent/internal/policy"
 )
 
-// ProgramSpec is the shell-free execution contract shared by worker
-// execution consumers. Input is data, not Bash source. The normal worker
-// environment and OS permissions remain authoritative.
+// ProgramSpec is the shell-free execution contract shared by worker and root
+// execution consumers. Input is not implicitly interpreted as Bash source.
+// The selected execution identity and OS permissions remain authoritative.
 type ProgramSpec struct {
-	Executable  string          `json:"executable" jsonschema:"Executable name on the worker PATH or a path relative to the selected workspace or absolute path"`
+	Executable  string          `json:"executable" jsonschema:"Executable name on the sanitized execution PATH, absolute path, or path relative to the selected working directory"`
 	Args        []string        `json:"args,omitempty" jsonschema:"Exact argument vector; no shell expansion"`
 	Stdin       *string         `json:"stdin,omitempty" jsonschema:"Text bytes on standard input"`
 	StdinJSON   json.RawMessage `json:"stdin_json,omitempty" jsonschema:"JSON value serialized directly to standard input"`
@@ -94,9 +96,9 @@ func (p ProgramSpec) input() io.Reader {
 	}
 }
 
-// Resolve using the same sanitized PATH as worker Bash, not the Executor's
-// ambient PATH. Explicit paths are resolved relative to the worker CWD.
-// The child still runs and opens the executable with the worker credentials.
+// Resolve using the same sanitized PATH as Bash, not the Executor's
+// ambient PATH. Explicit paths are resolved relative to the selected CWD.
+// The child still runs and opens the executable with the selected execution credentials.
 func programPath(name, cwd string) (string, error) {
 	if strings.ContainsRune(name, '/') {
 		if !filepath.IsAbs(name) {
@@ -110,7 +112,7 @@ func programPath(name, cwd string) (string, error) {
 			return candidate, nil
 		}
 	}
-	return "", fmt.Errorf("%w: executable %q not found on the worker PATH; supply its installed path", exec.ErrNotFound, name)
+	return "", fmt.Errorf("%w: executable %q not found on the execution PATH; supply its installed path", exec.ErrNotFound, name)
 }
 
 func newProgramCommand(ctx context.Context, p ProgramSpec, cwd string) *exec.Cmd {
@@ -135,6 +137,29 @@ func executionIntent(req Request) string {
 	return "program\x00" + string(b)
 }
 
+// Keep a canonical fingerprint of the complete request separate from the
+// human-approval heuristic: JSON escape/serialization is not command syntax.
+func (s *Server) executionPolicy(req Request, cwd string) policy.Decision {
+	if req.Program == nil {
+		return s.guard.Evaluate(req.Command, req.Root)
+	}
+	path, err := programPath(req.Program.Executable, cwd)
+	if err != nil {
+		path = req.Program.Executable
+	}
+	if !req.Root {
+		return s.guard.EvaluateProgram(path, nil, "", false)
+	}
+	var input []byte
+	if reader := req.Program.input(); reader != nil {
+		// Input has already been validated and is bounded by the existing
+		// authenticated Executor request frame. Include script stdin in the
+		// same root-risk heuristic; never log the plaintext.
+		input, _ = io.ReadAll(reader)
+	}
+	return s.guard.EvaluateProgram(path, req.Program.Args, string(input), true)
+}
+
 func executionInputError(req Request) *Response {
 	if req.Program == nil {
 		if req.Action == "run_program" || req.ParseJSON {
@@ -143,11 +168,8 @@ func executionInputError(req Request) *Response {
 		}
 		return commandInputError(req.Command)
 	}
-	// This initial direct execution path preserves the worker authority.
-	// Root policy and protected credential semantics belong to the current
-	// root Bash contract; no root policy bypass via a new argument format.
-	if req.Root || req.Approval || req.CredentialRef != "" || req.AuditAction != "" || req.Command != "" {
-		r := fileError("invalid_program_execution_mode", "validation", errors.New("structured execution selects a worker program, not Bash, privileged or protected-credential execution"))
+	if req.AuditAction != "" || req.Command != "" || (req.CredentialRef != "" && !req.Root) {
+		r := fileError("invalid_program_execution_mode", "validation", errors.New("structured execution cannot also select a Bash command or managed Browser action; protected host credentials require root"))
 		return &r
 	}
 	if err := req.Program.validate(); err != nil {

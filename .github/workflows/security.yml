@@ -168,6 +168,17 @@ jobs:
           trap 'rm -f -- "$log"' EXIT
           sudo env PATH="$PATH" go test ./internal/executor -run '^TestRootCommandIgnoresWorkerStartupFiles$' -count=1 -v 2>&1 | tee "$log"
           grep -Fq -- '--- PASS: TestRootCommandIgnoresWorkerStartupFiles (' "$log"
+      - name: Structured Worker and Root process execution
+        if: needs.change-scope.outputs.root_execution_changed == 'true'
+        run: |
+          set -Eeuo pipefail
+          log="$(mktemp)"
+          trap 'rm -f -- "$log"' EXIT
+          sudo env PATH="$PATH" go test ./internal/executor -run '^TestStructured(ProgramArgvJSONAndStderr|ProgramBinaryAndValidation|ProgramSignal|RootProgramIdentity|RootProgramCredentialRedaction)$|^TestLocalMCPWorkerIdentity$' -count=1 -v 2>&1 | tee "$log"
+          for name in ProgramArgvJSONAndStderr ProgramBinaryAndValidation ProgramSignal RootProgramIdentity RootProgramCredentialRedaction; do
+            grep -Fq -- "--- PASS: TestStructured$name (" "$log"
+          done
+          grep -Fq -- '--- PASS: TestLocalMCPWorkerIdentity (' "$log"
       - name: Provision isolated worker identity when needed
         if: needs.change-scope.outputs.root_workspace_changed == 'true' && needs.change-scope.outputs.root_install_changed != 'true'
         run: |

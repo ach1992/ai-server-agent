@@ -24,6 +24,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "cache" {
 		os.Exit(cachemaintenance.Run(os.Args[2:], os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "local-mcp-worker" {
+		os.Exit(executor.RunLocalMCPWorker(os.Stdin, os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "job-runner" {
 		os.Exit(executor.RunJobHelper(os.Args[2:]))
 	}

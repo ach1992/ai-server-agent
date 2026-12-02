@@ -29,7 +29,7 @@ Multiple projects may share an Agent/host. Their Git/worktree identities and rec
 
 ### 4.1 Host access and operations
 
-Provide authorized normal and privileged command execution, file and process operations, service control, environment preparation, networking/system diagnostics, and access to relevant Linux tools. Preserve practical root-capable escape hatches when authorized; do not attempt to replace every shell use case with a separate narrow API.
+Provide authorized normal and privileged command execution, file and process operations, service control, environment preparation, networking/system diagnostics, and access to relevant Linux tools. Preserve practical root-capable escape hatches when authorized; do not attempt to replace every shell use case with a separate narrow API. Support direct structured executable/argument/stdin execution in the same worker and authorized-root infrastructure, including recoverable persistent work, without replacing the shell.
 
 ### 4.2 Software development
 
@@ -57,7 +57,7 @@ Protected Browser login must use a fresh, identity-bound isolated session, verif
 
 **Direct MCP client access is a first-class product requirement.** No dedicated upstream-connector implementation or acceptance is in the current Agent scope. An intermediary integration would require a separate explicit Owner decision and must not become a prerequisite for standalone operation.
 
-MCP is the current common protocol, and the core remains AI-provider/client neutral. Any separately authorized client integration must reuse existing Agent capabilities and authorization semantics rather than introduce a duplicate execution stack. Compatibility claims require observed client-side evidence.
+MCP is the current common protocol, and the core remains AI-provider/client neutral. Any separately authorized client integration must reuse existing Agent capabilities and authorization semantics rather than introduce a duplicate execution stack. Compatibility claims require observed client-side evidence. Independently installed local MCP tools are optional consumers of the same Agent worker/session infrastructure: discover and invoke compatible tools dynamically, reuse their native installation and state ownership, and preserve standalone operation without a second required connector or package-manager framework. Downstream compatibility claims also require actual observed evidence.
 
 ## 6. Authority and Security Without Artificial Disability
 
