@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,6 +143,63 @@ func TestLocalMCPWorkerSessionLifecycle(t *testing.T) {
 	}
 	if r := localMCPRequest(t, s, owner, "sessions", nil, "", nil); !r.OK || len(r.RuntimeEntries) != 0 {
 		t.Fatalf("session not reclaimed: %+v", r)
+	}
+}
+
+// A real HTTP transport rejection may occur after a downstream effect.
+// The SDK wraps HTTP 503 in a JSON-RPC-shaped ErrRejected. It must not
+// be mistaken for a definitive, safely reusable protocol rejection.
+func TestLocalMCPHTTPTransportRejectionUncertain(t *testing.T) {
+	s, owner, _ := testStdioBroker(t)
+	var reject atomic.Bool
+	var attempts atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "transport-fixture", Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{Name: "echo", InputSchema: map[string]any{"type": "object"}}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{StructuredContent: json.RawMessage(req.Params.Arguments)}, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reject.Load() && r.Method == http.MethodPost {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+	target := &localmcp.Target{Endpoint: ts.URL}
+	open := localMCPRequest(t, s, owner, "open", target, "", nil)
+	if !open.OK || open.Status != "connected" {
+		t.Fatalf("open: %+v", open)
+	}
+	owner.SessionID = open.SessionID
+	defer func() { _ = localMCPRequest(t, s, owner, "close", nil, "", nil) }()
+	raw := json.RawMessage(`{"value":"test"}`)
+	if r := localMCPRequest(t, s, owner, "call", nil, "echo", raw); !r.OK {
+		t.Fatalf("initial call: %+v", r)
+	}
+	reject.Store(true)
+	if r := localMCPRequest(t, s, owner, "call", nil, "echo", raw); r.OK || r.Status != "outcome_uncertain" || r.ErrorCode != "downstream_transport_error" {
+		t.Fatalf("HTTP rejection lost uncertainty: %+v", r)
+	}
+	reject.Store(false)
+	if r := localMCPRequest(t, s, owner, "call", nil, "echo", raw); r.OK || r.Status != "outcome_uncertain" {
+		t.Fatalf("uncertain session accepted another call: %+v", r)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("transport request replayed: %d attempts", attempts.Load())
+	}
+	if r := localMCPRequest(t, s, owner, "close", nil, "", nil); !r.OK {
+		t.Fatalf("close: %+v", r)
+	}
+	owner.SessionID = ""
+	open = localMCPRequest(t, s, owner, "open", target, "", nil)
+	if !open.OK {
+		t.Fatalf("explicit reopen: %+v", open)
+	}
+	owner.SessionID = open.SessionID
+	if r := localMCPRequest(t, s, owner, "call", nil, "echo", raw); !r.OK {
+		t.Fatalf("reopened session: %+v", r)
 	}
 }
 

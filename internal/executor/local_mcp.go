@@ -13,6 +13,7 @@ import (
 
 	"github.com/ach1992/ai-server-agent/internal/localmcp"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // LocalMCPSpec identifies a selected worker-side downstream connection.
@@ -78,6 +79,26 @@ func localMCPReadFrame(r io.Reader, obj any) error {
 		return err
 	}
 	return json.Unmarshal(b, obj)
+}
+
+// The SDK exposes JSON-RPC errors via errors.As, including its own transport
+// rejection wrapper. In v1.9 that wrapper has code -32005 (ErrRejected),
+// also used for HTTP 503 and failures from http.Client.Do. It does not prove
+// that a tool was never dispatched. Keep transport ambiguity separate from
+// a genuine downstream protocol error; use the SDK's public closed/session
+// sentinels and its exposed wire code, not error-message matching.
+func localMCPErrorStatus(err error) string {
+	const sdkTransportRejected = -32005
+	if errors.Is(err, mcp.ErrConnectionClosed) || errors.Is(err, mcp.ErrSessionMissing) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "transport_error"
+	}
+	var protocol *jsonrpc.Error
+	if errors.As(err, &protocol) && protocol.Code != sdkTransportRejected {
+		return "protocol_error"
+	}
+	return "transport_error"
 }
 
 // RunLocalMCPWorker is entered only by the already credential-dropped
@@ -147,11 +168,7 @@ func RunLocalMCPWorker(in io.Reader, out, stderr io.Writer) int {
 		}
 		cancel()
 		if err != nil {
-			reply.Status = "transport_error"
-			var protocol *jsonrpc.Error
-			if errors.As(err, &protocol) {
-				reply.Status = "protocol_error"
-			}
+			reply.Status = localMCPErrorStatus(err)
 			reply.Error = err.Error()
 		}
 		var body []byte
