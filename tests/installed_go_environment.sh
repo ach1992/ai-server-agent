@@ -16,7 +16,7 @@ sudo systemctl is-active --quiet ai-server-agent.service
 sudo systemctl is-active --quiet ai-server-agent-executor.service
 
 # The installed Agent stores only the verifier. Borrow the ephemeral CI bearer
-# from an already validated migration test; never echo, export or log it.
+# from an exact-candidate disposable installation; never echo, export or log it.
 IFS= read -r bearer
 [[ "$bearer" =~ ^[0-9a-f]{64}$ ]] || { echo 'invalid CI-only MCP bearer' >&2; exit 1; }
 

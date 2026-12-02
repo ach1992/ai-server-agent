@@ -311,11 +311,14 @@ Source updates resolve the selected source ref to a commit SHA and remain a sepa
 
 ## 8. Release provenance
 
+Clean Git builds stage the committed tree with `git archive`, excluding ignored/untracked local files; binaries, release helpers and installer come from that same staged source. Explicit dirty/local builds retain their distinct provenance. Publication requires the latest complete successful exact-main push CI and Security runs (a newer failed or pending attempt cannot be hidden by filtering only successful runs).
+
+
 Release publication is manual-dispatch and exact-SHA based. The workflow requires:
 
 - an exact validated `main` SHA;
 - successful `main` push CI and High Assurance Security for that SHA;
-- promotion of the exact CI-produced release artifact rather than rebuilding the release payload;
+- promotion of the exact CI-produced release artifact rather than rebuilding the release payload; prepare artifacts only for release/packaging changes or an explicit CI dispatch on current main;
 - an absent release/tag before create-only tag creation;
 - operator confirmation that repository release immutability is enabled;
 - operator confirmation that the release-tag ruleset protects the release tag pattern from update/delete and has no bypass actor capable of moving/deleting the tag;
@@ -348,7 +351,7 @@ The target is deliberately value-first:
 
 Core target capabilities include repository/worktree identity, safe worker editing, text + ast-grep structural search, LSP, persistent worker/root PTY, DAP and Playwright-backed browser/E2E validation.
 
-**Multi-language extension direction (first optional slice delivered; advanced acceptance in #149):** Keep the existing public `code_*`/`debug_*` families and executor-owned #66 session substrate. LSP/DAP must expose shared protocol/lifecycle/authorization/worker-file contracts; thin bounded language/adapter profiles own actual supported capabilities, trusted transitive launch/toolchain readiness, target-process ownership, and unavoidable language-specific launch/attach differences. DAP must not terminate a separately service-owned target when a debug session detaches; read-only LSP must reject unsolicited writes. Do not make optional language runtimes core dependencies or introduce another broker, universal plugin framework, language-specific file writer or Agent-side database.
+**Multi-language extension direction (optional slices delivered; acceptance evidence in closed #149):** Keep the existing public `code_*`/`debug_*` families and executor-owned #66 session substrate. LSP/DAP must expose shared protocol/lifecycle/authorization/worker-file contracts; thin bounded language/adapter profiles own actual supported capabilities, trusted transitive launch/toolchain readiness, target-process ownership, and unavoidable language-specific launch/attach differences. DAP must not terminate a separately service-owned target when a debug session detaches; read-only LSP must reject unsolicited writes. Do not make optional language runtimes core dependencies or introduce another broker, universal plugin framework, language-specific file writer or Agent-side database.
 
 **Shared-runtime verification boundary:** The accepted clean-install baseline shares one Agent/Executor across identifiable workspaces and recoverable jobs without requiring speculative migration of obsolete Agent state. [Issue #137](https://github.com/ach1992/ai-server-agent/issues/137) was accepted on bounded real-host first-install and connected-client evidence; this does **not** imply that every optional host component, client combination or fault scenario was exercised. Revisit uncovered cases when an actual defect, platform/client change or high-consequence change justifies targeted validation. Stable installer/update integrity, worker/root boundaries, public MCP compatibility and preservation of occupied hosts remain required. #149 owns advanced adapters; #99 owns conditional native client file/media delivery.
 

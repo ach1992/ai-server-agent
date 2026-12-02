@@ -399,10 +399,40 @@ executor_prestart="$(systemctl show ai-server-agent-executor.service -p ExecStar
   { echo 'Agent unit lost ProtectSystem=strict' >&2; exit 1; }
 runuser -u aiagent -- "$startup_guard" --verify-agent-binary
 
+# Isolate the actual guard invocation from prior migration/restart activity.
+# This fixture tests trust refusal, not the systemd start-rate limiter.
+# Use a fresh journal cursor and wait for asynchronous log delivery; never
+# repeat the failed start or accept a refusal from an earlier invocation.
+prepare_start_denial(){
+  local unit="$1"
+  systemctl reset-failed "$unit" || return 1
+  journalctl --sync || return 1
+  journalctl --no-pager -n 1 -o cat --show-cursor |
+    sed -n 's/^-- cursor: //p'
+}
+require_start_denial_witness(){
+  local unit="$1" cursor="$2" label="$3" attempt
+  [ -n "$cursor" ] || { echo "Missing journal cursor for $unit" >&2; return 1; }
+  for attempt in {1..40}; do
+    journalctl --no-pager -u "$unit" --after-cursor="$cursor" -o cat >"$scratch/$label-start-journal.out"
+    if grep -qF 'Privileged install path is writable by non-root users:' "$scratch/$label-start-journal.out"; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  echo "Actual $unit startup did not report a fresh binary trust refusal" >&2
+  systemctl show "$unit" -p Result -p ActiveState -p SubState -p ExecStartPre -p ExecMainStatus -p NRestarts >&2 || :
+  # Only non-secret diagnostics from this specific failed test invocation.
+  grep -E 'start-limit|Start request repeated|Failed to start|Control process exited|Failed with result|Privileged install path' "$scratch/$label-start-journal.out" >&2 || :
+  return 1
+}
+
 # A previously trusted executable can drift *after installation*. The
 # started service must refuse to launch it, not merely have a correct unit
 # string. All mode drift and service stops are CI-only and restored.
 systemctl stop ai-server-agent.service
+agent_cursor="$(prepare_start_denial ai-server-agent.service)"
+[ -n "$agent_cursor" ]
 chmod 0777 "$agent_binary"
 if systemctl start ai-server-agent.service >"$scratch/agent-start-denied.out" 2>&1; then
   echo 'systemd Agent ExecStart accepted writable binary leaf' >&2; exit 1
@@ -413,9 +443,7 @@ if runuser -u aiagent -- "$startup_guard" --verify-agent-binary >"$scratch/agent
   echo 'Unprivileged start guard accepted writable executable' >&2; exit 1
 fi
 grep -qF 'Privileged install path is writable by non-root users:' "$scratch/agent-guard-denied.out"
-journalctl -u ai-server-agent.service -n 100 --no-pager -o cat >"$scratch/agent-start-journal.out"
-grep -qF 'Privileged install path is writable by non-root users:' "$scratch/agent-start-journal.out" ||
-  { echo 'Actual Agent systemd startup did not report a binary trust refusal' >&2; exit 1; }
+require_start_denial_witness ai-server-agent.service "$agent_cursor" agent
 systemctl stop ai-server-agent.service || :
 chmod "$original_agent_mode" "$agent_binary"
 systemctl reset-failed ai-server-agent.service
@@ -424,6 +452,8 @@ systemctl start ai-server-agent.service
 # The privileged Executor must likewise reject a post-install writable
 # /usr/local/bin ancestor before creating a lock or starting the root binary.
 systemctl stop ai-server-agent.service ai-server-agent-executor.service
+executor_cursor="$(prepare_start_denial ai-server-agent-executor.service)"
+[ -n "$executor_cursor" ]
 chmod 0777 "$agent_bin_dir"
 if systemctl start ai-server-agent-executor.service >"$scratch/executor-start-denied.out" 2>&1; then
   echo 'systemd Executor ExecStart accepted writable Agent ancestor' >&2; exit 1
@@ -434,9 +464,7 @@ if "$startup_guard" >"$scratch/executor-guard-denied.out" 2>&1; then
   echo 'Root startup guard accepted writable binary ancestor' >&2; exit 1
 fi
 grep -qF 'Privileged install path is writable by non-root users:' "$scratch/executor-guard-denied.out"
-journalctl -u ai-server-agent-executor.service -n 100 --no-pager -o cat >"$scratch/executor-start-journal.out"
-grep -qF 'Privileged install path is writable by non-root users:' "$scratch/executor-start-journal.out" ||
-  { echo 'Actual Executor systemd startup did not report a binary trust refusal' >&2; exit 1; }
+require_start_denial_witness ai-server-agent-executor.service "$executor_cursor" executor
 systemctl stop ai-server-agent-executor.service || :
 chmod "$original_agent_dir_mode" "$agent_bin_dir"
 systemctl reset-failed ai-server-agent.service ai-server-agent-executor.service

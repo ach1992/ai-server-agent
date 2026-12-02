@@ -170,6 +170,16 @@ case "$path" in
           jq --arg sha "$TEST_HEAD" '.workflow_runs[0].pull_requests[0].base.sha=$sha';;
         wrong_base_ref_ci|wrong_base_ref_security)
           jq '.workflow_runs[0].pull_requests[0].base.ref="not-main"';;
+        live_pr_head)
+          jq --arg sha "$TEST_CURRENT_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha';;
+        live_pr_head_wrong_title)
+          jq --arg sha "$TEST_CURRENT_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha | .workflow_runs[0].display_title="untrusted title"';;
+        live_pr_head_wrong_base_title)
+          jq --arg sha "$TEST_CURRENT_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha | .workflow_runs[0].display_title |= sub("BASE:[0-9a-f]+";"BASE:0000000000000000000000000000000000000000")';;
+        live_pr_head_wrong_ref)
+          jq --arg sha "$TEST_CURRENT_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha | .workflow_runs[0].pull_requests[0].head.ref="unrelated"';;
+        live_pr_head_wrong_base)
+          jq --arg sha "$TEST_CURRENT_HEAD" --arg prior "$TEST_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha | .workflow_runs[0].pull_requests[0].base.sha=$prior';;
         wrong_head_ci|wrong_head_security)
           jq --arg sha "$TEST_BASE" '.workflow_runs[0].pull_requests[0].head.sha=$sha';;
         foreign_ci_only|foreign_security_only)
@@ -300,42 +310,50 @@ grep -qF 'reuse_validated_pr: ${{ steps.reuse.outputs.reuse_validated_pr }}' "$R
 grep -qF "needs.change-scope.outputs.reuse_validated_pr != 'true'" "$ROOT/.github/workflows/ci.yml"
 grep -qF "needs.change-scope.outputs.reuse_validated_pr != 'true'" "$ROOT/.github/workflows/security.yml"
 grep -qF "needs.change-scope.outputs.reuse_validated_pr == 'true'" "$ROOT/.github/workflows/ci.yml"
+# Failure must dominate reuse for every required check (including the
+# aggregate). A classifier can emit outputs before a post-action fails.
+for spec in "ci.yml:6" "security.yml:4"; do
+  workflow="${spec%:*}"
+  count="${spec#*:}"
+  [ "$(grep -Fc "always() && (needs.change-scope.result != 'success' || (needs.change-scope.outputs.reuse_validated_pr != 'true'" "$ROOT/.github/workflows/$workflow")" -eq "$count" ] || {
+    echo "Required check may mask classifier failure in $workflow" >&2
+    exit 1
+  }
+done
 grep -qF 'gh run download "$run_id"' "$ROOT/.github/workflows/release.yml"
 # The branch-protected `test` check must aggregate every independently
 # selected acceptance job. Parallelizing installed tests must not leave their
 # success optional merely because they run in a separate Actions job.
-[ "$(grep -Fc '      - name: First-run deferral is not an installation failure' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
+[ "$(grep -Fc '      - name: Selected fresh installed acceptance' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
   echo 'Installed acceptance step must run exactly once' >&2; exit 1;
 }
-# The cold-runner split was not bounded reliably. Keep installed acceptance
-# after the established lifecycle/credential bootstrap on the same core host.
+# Keep one shared fresh installed setup after any selected credential lifecycle.
 awk '
   /^  core-test:$/ { in_core=1; next }
   in_core && /^  [a-z0-9_-]+:$/ { exit }
   in_core && /- name: Real named-credential migration and historical Stable rollback refusal$/ { migration=NR }
-  in_core && /- name: First-run deferral is not an installation failure$/ { first=NR }
+  in_core && /- name: Selected fresh installed acceptance$/ { first=NR }
   END { if (migration == 0 || first <= migration) exit 1 }
 ' "$ROOT/.github/workflows/ci.yml" || {
-  echo 'Installed acceptance must follow verified core credential lifecycle' >&2
+  echo 'Selected installed acceptance must follow any selected core credential lifecycle' >&2
   exit 1
 }
 awk '
   /^  test:$/ { in_gate=1; next }
   in_gate && /^  [a-z0-9_-]+:$/ { exit }
   in_gate && /^    name: test$/ { name++ }
-  in_gate && /needs: \[change-scope, core-test, go-race\]/ { needs++ }
+  in_gate && /needs: \[change-scope, core-test, go-race, browser-e2e-acceptance\]/ { needs++ }
   in_gate && /test "\$CLASSIFIER_RESULT" = success/ { classifier++ }
-  in_gate && /test "\$CORE_RESULT" = success/ { core++ }
-  in_gate && /test "\$GO_RACE_RESULT" = success/ { race++ }
-  in_gate && /test "\$GO_RACE_RESULT" = skipped/ { race_skip++ }
-  END { if (name != 1 || needs != 1 || classifier != 1 || core != 1 || race != 1 || race_skip != 1) exit 1 }
+  in_gate && /require_selected "\$CORE_CHANGED" "\$CORE_RESULT"/ { core++ }
+  in_gate && /require_selected "\$GO_CHANGED" "\$GO_RACE_RESULT"/ { race++ }
+  in_gate && /require_selected "\$BROWSER_CHANGED" "\$BROWSER_RESULT"/ { browser++ }
+  END { if (name != 1 || needs != 1 || classifier != 1 || core != 1 || race != 1 || browser != 1) exit 1 }
 ' "$ROOT/.github/workflows/ci.yml" || {
   echo 'Protected test check must require all selected exact-candidate acceptance' >&2; exit 1;
 }
-# The Go race suite executes exactly once on a separate disposable runner,
-# and no ordinary core step is allowed to silently replay or bypass it.
-[ "$(grep -Fc '        run: go test -race -vet=off ./...' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
-  echo 'Full Go race suite must run once through its selected job' >&2; exit 1;
+# One ordinary race run, with the native import-graph plan.
+[ "$(grep -Fc '          go test -race -vet=off -count=1 "${packages[@]}"' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
+  echo 'Scoped Go race suite must run once through its selected job' >&2; exit 1;
 }
 grep -qF '  go-race:' "$ROOT/.github/workflows/ci.yml"
 grep -qF '          GO_RACE_RESULT: ${{ needs.go-race.result }}' "$ROOT/.github/workflows/ci.yml"
@@ -447,6 +465,132 @@ select_fixture octopus-case
 check matching_merge false
 select_fixture main
 
+# A prior green PR changes the selected range, not the validation contract.
+git switch -q candidate
+printf 'docs only\n' > README.md
+git add README.md
+git commit -qm 'documentation follow-up'
+docs_head="$(git rev-parse HEAD)"
+export GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/91/merge
+export GITHUB_SHA="$docs_head" TEST_HEAD="$candidate" TEST_BASE="$base" TEST_CURRENT_HEAD="$docs_head"
+export GITHUB_EVENT_PATH="$tmp/synchronize.json"
+write_sync(){
+  jq -n --arg old "$1" --arg head "$2" --arg base "$3" --arg repo "$GITHUB_REPOSITORY" '
+    {action:"synchronize",number:91,before:$old,after:$head,repository:{full_name:$repo},
+      pull_request:{number:91,state:"open",head:{sha:$head,ref:"candidate",repo:{full_name:$repo}},
+        base:{sha:$base,ref:"main",repo:{full_name:$repo}}}}' > "$GITHUB_EVENT_PATH"
+}
+check_sync(){
+  local what="$1" want="$2" got
+  ((cases_checked += 1))
+  export MOCK_CASE="$what"
+  : > "$MOCK_API_LOG"
+  got="$(bash "$SCRIPT" 2>"$tmp/last-stderr")" || { cat "$tmp/last-stderr" >&2; exit 1; }
+  [ "$got" = "$want" ] || {
+    echo "bad incremental evidence: case=$what got=$got want=$want" >&2
+    cat "$tmp/last-stderr" >&2
+    exit 1
+  }
+}
+write_sync "$candidate" "$docs_head" "$base"
+check_sync matching_squash "validated_pr_base=$candidate"
+check_sync live_pr_head "validated_pr_base=$candidate"
+for scenario in live_pr_head_wrong_title live_pr_head_wrong_base_title live_pr_head_wrong_ref live_pr_head_wrong_base wrong_head_ci; do
+  check_sync "$scenario" reuse_validated_pr=false
+done
+for scenario in missing_ci latest_ci_failure latest_ci_pending failed_security wrong_base_ci wrong_base_ref_security wrong_number_ci newer_ci_missing_link truncated_ci_list newer_ci_exact_failed_attempt; do
+  check_sync "$scenario" reuse_validated_pr=false
+done
+git switch -qc incremental-fixture "$candidate"
+mkdir -p tests
+printf '#!/bin/bash\ntrue\n' > tests/operator_presentation.sh
+git add tests/operator_presentation.sh
+git commit -qm 'independent presentation fixture'
+fixture_head="$(git rev-parse HEAD)"
+write_sync "$candidate" "$fixture_head" "$base"
+check_sync matching_squash "validated_pr_base=$candidate"
+scope="$(bash "$ROOT/scripts/ci-change-scope.sh" --range "$candidate" "$fixture_head")"
+grep -qx 'operator_presentation_changed=true' <<< "$scope"
+grep -qx 'go_changed=false' <<< "$scope"
+grep -qx 'root_trust_security_changed=false' <<< "$scope"
+write_sync "$candidate" "$fixture_head" "$docs_head"
+check_sync matching_squash reuse_validated_pr=false
+git switch -q candidate
+write_sync "$candidate" "$docs_head" "$base"
+for mutation in '.action="opened"' '.pull_request.head.repo.full_name="fork/other"' '.pull_request.base.repo.full_name="fork/other"' '.number=92' '.before=.after' '.after="0000000000000000000000000000000000000000"'; do
+  jq "$mutation" "$GITHUB_EVENT_PATH" > "$tmp/mutated.json"
+  GITHUB_EVENT_PATH="$tmp/mutated.json" check_sync matching_squash reuse_validated_pr=false
+done
+git switch -qc incremental-source "$candidate"
+printf 'new runtime change\n' > source.txt
+git add source.txt
+git commit -qm 'new source'
+write_sync "$candidate" "$(git rev-parse HEAD)" "$base"
+check_sync matching_squash reuse_validated_pr=false
+[ ! -s "$MOCK_API_LOG" ] || { echo 'Unchanged scope unnecessarily queried API' >&2; exit 1; }
+git switch -qc incremental-revert "$candidate"
+git checkout -q "$base" -- source.txt
+git commit -qm 'revert source change'
+write_sync "$candidate" "$(git rev-parse HEAD)" "$base"
+check_sync matching_squash reuse_validated_pr=false
+[ ! -s "$MOCK_API_LOG" ] || { echo 'Revert unnecessarily queried API' >&2; exit 1; }
+
+# Real package-shaped test paths: only the newly changed owning package.
+git switch -qc incremental-go "$base"
+mkdir -p internal/audit internal/config
+printf 'package audit\n' > internal/audit/audit_test.go
+git add internal/audit/audit_test.go
+git commit -qm 'first package test'
+go_prior="$(git rev-parse HEAD)"
+export TEST_HEAD="$go_prior"
+printf 'package config\n' > internal/config/config_test.go
+git add internal/config/config_test.go
+git commit -qm 'independent package test'
+write_sync "$go_prior" "$(git rev-parse HEAD)" "$base"
+check_sync matching_squash "validated_pr_base=$go_prior"
+scope="$(bash "$ROOT/scripts/ci-change-scope.sh" --range "$go_prior" HEAD)"
+grep -qx 'go_targets=test:internal/config' <<< "$scope"
+grep -qx 'core_changed=false' <<< "$scope"
+# Divergent history cannot use the previous green run.
+git switch -q candidate
+write_sync "$go_prior" "$docs_head" "$base"
+check_sync matching_squash reuse_validated_pr=false
+
 # Valid GitHub squash/merge associations are also checked against real
 # read-only API evidence during developer smoke validation.
+# Release eligibility must inspect the latest exact push, not a filtered
+# list of successful runs. Use the same production selector against paged
+# offline responses, including a later failure or pending run.
+mkdir -p "$tmp/release-bin"
+cat > "$tmp/release-bin/gh" <<'GH'
+#!/usr/bin/env bash
+cat "$RELEASE_RUN_FIXTURE"
+GH
+chmod +x "$tmp/release-bin/gh"
+export RELEASE_RUN_FIXTURE="$tmp/release-runs.json"
+release_run="$(jq -n --arg sha "$base" --arg repo "$GITHUB_REPOSITORY" '
+  {id:123,event:"push",head_sha:$sha,head_branch:"main",path:".github/workflows/ci.yml",
+   repository:{full_name:$repo},head_repository:{full_name:$repo},status:"completed",
+   conclusion:"success",created_at:"2026-10-09T05:16:57Z",updated_at:"2026-10-09T05:20:51Z",run_attempt:1}')"
+check_release(){
+  local expected="$1" fixture="$2" result
+  ((cases_checked += 1))
+  printf '%s\n' "$fixture" > "$RELEASE_RUN_FIXTURE"
+  if result="$(PATH="$tmp/release-bin:$PATH" bash "$ROOT/scripts/ci-latest-main-run.sh" ci.yml "$base" 2>/dev/null)"; then
+    [ "$expected" = "$result" ] || { echo "Unexpected release evidence: $result" >&2; exit 1; }
+  else
+    [ "$expected" = refused ] || { echo "Expected valid release evidence: $expected" >&2; exit 1; }
+  fi
+}
+check_release 123 "$(jq -n --argjson run "$release_run" '[{total_count:1,workflow_runs:[$run]}]')"
+for outcome in failure pending; do
+  check_release refused "$(jq -n --argjson run "$release_run" --arg outcome "$outcome" '
+    [{total_count:2,workflow_runs:[$run]},
+     {total_count:2,workflow_runs:[($run | .id=124 | .created_at="2026-10-09T06:16:57Z" | .updated_at="2026-10-09T06:20:51Z"
+       | if $outcome == "pending" then .status="in_progress" | .conclusion=null else .conclusion=$outcome end)]}]')"
+done
+check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:2,workflow_runs:[$run]}]')"
+check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:2,workflow_runs:[$run,($run|.id=124|.run_attempt=2)]}]')"
+check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:1,workflow_runs:[($run|.head_branch="other")]}]')"
+
 echo "CI PR evidence reuse tests passed ($cases_checked valid, adversarial and fail-closed scenarios)."

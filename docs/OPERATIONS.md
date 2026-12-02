@@ -475,7 +475,12 @@ Immediately before publication, the operator must separately verify repository c
 
 The release workflow then creates the previously absent tag at the exact validated SHA, publishes with `--verify-tag`, and performs post-publication immutable-release/tag/attestation checks. Once that release is immutable, its tag is the durable identity of the verified release artifacts; the permanent public bootstrap source remains the separately reviewed `main/scripts/install-stable.sh` path.
 
-Documentation-only commits do not imply a release. The release workflow is manually dispatched with an explicit tag and exact validated `main` SHA.
+Documentation-only commits do not imply a release, build or product test.
+Exact-main artifacts are produced for release preparation or affected
+packaging inputs, not every merged change. For a current main SHA without
+an intact matching artifact, explicitly dispatch **CI** on main to prepare
+it; the separate **Release** workflow still requires successful main-push
+CI/Security, the explicit tag and exact validated SHA.
 
 Preparing the **next** Stable is a separate, reversible source change: choose an unused semantic tag, put that tag as the **only line** of `scripts/release-candidate-version.txt`, and review the source-to-previous-Stable difference plus actual user/operator documentation. Do **not** edit `.github/workflows/ci.yml` merely to bump the release version: CI reads and validates the dedicated version file, then builds version-matched candidate artifacts. The fixed public bootstrap must continue installing the **latest already published** immutable release until publication; do not point it at the candidate or create a tag/draft Release during preparation. Verify the exact candidate PR's required CI/Security gates and independent review, then obtain separate Owner approval to merge. Only the ensuing exact `main` SHA with successful main-push CI/Security and an intact CI-built archive is eligible for the separate, Owner-authorized manual release workflow (see [Testing](TESTING.md#9-candidate-review-and-release-validation)). A published artifact is not evidence that occupied Agent/Executor services were upgraded or that an AI client has native file/image rendering.
 

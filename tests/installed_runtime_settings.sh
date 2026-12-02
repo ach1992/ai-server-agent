@@ -65,23 +65,78 @@ cleanup(){
   sudo rm -rf -- "$fixture"
 }
 trap cleanup EXIT
+# The fixture owns the planned service restarts. Keep the actual effective
+# systemd start limits; reserve one extra start for rollback. Only wait when
+# the stricter of the two services' budgets is consumed.
+restart_window_ms=0
+restart_burst=0
+restart_used=0
+restart_last_ms=0
+restart_pacing=false
+monotonic_ms(){ awk '{printf "%.0f\n", $1*1000}' /proc/uptime; }
+read_restart_policy(){
+  local svc path type interval burst
+  for svc in ai-server-agent.service ai-server-agent-executor.service; do
+    path="$(busctl --system call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager GetUnit s "$svc" | cut -d'"' -f2)" || return 1
+    [[ "$path" = /org/freedesktop/systemd1/unit/* ]] || return 1
+    read -r type interval < <(busctl --system get-property org.freedesktop.systemd1 "$path" org.freedesktop.systemd1.Unit StartLimitIntervalUSec) || return 1
+    [[ "$type" = t && "$interval" =~ ^[0-9]+$ ]] || return 1
+    [[ ${#interval} -lt 16 ]] || return 1
+    read -r type burst < <(busctl --system get-property org.freedesktop.systemd1 "$path" org.freedesktop.systemd1.Unit StartLimitBurst) || return 1
+    [[ "$type" = u && "$burst" =~ ^[0-9]+$ ]] || return 1
+    if (( interval == 0 || burst == 0 )); then continue; fi
+    if (( burst < 2 )); then return 1; fi
+    # Round up and include the previous one-second safety margin.
+    interval=$(( (interval+999)/1000 + 1000 ))
+    if (( interval > restart_window_ms )); then restart_window_ms=$interval; fi
+    if (( restart_burst == 0 || burst < restart_burst )); then restart_burst=$burst; fi
+  done
+  restart_pacing=true
+  restart_last_ms="$(monotonic_ms)"
+  # Do not assume the preceding installation/profile tests used no starts.
+  restart_used=$restart_burst
+  printf 'RESTART_PACING window_ms=%s burst=%s\n' "$restart_window_ms" "$restart_burst"
+}
+if ! read_restart_policy; then
+  echo 'RESTART_PACING policy unavailable; retaining previous 11-second pacing'
+fi
+pace_restart(){
+  if [ "$restart_pacing" != true ]; then sleep 11; return; fi
+  if (( restart_burst == 0 )); then return; fi
+  if (( restart_used + 2 > restart_burst )); then
+    local now remaining
+    now="$(monotonic_ms)"
+    remaining=$(( restart_window_ms - (now - restart_last_ms) ))
+    if (( remaining > 0 )); then
+      printf 'RESTART_PACING wait_ms=%s used=%s\n' "$remaining" "$restart_used"
+      sleep "$(awk -v ms="$remaining" 'BEGIN {printf "%.3f", ms/1000}')"
+    fi
+    restart_used=0
+  fi
+}
+record_restart(){
+  restart_used=$((restart_used+1))
+  restart_last_ms="$(monotonic_ms)"
+}
 set_runtime(){
-  sleep 11 # Preserve normal systemd start-rate windows.
+  pace_restart
   sudo ai-server-agent-manage runtime-set "$1" "$2" >"$scratch/manage" 2>&1 ||
     fail "runtime-set failed: $1"
   sudo jq -e --arg key "$1" --argjson n "$2" '.runtime[$key]==$n' \
     /etc/ai-server-agent/config.json >/dev/null || fail "Setting not persisted: $1"
   sudo systemctl is-active --quiet ai-server-agent.service || fail 'Agent unhealthy after set'
   sudo systemctl is-active --quiet ai-server-agent-executor.service || fail 'Executor unhealthy after set'
+  record_restart
 }
 reset_runtime(){
-  sleep 11
+  pace_restart
   sudo ai-server-agent-manage runtime-reset "$1" >"$scratch/manage" 2>&1 ||
     fail "runtime-reset failed: $1"
   sudo jq -e --arg key "$1" '.runtime[$key]==null' /etc/ai-server-agent/config.json >/dev/null ||
     fail "Reset not persisted: $1"
   sudo systemctl is-active --quiet ai-server-agent.service || fail 'Agent unhealthy after reset'
   sudo systemctl is-active --quiet ai-server-agent-executor.service || fail 'Executor unhealthy after reset'
+  record_restart
 }
 capacity(){
   mcp_call runtime_list '{}'
@@ -363,7 +418,7 @@ jq -e '.result.structuredContent.output | contains("RESTORED")' "$scratch/respon
   fail 'Reset timeout remained effective'
 
 # One-shot real restart failure and verified exact rollback, not a mocked manager.
-sleep 11
+pace_restart
 before="$(sudo sha256sum /etc/ai-server-agent/config.json | awk '{print $1}')"
 mkdir "$scratch/bin"
 cat > "$scratch/bin/systemctl" <<'SYSTEMCTL'
