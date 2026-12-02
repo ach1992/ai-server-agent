@@ -170,6 +170,16 @@ case "$path" in
           jq --arg sha "$TEST_HEAD" '.workflow_runs[0].pull_requests[0].base.sha=$sha';;
         wrong_base_ref_ci|wrong_base_ref_security)
           jq '.workflow_runs[0].pull_requests[0].base.ref="not-main"';;
+        live_pr_head)
+          jq --arg sha "$TEST_CURRENT_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha';;
+        live_pr_head_wrong_title)
+          jq --arg sha "$TEST_CURRENT_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha | .workflow_runs[0].display_title="untrusted title"';;
+        live_pr_head_wrong_base_title)
+          jq --arg sha "$TEST_CURRENT_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha | .workflow_runs[0].display_title |= sub("BASE:[0-9a-f]+";"BASE:0000000000000000000000000000000000000000")';;
+        live_pr_head_wrong_ref)
+          jq --arg sha "$TEST_CURRENT_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha | .workflow_runs[0].pull_requests[0].head.ref="unrelated"';;
+        live_pr_head_wrong_base)
+          jq --arg sha "$TEST_CURRENT_HEAD" --arg prior "$TEST_HEAD" '.workflow_runs[0].pull_requests[0].head.sha=$sha | .workflow_runs[0].pull_requests[0].base.sha=$prior';;
         wrong_head_ci|wrong_head_security)
           jq --arg sha "$TEST_BASE" '.workflow_runs[0].pull_requests[0].head.sha=$sha';;
         foreign_ci_only|foreign_security_only)
@@ -452,7 +462,7 @@ git add README.md
 git commit -qm 'documentation follow-up'
 docs_head="$(git rev-parse HEAD)"
 export GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/91/merge
-export GITHUB_SHA="$docs_head" TEST_HEAD="$candidate" TEST_BASE="$base"
+export GITHUB_SHA="$docs_head" TEST_HEAD="$candidate" TEST_BASE="$base" TEST_CURRENT_HEAD="$docs_head"
 export GITHUB_EVENT_PATH="$tmp/synchronize.json"
 write_sync(){
   jq -n --arg old "$1" --arg head "$2" --arg base "$3" --arg repo "$GITHUB_REPOSITORY" '
@@ -474,6 +484,10 @@ check_sync(){
 }
 write_sync "$candidate" "$docs_head" "$base"
 check_sync matching_squash "validated_pr_base=$candidate"
+check_sync live_pr_head "validated_pr_base=$candidate"
+for scenario in live_pr_head_wrong_title live_pr_head_wrong_base_title live_pr_head_wrong_ref live_pr_head_wrong_base wrong_head_ci; do
+  check_sync "$scenario" reuse_validated_pr=false
+done
 for scenario in missing_ci latest_ci_failure latest_ci_pending failed_security wrong_base_ci wrong_base_ref_security wrong_number_ci newer_ci_missing_link truncated_ci_list newer_ci_exact_failed_attempt; do
   check_sync "$scenario" reuse_validated_pr=false
 done

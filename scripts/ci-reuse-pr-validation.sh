@@ -22,6 +22,7 @@ command -v jq >/dev/null 2>&1 || refuse 'JSON parser unavailable'
 repo="${GITHUB_REPOSITORY:-}"
 [[ "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || refuse 'invalid repository identity'
 base_ref=main
+current_head=''
 
 if [ "$event" = push ]; then
 [ "${GITHUB_REF:-}" = refs/heads/main ] || refuse 'not a main push'
@@ -172,7 +173,7 @@ for workflow in ci.yml security.yml; do
   expected_title="$kind pull_request PR:$pr_number REF:$base_ref BASE:$before HEAD:$head"
   runs="$(gh api "repos/$repo/actions/workflows/$workflow/runs?head_sha=$head&event=pull_request&per_page=100" 2>/dev/null)" || refuse "$workflow PR run lookup failed"
   jq -e --arg repo "$repo" --arg head "$head" --arg branch "$branch" --arg base "$before" \
-    --argjson number "$pr_number" --arg title "$expected_title" --arg kind "$kind" --arg base_ref "$base_ref" --arg mode "$event" \
+    --argjson number "$pr_number" --arg title "$expected_title" --arg kind "$kind" --arg base_ref "$base_ref" --arg mode "$event" --arg current_head "$current_head" \
     --arg merged "$merged_at" --arg path ".github/workflows/$workflow" '
       def is_sha: type == "string" and test("^[0-9a-f]{40}$");
       def timestamp_ok:
@@ -195,7 +196,17 @@ for workflow in ci.yml security.yml; do
           if .display_title == $title then "exact" else "unresolved" end
         elif (.pull_requests | length) == 1 then
           .pull_requests[0] as $link
-          | if ($link.number | type) != "number"
+          | if $mode == "pull_request" and $link.number == $number then
+              # The Actions API projects the live PR head into historical
+              # pull_requests links. Require the persisted event title and
+              # immutable run head, plus a coherent prior/current live link.
+              if .display_title == $title
+                 and $link.head.ref == $branch
+                 and ($link.head.sha == $head or $link.head.sha == $current_head)
+                 and $link.base.ref == $base_ref
+                 and $link.base.sha == $base
+              then "exact" else "unresolved" end
+            elif ($link.number | type) != "number"
              or $link.number <= 0 or $link.number != ($link.number | floor)
              or $link.head.sha != $head or $link.head.ref != $branch
              or ($link.base.sha | is_sha | not)
