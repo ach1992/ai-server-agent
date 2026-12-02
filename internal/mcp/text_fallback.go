@@ -71,6 +71,9 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	if resp.JobID != "" {
 		addQuoted("job_id", resp.JobID, 64)
 	}
+	if resp.SessionID != "" {
+		addQuoted("session_id", resp.SessionID, 128)
+	}
 	if resp.FileSize != nil {
 		add(fmt.Sprintf(" file_size=%d", *resp.FileSize))
 	}
@@ -97,6 +100,36 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	} else {
 		add("; output omitted from text fallback: use structuredContent; no output recovery ID was returned")
 	}
+	if resp.ProcessStarted != nil {
+		add(fmt.Sprintf(" process_started=%t signal=%d", *resp.ProcessStarted, resp.Signal))
+	}
+	if resp.JSONStatus != "" {
+		addQuoted("json_status", resp.JSONStatus, 32)
+	}
+	if resp.Stderr != nil {
+		if resp.Stderr.JobID != "" {
+			addQuoted("stderr_job_id", resp.Stderr.JobID, 64)
+			add("; use job_output for the separate stderr stream")
+		}
+		add(fmt.Sprintf(" stderr_bytes_seen=%d stderr_truncated=%t", resp.Stderr.BytesSeen, resp.Stderr.Truncated))
+		if resp.Stderr.CaptureError != "" {
+			addQuoted("stderr_capture_error", resp.Stderr.CaptureError, 160)
+		}
+		if resp.Stderr.JobID == "" && resp.Stderr.Output != "" && resp.Stderr.OutputEncoding == "utf-8" {
+			// Native startup errors are often the final line of a verbose
+			// stderr stream. Keep that cause even for text-only clients;
+			// the full bounded, sanitized snapshot is structuredContent.
+			preview := resp.Stderr.Output
+			if len(preview) > 512 {
+				preview = preview[len(preview)-512:]
+				for len(preview) > 0 && !utf8.RuneStart(preview[0]) {
+					preview = preview[1:]
+				}
+				shortened = true
+			}
+			addQuoted("stderr_preview", preview, 512)
+		}
+	}
 	if resp.HTTPStatusCode != 0 {
 		add(fmt.Sprintf(" http_status_code=%d", resp.HTTPStatusCode))
 	}
@@ -122,6 +155,26 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 		if resp.AuditError == "" {
 			add(" audit_recovery=inspect_audit_and_operation_status")
 		}
+	}
+	// Keep owner-visible Local MCP identity useful even when stderr or an
+	// inventory exceeds the ordinary serialized text budget. Do not displace
+	// earlier error/recovery metadata or truncate an entry into an ambiguous ID.
+	if id := resp.LocalMCPIdentity; id != nil {
+		addQuoted("local_mcp_transport", id.Transport, 32)
+		if id.ServerName != "" {
+			addQuoted("local_mcp_server_name", id.ServerName, 256)
+		}
+		if id.ServerNameTruncated {
+			add(" local_mcp_server_name_truncated=true")
+		}
+	}
+	for _, entry := range resp.RuntimeEntries {
+		if entry.Kind != "local_mcp" || entry.LocalMCPIdentity == nil {
+			continue
+		}
+		id := entry.LocalMCPIdentity
+		add(fmt.Sprintf("\nlocal_mcp_session=%q status=%q transport=%q server_name=%q server_name_truncated=%t",
+			entry.ID, entry.Status, id.Transport, id.ServerName, id.ServerNameTruncated))
 	}
 	if shortened {
 		b.WriteString(truncatedMarker)

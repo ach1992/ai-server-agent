@@ -1,9 +1,11 @@
 package executor
 
 import (
+	"encoding/json"
+	"time"
+
 	"github.com/ach1992/ai-server-agent/internal/managedincus"
 	"github.com/ach1992/ai-server-agent/internal/serviceaccess"
-	"time"
 )
 
 type ServiceUseSpec struct {
@@ -24,6 +26,9 @@ type Request struct {
 	Token              string               `json:"token"`
 	Action             string               `json:"action"`
 	Command            string               `json:"command,omitempty"`
+	Program            *ProgramSpec         `json:"program,omitempty"`
+	LocalMCP           *LocalMCPSpec        `json:"local_mcp,omitempty"`
+	ParseJSON          bool                 `json:"parse_json,omitempty"`
 	Root               bool                 `json:"root,omitempty"`
 	Approval           bool                 `json:"approval,omitempty"`
 	TimeoutMS          int64                `json:"timeout_ms,omitempty"`
@@ -37,6 +42,7 @@ type Request struct {
 	PrincipalClass     string               `json:"principal_class,omitempty"`
 	PrincipalName      string               `json:"principal_name,omitempty"`
 	JobID              string               `json:"job_id,omitempty"`
+	JobStream          string               `json:"job_stream,omitempty"`
 	Kind               string               `json:"kind,omitempty"`
 	Label              string               `json:"label,omitempty"`
 	SessionID          string               `json:"session_id,omitempty"`
@@ -133,9 +139,16 @@ type Response struct {
 	DurationMS          int64                      `json:"duration_ms"`
 	TimedOut            bool                       `json:"timed_out"`
 	ExitCode            int                        `json:"exit_code"`
+	Signal              int                        `json:"signal,omitempty"`
+	ProcessStarted      *bool                      `json:"process_started,omitempty"`
+	Stderr              *ProgramStream             `json:"stderr,omitempty"`
+	JSONOutput          json.RawMessage            `json:"json_output,omitempty"`
+	JSONStatus          string                     `json:"json_status,omitempty"`
 	Approval            interface{}                `json:"approval,omitempty"`
 	JobID               string                     `json:"job_id,omitempty"`
+	JobStream           string                     `json:"job_stream,omitempty"`
 	RuntimeEntries      []RuntimeEntry             `json:"runtime_entries,omitempty"`
+	LocalMCPIdentity    *LocalMCPIdentity          `json:"local_mcp_identity,omitempty"`
 	RuntimeCapacity     *RuntimeCapacity           `json:"runtime_capacity,omitempty"`
 	BrowserAdmission    *BrowserAdmissionSnapshot  `json:"browser_admission,omitempty"`
 	SessionID           string                     `json:"session_id,omitempty"`

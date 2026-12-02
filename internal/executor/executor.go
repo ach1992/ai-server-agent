@@ -62,6 +62,7 @@ type Server struct {
 	fileWriteHooks                    *fileWriteTestHooks
 	workspaceHooks                    *workspaceTestHooks
 	structuralSearchBinary            string                                                    // test-only override; production resolves trusted ast-grep paths
+	localMCPHelperBinary              string                                                    // test-only original worker helper fixture
 	workspaceHelperBinary             string                                                    // test-only compiled Agent binary; production self-executes
 	terminalBinary                    string                                                    // test-only isolated tmux fixture; production uses /usr/bin/tmux
 	terminalScopeStartTestHook        func(Request, string, *tmuxTerminalState, []string) error // test-only fault
@@ -259,8 +260,10 @@ func (s *Server) dispatch(req Request) Response {
 		return s.serviceUseAction(context.Background(), req)
 	case "managed_environment":
 		return s.managedEnvironmentAction(context.Background(), req)
-	case "run":
+	case "run", "run_program":
 		return s.run(req)
+	case "local_mcp":
+		return s.localMCPAction(context.Background(), req)
 	case "start_job":
 		return s.startJob(req)
 	case "runtime_list":
@@ -512,8 +515,13 @@ func (s *Server) jobStop(req Request) (resp Response) {
 	}
 	resp = Response{OK: true, JobID: id, Status: "stopped", ExitCode: -1}
 	// The runner's genuine numeric exit, when available, must be preserved.
-	if code, err := strconv.Atoi(status); err == nil {
-		resp.ExitCode = code
+	if status != "" && status != jobStatusUnknown && status != jobStatusStopped {
+		terminal := s.jobTerminalResponse(statusPath, status, id)
+		resp.ExitCode, resp.Signal, resp.ProcessStarted = terminal.ExitCode, terminal.Signal, terminal.ProcessStarted
+		if !terminal.OK {
+			// A verified stop and incomplete terminal evidence are distinct.
+			resp.OperatorHint = terminal.Error
+		}
 	}
 	applyOutputResult(&resp, result)
 	return resp

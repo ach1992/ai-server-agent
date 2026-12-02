@@ -25,9 +25,28 @@ const syncSpoolMarkerSuffix = ".sync-spool"
 // exact output stream for existing job_output offset reads. A private marker
 // holds an exclusive flock for the lifetime of each in-flight transcript:
 // after an Executor crash the marker survives but its lock does not.
+// A structured program keeps stdout and stderr distinct, but uses the same
+// aggregate per-command retention budget as the existing merged Bash stream.
+type syncOutputBudget struct {
+	mu        sync.Mutex
+	max, seen int64
+}
+
+func (b *syncOutputBudget) take(n int64) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > b.max-b.seen {
+		return fmt.Errorf("%w: combined streams exceed %d bytes", errSyncOutputLimit, b.max)
+	}
+	b.seen += n
+	return nil
+}
+
 type syncOutputCapture struct {
 	mu         sync.Mutex
 	server     *Server
+	budget     *syncOutputBudget
+	forceSpool bool
 	preview    *boundedOutputCollector
 	buffer     []byte
 	file       *os.File
@@ -56,6 +75,12 @@ func (w *syncOutputCapture) Write(p []byte) (int, error) {
 	if int64(len(p)) > w.max-w.seen {
 		w.failure = fmt.Errorf("%w: maximum %d MiB (runtime.sync_output_spool_mib)", errSyncOutputLimit, w.max>>20)
 		return 0, w.failure
+	}
+	if w.budget != nil {
+		if err := w.budget.take(int64(len(p))); err != nil {
+			w.failure = err
+			return 0, err
+		}
 	}
 	if w.file == nil && len(w.buffer)+len(p) > maxSyncOutputBytes {
 		if err := w.spill(); err != nil {
@@ -224,7 +249,7 @@ func (w *syncOutputCapture) Finish(resp *Response, maxTextFallbackBytes int) err
 		wire, err := json.MarshalIndent(resp, "", "  ")
 		if err != nil {
 			w.failure = err
-		} else if len(wire)+2048 > maxTextFallbackBytes {
+		} else if w.forceSpool || len(wire)+2048 > maxTextFallbackBytes || w.preview.Result().Truncated {
 			w.failure = w.spill()
 		}
 	}

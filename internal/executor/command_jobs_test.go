@@ -1262,3 +1262,46 @@ func TestOperationClaimNameIsPrincipalScoped(t *testing.T) {
 		t.Fatal("new direct/default claims must not reuse the legacy unscoped namespace")
 	}
 }
+
+func TestStructuredJobExpiredExtensionsCleanup(t *testing.T) {
+	jobs := t.TempDir()
+	fakeBin := t.TempDir()
+	systemctl := filepath.Join(fakeBin, "systemctl")
+	if err := os.WriteFile(systemctl, []byte("#!/bin/sh\ncase \"$*\" in\n *ai-job-1003.service*) printf 'active\\n' ;;\n esac\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+":"+os.Getenv("PATH"))
+	// 1001 represents a terminal job evicted by the older version;
+	// 1002 still has its normal retained status; 1003 has an active unit.
+	for _, id := range []string{"1001", "1002", "1003"} {
+		paths := jobPathsFor(jobs, id)
+		for _, path := range []string{paths.programStatus, paths.stderr} {
+			if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.WriteFile(jobPathsFor(jobs, "1002").status, []byte("0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(jobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupExpiredProgramExtensions(jobs, entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"1001", "1002", "1003"} {
+		paths := jobPathsFor(jobs, id)
+		for _, path := range []string{paths.programStatus, paths.stderr} {
+			_, err := os.Stat(path)
+			if id == "1001" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("expired extension not reclaimed: %s: %v", path, err)
+				}
+			} else if err != nil {
+				t.Fatalf("retained or active evidence lost: %s: %v", path, err)
+			}
+		}
+	}
+}

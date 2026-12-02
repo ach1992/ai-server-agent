@@ -20,14 +20,15 @@ const (
 )
 
 type RuntimeEntry struct {
-	Kind      string `json:"kind"`
-	ID        string `json:"id"`
-	Workspace string `json:"workspace"`
-	Status    string `json:"status"`
-	CreatedAt string `json:"created_at,omitempty"`
-	ExpiresAt string `json:"expires_at,omitempty"`
-	Label     string `json:"label,omitempty"`
-	Root      bool   `json:"root,omitempty"`
+	Kind             string            `json:"kind"`
+	ID               string            `json:"id"`
+	Workspace        string            `json:"workspace"`
+	Status           string            `json:"status"`
+	CreatedAt        string            `json:"created_at,omitempty"`
+	ExpiresAt        string            `json:"expires_at,omitempty"`
+	Label            string            `json:"label,omitempty"`
+	LocalMCPIdentity *LocalMCPIdentity `json:"local_mcp_identity,omitempty"`
+	Root             bool              `json:"root,omitempty"`
 }
 
 type RuntimeCapacity struct {

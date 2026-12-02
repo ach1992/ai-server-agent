@@ -58,6 +58,7 @@ Use the [ChatGPT connection guide](docs/CONNECT_CHATGPT.md) to set up a custom M
 | Capability | Examples |
 | --- | --- |
 | Server operations | Run worker commands, request authorized root operations, inspect files and services |
+| Local tools and structured execution | Direct executable/argv/stdin as worker or authorized root, including persistent programs; connect to independently installed MCP servers as worker when supported by the installed build ([tool contracts](docs/TOOL-REFERENCE.md#local-mcp-servers)) |
 | Projects and Git | Discover repositories/worktrees, search and edit source safely, use Git CLI |
 | Longer tasks | Run persistent jobs and bounded interactive worker/root terminals; newer installed builds support longer pastes and optional output waiting |
 | Testing and browsers | Run tests, managed Browser sessions, isolated profiles, bounded screenshots and private traces when supported by the installed build |
