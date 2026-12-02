@@ -60,6 +60,7 @@ func TestWriteIncludesStructuredPrincipalAndFingerprintWithoutCommand(t *testing
 	}
 }
 
+// This temporary comment exercises incremental validation evidence.
 func TestSameCommandHasStableKeyedFingerprint(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.jsonl")
 	logger := New(path)

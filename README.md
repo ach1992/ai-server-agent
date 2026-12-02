@@ -105,3 +105,5 @@ Effective upon this licensing transition, AGPL-3.0-only is the official licensin
 Copyright (c) 2026 ACh.
 
 Third-party components retain their respective licenses. Corresponding source and build scripts for official releases are available from their exact [release tags](https://github.com/ach1992/ai-server-agent/tags).
+
+<!-- Temporary documentation routing probe; never merge. -->
