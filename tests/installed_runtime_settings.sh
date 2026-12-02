@@ -4,7 +4,7 @@ set -Eeuo pipefail
 fail(){ printf 'INSTALLED RUNTIME ACCEPTANCE FAIL: %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -ne 0 ] || fail 'Run as CI user, not root'
 [ "$GITHUB_ACTIONS" = true ] && [ "$ASA_DISPOSABLE_RUNTIME_ACCEPTANCE" = 1 ] || fail 'Disposable CI opt-in required'
-for x in curl jq sudo sha256sum systemctl; do command -v "$x" >/dev/null || fail "Missing $x"; done
+for x in curl jq sudo sha256sum systemctl go python3; do command -v "$x" >/dev/null || fail "Missing $x"; done
 sudo cmp -s /tmp/ai-server-agent /usr/local/bin/ai-server-agent || fail 'Not an installed exact candidate'
 sudo systemctl is-active --quiet ai-server-agent.service || fail 'Agent inactive'
 sudo systemctl is-active --quiet ai-server-agent-executor.service || fail 'Executor inactive'
@@ -17,6 +17,7 @@ case "$fixture" in /srv/ai-workspace/ci-runtime-acceptance.[A-Za-z0-9]*) ;; *) f
 sudo chown aiworker:aiworker "$fixture"
 sudo chmod 0700 "$fixture"
 job_ids=()
+local_session=""
 transfer_ids=()
 mcp_request(){
   local payload="$1" output="$2" code
@@ -44,7 +45,7 @@ check_limit(){
     "$scratch/response" >/dev/null || fail "Missing resource_limit denial: $1"
 }
 cleanup(){
-  sudo touch "$fixture/go" "$fixture/go-admission" 2>/dev/null || true
+  sudo touch "$fixture/go" "$fixture/go-admission" "$fixture/go-structured" 2>/dev/null || true
   for job_id in "${job_ids[@]}"; do
     if [[ "$job_id" =~ ^[0-9]+$ ]]; then
       body="$(jq -cn --arg job_id "$job_id" '{job_id:$job_id}')"
@@ -60,6 +61,9 @@ cleanup(){
       mcp_call workspace_transfer "$body" >/dev/null 2>&1 || true
     fi
   done
+  if [[ -n "$local_session" ]]; then
+    mcp_call local_mcp "$(jq -cn --arg w "$fixture" --arg s "$local_session" '{workspace:$w,session_id:$s,operation:"close"}')" >/dev/null 2>&1 || true
+  fi
   unset bearer
   rm -rf -- "$scratch"
   sudo rm -rf -- "$fixture"
@@ -179,10 +183,109 @@ mcp_request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVe
 jq -e '.result.serverInfo.name=="ai-server-agent"' "$scratch/initialize" >/dev/null || fail 'Initialize failed'
 capacity 6 0 0 3
 
+# Test the installed public MCP -> Executor -> program boundary.
+for root in false true; do
+  uid="$(id -u aiworker)"
+  if [[ "$root" == true ]]; then uid=0; fi
+  mcp_call run_program "$(jq -cn --argjson root "$root" '{root:$root,program:{executable:"id",args:["-u"]}}')"
+  check_ok 'Structured identity'
+  jq -e --arg uid "$uid" '.result.structuredContent | .process_started==true and (.output|rtrimstr("\n"))==$uid' "$scratch/response" >/dev/null || fail 'Structured identity mismatch'
+  mcp_call start_job "$(jq -cn --argjson root "$root" '{root:$root,program:{executable:"id",args:["-u"]},operation_id:("ci279-identity-"+($root|tostring))}')"
+  check_ok 'Structured job start'
+  identity_job="$(jq -er '.result.structuredContent.job_id' "$scratch/response")"
+  [[ "$identity_job" =~ ^[0-9]+$ ]] || fail 'Invalid structured identity job'
+  job_ids+=("$identity_job")
+  for attempt in $(seq 1 50); do
+    mcp_call job_status "$(jq -cn --arg id "$identity_job" '{job_id:$id}')"
+    check_ok 'Structured job status'
+    if jq -e '.result.structuredContent.status=="completed"' "$scratch/response" >/dev/null; then break; fi
+    sleep 0.1
+  done
+  jq -e '.result.structuredContent | .status=="completed" and .process_started==true and .exit_code==0' "$scratch/response" >/dev/null || fail 'Structured job completion not proven'
+  mcp_call job_output "$(jq -cn --arg id "$identity_job" '{job_id:$id,stream:"stdout"}')"
+  check_ok 'Structured job stdout'
+  jq -e --arg uid "$uid" '.result.structuredContent.output|rtrimstr("\n")==$uid' "$scratch/response" >/dev/null || fail 'Structured job identity mismatch'
+  mcp_call job_output "$(jq -cn --arg id "$identity_job" '{job_id:$id,stream:"stderr"}')"
+  check_ok 'Structured job stderr'
+  jq -e '.result.structuredContent | .job_stream=="stderr" and .output==""' "$scratch/response" >/dev/null || fail 'Structured job stderr contract'
+done
+job_ids=()
+# Preserve the integer across the client JSON boundary (do not parse it with jq).
+mcp_request '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_program","arguments":{"program":{"executable":"cat","stdin_json":{"id":9007199254740993,"items":[null,true]}},"parse_json":true}}}' "$scratch/response"
+check_ok 'Structured JSON'
+python3 - "$scratch/response" <<'PYJSON'
+import json,sys
+r=json.load(open(sys.argv[1]))["result"]["structuredContent"]
+assert r["json_status"]=="valid" and r["json_output"]=={"id":9007199254740993,"items":[None,True]}
+assert json.loads(r["output"])==r["json_output"]
+PYJSON
+mcp_call run_program '{"program":{"executable":"printf","args":["%s","literal space; $(not executed) *"]}}'
+check_ok 'Literal argv'
+jq -e '.result.structuredContent.output=="literal space; $(not executed) *"' "$scratch/response" >/dev/null || fail 'Literal argv changed'
+
+# Use the existing native SDK fixture, with the actual installed Agent
+# owning its worker process and public authenticated Local MCP connection.
+go test -c -o "$scratch/local-mcp.test" ./internal/executor
+sudo install -m 0755 "$scratch/local-mcp.test" "$fixture/local-mcp.test"
+mcp_call local_mcp "$(jq -cn --arg w "$fixture" '{operation:"open",workspace:$w,target:{executable:($w+"/local-mcp.test"),args:["local-mcp-fixture"]}}')"
+check_ok 'Installed Local MCP open'
+local_session="$(jq -er '.result.structuredContent.session_id' "$scratch/response")"
+local_call(){
+  mcp_call local_mcp "$(jq -cn --arg w "$fixture" --arg s "$local_session" --arg op "$1" --arg tool "$2" '{workspace:$w,session_id:$s,operation:$op} + (if $tool=="" then {} else {tool:$tool,arguments:{}} end)')"
+}
+local_call list_tools ""
+check_ok 'Installed Local MCP discovery'
+jq -e '.result.structuredContent.json_output.tools | any(.name=="identity")' "$scratch/response" >/dev/null || fail 'Live catalog missing identity'
+local_call call identity
+check_ok 'Installed Local MCP identity'
+jq -e --argjson uid "$(id -u aiworker)" '.result.structuredContent.json_output.structuredContent.uid==$uid' "$scratch/response" >/dev/null || fail 'Downstream identity mismatch'
+local_call call add_tool
+check_ok 'Installed Local MCP catalog update'
+local_call list_tools ""
+check_ok 'Installed Local MCP refresh'
+jq -e '.result.structuredContent.json_output.tools | any(.name=="new_tool")' "$scratch/response" >/dev/null || fail 'Dynamic tool missing'
+local_call call new_tool
+check_ok 'Installed Local MCP new tool call'
+local_call call application_error
+jq -e '.result.isError==true and .result.structuredContent.status=="tool_error" and .result.structuredContent.json_output.isError==true' "$scratch/response" >/dev/null || fail 'Downstream failure lost'
+local_call close ""
+check_ok 'Installed Local MCP close'
+mcp_call local_mcp "$(jq -cn --arg w "$fixture" '{operation:"sessions",workspace:$w}')"
+check_ok 'Installed Local MCP cleanup'
+jq -e '(.result.structuredContent.runtime_entries // []) | length==0' "$scratch/response" >/dev/null || fail 'Session not reclaimed'
+local_session=""
+
+# Reuse the next required runtime restart instead of another restart cycle.
+structured_req="$(jq -cn --arg w "$fixture" '{workspace:$w,operation_id:"ci279-structured-restart",program:{executable:"/bin/bash",args:["-c","cat; while test ! -e go-structured && test \"$SECONDS\" -lt 60; do sleep 0.1; done; test -e go-structured || exit 9; printf diagnostic >&2; exit 7"],stdin:"payload"}}')"
+mcp_call start_job "$structured_req"
+check_ok 'Start structured recovery job'
+structured_id="$(jq -er '.result.structuredContent.job_id' "$scratch/response")"
+[[ "$structured_id" =~ ^[0-9]+$ ]] || fail 'Invalid structured recovery identity'
+job_ids+=("$structured_id")
+
 # Compare fail-fast and bounded waiting on real mixed worker commands, using
 # the same two-slot profile and authenticated MCP clients. The controlled gate
 # is fixture-local; it is not a production scheduler or host tuning.
 set_runtime worker_command_slots 2
+mcp_call start_job "$structured_req"
+check_ok 'Recover structured job after restart'
+jq -e --arg id "$structured_id" '.result.structuredContent.job_id==$id' "$scratch/response" >/dev/null || fail 'Structured job replay changed identity'
+sudo touch "$fixture/go-structured"
+for attempt in $(seq 1 50); do
+  mcp_call job_status "$(jq -cn --arg id "$structured_id" '{job_id:$id}')"
+  check_ok 'Recovered structured job status'
+  if jq -e '.result.structuredContent.status=="completed"' "$scratch/response" >/dev/null; then break; fi
+  sleep 0.1
+done
+jq -e '.result.structuredContent | .status=="completed" and .process_started==true and .exit_code==7' "$scratch/response" >/dev/null || fail 'Recovered structured outcome lost'
+mcp_call job_output "$(jq -cn --arg id "$structured_id" '{job_id:$id,stream:"stdout"}')"
+check_ok 'Recovered stdout'
+jq -e '.result.structuredContent.output=="payload"' "$scratch/response" >/dev/null || fail 'Recovered stdout changed'
+mcp_call job_output "$(jq -cn --arg id "$structured_id" '{job_id:$id,stream:"stderr"}')"
+check_ok 'Recovered stderr'
+jq -e '.result.structuredContent | .job_stream=="stderr" and .output=="diagnostic"' "$scratch/response" >/dev/null || fail 'Recovered stderr changed'
+job_ids=()
+echo 'INSTALLED_STRUCTURED_EXECUTION_LOCAL_MCP_ACCEPTANCE_PASS'
 for wait_seconds in 0 5; do
   set_runtime worker_admission_wait_seconds "$wait_seconds"
   sudo rm -f -- "$fixture/go-admission" "$fixture/hold-cpu" "$fixture/hold-io"

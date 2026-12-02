@@ -77,6 +77,30 @@ func TestLocalMCPDynamicCatalog(t *testing.T) {
 	if !exact {
 		t.Fatal("SDK numeric precision regression")
 	}
+	// A connected client must discover removals and replacements from the
+	// same native server, without an Agent catalog or process restart.
+	server.RemoveTools("first")
+	server.AddTool(&mcp.Tool{
+		Name: "added_later",
+		InputSchema: map[string]any{
+			"type": "object", "required": []string{"message"},
+			"properties": map[string]any{"message": map[string]any{"type": "string"}},
+		},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{StructuredContent: json.RawMessage(req.Params.Arguments)}, nil
+	})
+	page, err = s.ListTools(ctx, "")
+	if err != nil || len(page.Tools) != 1 || page.Tools[0].Name != "added_later" {
+		t.Fatalf("removed/replaced catalog: %v %v", page, err)
+	}
+	schema, err := json.Marshal(page.Tools[0].InputSchema)
+	if err != nil || !strings.Contains(string(schema), `"required":["message"]`) {
+		t.Fatalf("updated schema: %s %v", schema, err)
+	}
+	updated, err := s.CallTool(ctx, "added_later", json.RawMessage(`{"message":"updated"}`))
+	if err != nil || updated.IsError {
+		t.Fatalf("call after schema change: %v %v", updated, err)
+	}
 	if _, err := s.CallTool(ctx, "added_later", json.RawMessage("[]")); err == nil {
 		t.Fatal("invalid arguments accepted")
 	}

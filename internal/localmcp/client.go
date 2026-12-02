@@ -114,7 +114,9 @@ func (s *Session) ListTools(ctx context.Context, cursor string) (*mcp.ListToolsR
 }
 
 // CallTool forwards the original argument object. It does not turn an
-// application-level isError result into a transport error or retry a call.
+// application-level isError result into a transport error or add call replay.
+// The SDK may retry a compliant pre-dispatch HeaderMismatch rejection after
+// refreshing the advertised header schema; HTTP transport retries are disabled.
 // SDK v1.9 preserves numbers in arbitrary structuredContent; the
 // downstream catalog and other content types still require qualification.
 func (s *Session) CallTool(ctx context.Context, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
