@@ -5,12 +5,6 @@ set -Eeuo pipefail
 [ "$(id -u)" -ne 0 ] || { echo 'Run as unprivileged CI user via sudo for specific operations' >&2; exit 1; }
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
-# Immutable v0.1.14 release: real pre-retirement named-credential schema.
-BASE=6468d48b4ff5f1f82ad446531dff9951e86a0e3c
-if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-  git fetch -q --depth=1 origin refs/tags/v0.1.14
-fi
-git cat-file -e "$BASE^{commit}"
 test -x /tmp/ai-server-agent
 TRUSTED_SOURCE_BINARY=/run/asa-trusted-source-bin/ai-server-agent
 TRUSTED_OLD_BINARY=/run/asa-trusted-source-bin/old-agent
@@ -19,11 +13,13 @@ sudo test ! -e "$TRUSTED_OLD_BINARY"
 sudo test ! -e /etc/ai-server-agent/config.json
 SCRATCH="$(mktemp -d)"
 trap 'sudo rm -f -- "$TRUSTED_OLD_BINARY"; rm -rf -- "$SCRATCH"; unset direct_token gateway_token secondary_token' EXIT
-mkdir -p "$SCRATCH/old-source"
-git archive "$BASE" | tar -x -C "$SCRATCH/old-source"
-(cd "$SCRATCH/old-source" && CGO_ENABLED=0 go build -trimpath -o "$SCRATCH/old-agent" ./cmd/ai-server-agent)
-sudo install -o root -g root -m 0755 "$SCRATCH/old-agent" "$TRUSTED_OLD_BINARY"
-sudo cmp -s "$SCRATCH/old-agent" "$TRUSTED_OLD_BINARY"
+baseline="${ASA_CREDENTIAL_BASELINE_DIR:-$SCRATCH}"
+if [ -z "${ASA_CREDENTIAL_BASELINE_DIR:-}" ]; then
+  bash tests/credential_baseline.sh "$baseline"
+fi
+test -x "$baseline/old-agent"
+sudo install -o root -g root -m 0755 "$baseline/old-agent" "$TRUSTED_OLD_BINARY"
+sudo cmp -s "$baseline/old-agent" "$TRUSTED_OLD_BINARY"
 # systemd restart returning does not prove that the old/new HTTP listener
 # has rebound its port yet. Wait for a real healthy listener, but never treat
 # an unresponsive or crashing service as successful authentication.

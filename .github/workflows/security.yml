@@ -18,17 +18,24 @@ jobs:
       actions: read
       pull-requests: read
     outputs:
-      runtime_changed: ${{ steps.scope.outputs.runtime_changed }}
       reuse_validated_pr: ${{ steps.reuse.outputs.reuse_validated_pr }}
       cloudflare_security_changed: ${{ steps.scope.outputs.cloudflare_security_changed }}
       root_trust_security_changed: ${{ steps.scope.outputs.root_trust_security_changed }}
+      root_install_changed: ${{ steps.scope.outputs.root_install_changed }}
+      root_runtime_changed: ${{ steps.scope.outputs.root_runtime_changed }}
+      root_execution_changed: ${{ steps.scope.outputs.root_execution_changed }}
+      root_workspace_changed: ${{ steps.scope.outputs.root_workspace_changed }}
+      root_probe_changed: ${{ steps.scope.outputs.root_probe_changed }}
+      root_cloudflare_handoff_changed: ${{ steps.scope.outputs.root_cloudflare_handoff_changed }}
+      stable_bootstrap_changed: ${{ steps.scope.outputs.stable_bootstrap_changed }}
+      stable_installer_changed: ${{ steps.scope.outputs.stable_installer_changed }}
       stable_provenance_changed: ${{ steps.scope.outputs.stable_provenance_changed }}
       stable_update_trust_changed: ${{ steps.scope.outputs.stable_update_trust_changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
+          fetch-depth: 2
       - name: Verify exact checked-out commit
         env:
           EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -93,9 +100,8 @@ jobs:
         with:
           go-version: '1.26.x'
           cache: true
-      - name: Shell syntax
-        run: for source in tests/root_trust_boundary.sh tests/root_trust_migration.sh tests/worker_home_migration.sh; do bash -n "$source" || exit; done
       - name: Privileged install path denial and disposable runner preparation
+        if: needs.change-scope.outputs.root_install_changed == 'true'
         run: |
           set -Eeuo pipefail
           bash -n tests/privileged_install_paths.sh
@@ -113,38 +119,57 @@ jobs:
           fi
           sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
           sudo bash install.sh --check
+      - name: Prepare trusted paths for selected isolated root fixtures
+        if: needs.change-scope.outputs.root_install_changed != 'true' && (needs.change-scope.outputs.root_runtime_changed == 'true' || needs.change-scope.outputs.root_workspace_changed == 'true' || needs.change-scope.outputs.root_cloudflare_handoff_changed == 'true')
+        run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
       - name: Worker HOME migration identity and fail-closed regression
+        if: needs.change-scope.outputs.root_install_changed == 'true'
         run: bash tests/worker_home_migration.sh
       - name: Build local test binary
+        if: needs.change-scope.outputs.root_install_changed == 'true' || needs.change-scope.outputs.root_runtime_changed == 'true' || needs.change-scope.outputs.root_workspace_changed == 'true' || needs.change-scope.outputs.root_cloudflare_handoff_changed == 'true'
         run: |
           CGO_ENABLED=0 go build -trimpath -o /tmp/ai-server-agent ./cmd/ai-server-agent
           sudo install -d -o root -g root -m 0755 /run/asa-trusted-source-bin
           sudo install -o root -g root -m 0755 /tmp/ai-server-agent /run/asa-trusted-source-bin/ai-server-agent
           sudo cmp -s /tmp/ai-server-agent /run/asa-trusted-source-bin/ai-server-agent
       - name: Privileged runtime-settings ownership and rollback regression
+        if: needs.change-scope.outputs.root_runtime_changed == 'true'
         run: sudo env ASA_RUNTIME_TEST_BINARY=/tmp/ai-server-agent bash tests/runtime_settings_root.sh
       - name: Migrate hostile legacy state and verify root trust boundary
+        if: needs.change-scope.outputs.root_install_changed == 'true'
         run: |
           set -Eeuo pipefail
           bash tests/browser_account_identity.sh
           sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" ASA_DISPOSABLE_BROWSER_ALIAS_ACCEPTANCE=1 AI_SERVER_AGENT_BINARY=/run/asa-trusted-source-bin/ai-server-agent bash tests/root_trust_migration.sh
           sudo bash tests/root_trust_boundary.sh
       - name: Installed manager rejects post-install path drift on disposable runner
+        if: needs.change-scope.outputs.root_install_changed == 'true'
         run: |
           bash -n tests/installed_manager_trust.sh
           sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" ASA_DISPOSABLE_MANAGER_TRUST=1 bash tests/installed_manager_trust.sh
       - name: Privileged shell startup-file isolation
-        run: sudo env PATH="$PATH" go test ./internal/executor -run 'TestRootCommandIgnoresWorkerStartupFiles|TestRootJobInvocationSanitizesEnvironment' -count=1
+        if: needs.change-scope.outputs.root_execution_changed == 'true'
+        run: sudo env PATH="$PATH" go test ./internal/executor -run '^TestRootCommandIgnoresWorkerStartupFiles$' -count=1
+      - name: Provision isolated worker identity when needed
+        if: needs.change-scope.outputs.root_workspace_changed == 'true' && needs.change-scope.outputs.root_install_changed != 'true'
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo getent group aiworker >/dev/null || sudo groupadd --system aiworker
+          sudo id aiworker >/dev/null 2>&1 || sudo useradd --system --gid aiworker --no-create-home --shell /bin/bash aiworker
+          test "$(id -u aiworker)" -ne 0
       - name: Root executor to worker workspace delegation (isolated fixture)
+        if: needs.change-scope.outputs.root_workspace_changed == 'true'
         run: sudo env PATH="$PATH" ASA_WORKSPACE_ROOT_ACCEPTANCE=1 ASA_WORKSPACE_TEST_BINARY=/tmp/ai-server-agent go test ./internal/executor -run '^TestWorkerWorkspaceRootDelegation$' -count=1
       - name: Real Go probe telemetry cleanup under root-to-worker credentials (isolated fixture)
+        if: needs.change-scope.outputs.root_probe_changed == 'true'
         run: |
           set -Eeuo pipefail
           sudo env PATH="$PATH" ASA_ENV_ROOT_PROBE_REQUIRED=1 go test ./internal/executor -run '^TestEnvironmentToolVersionGoRootDelegatesTelemetryFreeProbe$' -count=1 -v
       - name: Cleanup test installation
-        if: always()
+        if: always() && needs.change-scope.outputs.root_install_changed == 'true'
         run: sudo env AI_SERVER_AGENT_YES=1 bash uninstall.sh --purge || true
       - name: Real fresh-install Cloudflare named credential FD3 handoff (no provider token)
+        if: needs.change-scope.outputs.root_cloudflare_handoff_changed == 'true'
         run: |
           bash -n tests/fresh_cloudflare_handoff.sh
           bash tests/fresh_cloudflare_handoff.sh
@@ -167,8 +192,10 @@ jobs:
           printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$actual_sha"
           test "$actual_sha" = "$EXPECTED_SOURCE_SHA"
       - name: Stable bootstrap contract
+        if: needs.change-scope.outputs.stable_bootstrap_changed == 'true'
         run: sudo bash tests/stable_bootstrap.sh
       - name: Build release-scoped installer
+        if: needs.change-scope.outputs.stable_installer_changed == 'true'
         run: |
           set -Eeuo pipefail
           mkdir -p dist
@@ -178,8 +205,10 @@ jobs:
           test "$(sed -n '3p' dist/install.sh)" = 'export AI_SERVER_AGENT_REF=v0.1.2'
           grep -qF '# INSTALLED_PRIVILEGED_LIFECYCLE_TRUST_V1:' dist/install.sh
       - name: Prepare trusted install paths on disposable Stable provenance runner
+        if: needs.change-scope.outputs.stable_installer_changed == 'true'
         run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
       - name: Reject stable binary override
+        if: needs.change-scope.outputs.stable_installer_changed == 'true'
         run: |
           if sudo env AI_SERVER_AGENT_BINARY=/bin/true bash dist/install.sh --check >/tmp/binary-override.out 2>&1; then
             echo 'stable installer accepted AI_SERVER_AGENT_BINARY' >&2
@@ -188,6 +217,7 @@ jobs:
           fi
           grep -qF 'AI_SERVER_AGENT_BINARY is disabled for stable releases' /tmp/binary-override.out
       - name: Reject corrupted release archive
+        if: needs.change-scope.outputs.stable_installer_changed == 'true'
         run: |
           set -Eeuo pipefail
           fixture="$(mktemp -d)"

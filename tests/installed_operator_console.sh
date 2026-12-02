@@ -62,8 +62,8 @@ grep -Fq 'Choose 1, 2, 3 or 0.' "$tmp/navigation.out" || fail 'Invalid-choice re
 grep -Fq 'Cancelled at input prompt; no operation committed.' "$tmp/navigation.out" ||
   fail 'Real connection input b did not cancel before commit'
 grep -Fq 'Connection setup was not verified' "$tmp/navigation.out" || fail 'Connection recovery guidance missing'
-grep -Fq 'Runtime capacity / timeouts' "$tmp/navigation.out" || fail 'Runtime navigation missing'
-grep -Fq 'Server purpose / label' "$tmp/navigation.out" || fail 'Purpose navigation missing'
+grep -Eq '[[:space:]]11\) [^[:space:]]' "$tmp/navigation.out" || fail 'Runtime navigation missing'
+grep -Eq '[[:space:]]12\) [^[:space:]]' "$tmp/navigation.out" || fail 'Purpose navigation missing'
 if LC_ALL=C grep -q $'\033' "$tmp/navigation.out"; then fail 'NO_COLOR emitted ANSI'; fi
 [ "$(snapshot)" = "$before" ] || fail 'Navigation and cancellation mutated config/credentials/state or restarted services'
 

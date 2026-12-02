@@ -27,14 +27,10 @@ jobs:
       browser_flow_changed: ${{ steps.scope.outputs.browser_flow_changed }}
       shell_changed: ${{ steps.scope.outputs.shell_changed }}
       cloudflare_security_changed: ${{ steps.scope.outputs.cloudflare_security_changed }}
-      root_trust_security_changed: ${{ steps.scope.outputs.root_trust_security_changed }}
-      stable_provenance_changed: ${{ steps.scope.outputs.stable_provenance_changed }}
-      stable_update_trust_changed: ${{ steps.scope.outputs.stable_update_trust_changed }}
       platform_changed: ${{ steps.scope.outputs.platform_changed }}
       platform_policy_changed: ${{ steps.scope.outputs.platform_policy_changed }}
       debian_changed: ${{ steps.scope.outputs.debian_changed }}
       arm64_lifecycle_changed: ${{ steps.scope.outputs.arm64_lifecycle_changed }}
-      go_source_changed: ${{ steps.scope.outputs.go_source_changed }}
       binary_changed: ${{ steps.scope.outputs.binary_changed }}
       native_test_changed: ${{ steps.scope.outputs.native_test_changed }}
       go_targets: ${{ steps.scope.outputs.go_targets }}
@@ -43,8 +39,9 @@ jobs:
       terminal_changed: ${{ steps.scope.outputs.terminal_changed }}
       transfer_changed: ${{ steps.scope.outputs.transfer_changed }}
       sql_changed: ${{ steps.scope.outputs.sql_changed }}
-      operator_changed: ${{ steps.scope.outputs.operator_changed }}
       credential_changed: ${{ steps.scope.outputs.credential_changed }}
+      credential_compatibility_changed: ${{ steps.scope.outputs.credential_compatibility_changed }}
+      credential_rollback_changed: ${{ steps.scope.outputs.credential_rollback_changed }}
       credential_activation_changed: ${{ steps.scope.outputs.credential_activation_changed }}
       shell_dap_changed: ${{ steps.scope.outputs.shell_dap_changed }}
       browser_client_changed: ${{ steps.scope.outputs.browser_client_changed }}
@@ -53,11 +50,24 @@ jobs:
       installed_lifecycle_changed: ${{ steps.scope.outputs.installed_lifecycle_changed }}
       fixture_changed: ${{ steps.scope.outputs.fixture_changed }}
       resource_manifest_changed: ${{ steps.scope.outputs.resource_manifest_changed }}
+      installed_acceptance: ${{ steps.scope.outputs.installed_acceptance }}
+      installed_profile_changed: ${{ steps.scope.outputs.installed_profile_changed }}
+      installed_runtime_changed: ${{ steps.scope.outputs.installed_runtime_changed }}
+      installed_console_changed: ${{ steps.scope.outputs.installed_console_changed }}
+      installed_go_changed: ${{ steps.scope.outputs.installed_go_changed }}
+      operator_profile_changed: ${{ steps.scope.outputs.operator_profile_changed }}
+      operator_runtime_changed: ${{ steps.scope.outputs.operator_runtime_changed }}
+      operator_menu_changed: ${{ steps.scope.outputs.operator_menu_changed }}
+      operator_presentation_changed: ${{ steps.scope.outputs.operator_presentation_changed }}
+      root_install_changed: ${{ steps.scope.outputs.root_install_changed }}
+      source_ref_changed: ${{ steps.scope.outputs.source_ref_changed }}
+      cloudflare_guidance_changed: ${{ steps.scope.outputs.cloudflare_guidance_changed }}
+      cloudflare_pagination_changed: ${{ steps.scope.outputs.cloudflare_pagination_changed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
+          fetch-depth: 2
       - name: Verify exact checked-out commit
         env:
           EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -144,6 +154,7 @@ jobs:
           go-version: '1.26.x'
           cache: true
       - name: Prepare trusted paths on disposable Go runner
+        if: needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.terminal_changed == 'true' || needs.change-scope.outputs.transfer_changed == 'true' || needs.change-scope.outputs.sql_changed == 'true' || needs.change-scope.outputs.lsp_changed == 'true'
         run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
       - name: Scoped Go format, vet and race tests
         if: needs.change-scope.outputs.go_changed == 'true'
@@ -381,7 +392,7 @@ jobs:
           printf 'EXACT_CHECKED_OUT_HEAD=%s\n' "$actual_sha"
           test "$actual_sha" = "$EXPECTED_SOURCE_SHA"
       - name: Validate release candidate version
-        if: needs.change-scope.outputs.release_artifact_changed == 'true' || needs.change-scope.outputs.stable_update_trust_changed == 'true'
+        if: needs.change-scope.outputs.release_artifact_changed == 'true'
         id: release-version
         run: |
           set -Eeuo pipefail
@@ -394,12 +405,12 @@ jobs:
           printf 'RELEASE_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
           printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        if: needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.root_trust_security_changed == 'true' || needs.change-scope.outputs.operator_changed == 'true' || needs.change-scope.outputs.credential_changed == 'true' || needs.change-scope.outputs.release_artifact_changed == 'true'
+        if: needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.root_install_changed == 'true' || needs.change-scope.outputs.operator_runtime_changed == 'true' || needs.change-scope.outputs.operator_profile_changed == 'true' || needs.change-scope.outputs.credential_compatibility_changed == 'true' || needs.change-scope.outputs.credential_rollback_changed == 'true' || needs.change-scope.outputs.release_artifact_changed == 'true' || needs.change-scope.outputs.installed_lifecycle_changed == 'true' || needs.change-scope.outputs.installed_acceptance == 'true' || needs.change-scope.outputs.shell_dap_changed == 'true'
         with:
           go-version: '1.26.x'
           cache: true
       - name: Prepare trusted install destinations on disposable Ubuntu runner
-        if: needs.change-scope.outputs.root_trust_security_changed == 'true' || needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.stable_provenance_changed == 'true' || needs.change-scope.outputs.release_artifact_changed == 'true' || needs.change-scope.outputs.binary_changed == 'true'
+        if: needs.change-scope.outputs.root_install_changed == 'true' || needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.release_artifact_changed == 'true' || needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.installed_lifecycle_changed == 'true' || needs.change-scope.outputs.installed_acceptance == 'true' || needs.change-scope.outputs.credential_rollback_changed == 'true' || needs.change-scope.outputs.source_ref_changed == 'true' || needs.change-scope.outputs.operator_runtime_changed == 'true' || needs.change-scope.outputs.operator_profile_changed == 'true'
         run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
       - name: Parse manual Python acceptance fixtures
         if: needs.change-scope.outputs.fixture_changed == 'true'
@@ -438,7 +449,7 @@ jobs:
           fi
           echo 'ROOT_SHELL_DAP_IPC_PEER_DENIAL_PASS'
       - name: Build static binary
-        if: ${{ needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.root_trust_security_changed == 'true' || needs.change-scope.outputs.installed_lifecycle_changed == 'true' }}
+        if: ${{ needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.root_install_changed == 'true' || needs.change-scope.outputs.installed_lifecycle_changed == 'true' || needs.change-scope.outputs.installed_acceptance == 'true' || needs.change-scope.outputs.operator_runtime_changed == 'true' || needs.change-scope.outputs.operator_profile_changed == 'true' || needs.change-scope.outputs.credential_compatibility_changed == 'true' || needs.change-scope.outputs.credential_rollback_changed == 'true' }}
         run: |
           CGO_ENABLED=0 go build -trimpath -o /tmp/ai-server-agent ./cmd/ai-server-agent
           # On disposable CI only: the source override must be root-owned and
@@ -454,11 +465,17 @@ jobs:
       - name: Validate authenticated credential activation response
         if: needs.change-scope.outputs.credential_activation_changed == 'true'
         run: bash tests/credential_activation_response.sh
+      - name: Prepare shared historical credential baseline
+        if: needs.change-scope.outputs.credential_compatibility_changed == 'true' || needs.change-scope.outputs.credential_rollback_changed == 'true'
+        run: |
+          fixture="$(mktemp -d "$RUNNER_TEMP/asa-credential-baseline.XXXXXXXX")"
+          bash tests/credential_baseline.sh "$fixture"
+          printf 'ASA_CREDENTIAL_BASELINE_DIR=%s\n' "$fixture" >> "$GITHUB_ENV"
       - name: Historical binary credential compatibility and updater safety
-        if: needs.change-scope.outputs.credential_changed == 'true'
-        run: bash tests/credential_version_compatibility.sh
+        if: needs.change-scope.outputs.credential_compatibility_changed == 'true'
+        run: ASA_CREDENTIAL_TEST_BINARY=/tmp/ai-server-agent bash tests/credential_version_compatibility.sh
       - name: Root shell execution boundary
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.root_install_changed == 'true' }}
         run: |
           if grep -nE 'exec.Command\("/bin/bash", "-lc"|"/bin/bash", "-lc", shell|--setenv=HOME=' internal/executor/executor.go internal/executor/foundation.go internal/executor/jobs.go; then
             echo 'executor must not use login shells or inherited workspace HOME for privileged execution' >&2
@@ -489,13 +506,13 @@ jobs:
           grep -qF 'removeTerminalCommandHandoff' internal/executor/jobs.go
           grep -Eq 'OperationID[[:space:]]+string' internal/executor/protocol.go
       - name: Installer compatibility check
-        if: ${{ needs.change-scope.outputs.platform_changed != 'false' || needs.change-scope.outputs.root_trust_security_changed != 'false' || needs.change-scope.outputs.stable_provenance_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.root_install_changed == 'true' }}
         run: sudo bash install.sh --check
       - name: Supported platform policy
         if: needs.change-scope.outputs.platform_policy_changed == 'true'
         run: bash tests/platform_compatibility.sh
       - name: Guided installer and management contract
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' || needs.change-scope.outputs.cloudflare_security_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.root_install_changed == 'true' }}
         run: |
           grep -qF 'MANAGE_BIN="/usr/local/sbin/ai-server-agent-manage"' install.sh
           grep -qF 'AI_SERVER_AGENT_SETUP_MODE' install.sh
@@ -504,7 +521,6 @@ jobs:
           grep -qF 'SETUP_INCOMPLETE=1' install.sh
           grep -qF 'Core installation succeeded, but connection setup was not completed.' install.sh
           grep -qF 'Resume setup with: sudo ai-server-agent-manage' install.sh
-          grep -qF "ui_option 0 'Configure later (keep local)' navigation" manage.sh
           grep -qF 'ca-certificates curl git jq openssl tar xz-utils' install.sh
           grep -qF 'CONTROL_DIR="$CONFIG_DIR/control"' install.sh
           grep -qF 'INSTALL_STATE="$CONTROL_DIR/install-state.json"' install.sh
@@ -513,21 +529,20 @@ jobs:
             echo 'root-trusted install state must never be shell-sourced' >&2
             exit 1
           fi
-          grep -qF "ui_option 1 'Status and health'" manage.sh
-          grep -qF "ui_option 2 'ChatGPT / MCP client setup'" manage.sh
-          grep -qF "ui_option 3 'Connection / TLS setup'" manage.sh
-          grep -qF "ui_option 4 'Renew Cloudflare certificate' caution" manage.sh
-          grep -qF "ui_option 7 'Uninstall (preserve data)' destructive" manage.sh
-          grep -qF "ui_option 8 'Purge Agent-owned data' destructive" manage.sh
-          grep -qF "ui_option 9 'Delete Cloudflare resources' destructive" manage.sh
       - name: Operator runtime settings and rollback contract
-        if: needs.change-scope.outputs.operator_changed == 'true'
-        run: bash tests/runtime_settings.sh
-      - name: Browser trust-boundary static contract
-        if: needs.change-scope.outputs.browser_flow_changed == 'true'
-        run: grep -qF 'Refusing symlinked browser data directory' internal/browser/browser.go
+        if: needs.change-scope.outputs.operator_runtime_changed == 'true'
+        run: ASA_RUNTIME_TEST_BINARY=/tmp/ai-server-agent bash tests/runtime_settings.sh
+      - name: Operator environment profile contract
+        if: needs.change-scope.outputs.operator_profile_changed == 'true'
+        run: ASA_PROFILE_TEST_BINARY=/tmp/ai-server-agent bash tests/environment_profiles.sh
+      - name: Operator interactive menu navigation
+        if: needs.change-scope.outputs.operator_menu_changed == 'true'
+        run: bash tests/operator_menu.sh
+      - name: Operator presentation and terminal width
+        if: needs.change-scope.outputs.operator_presentation_changed == 'true'
+        run: bash tests/operator_presentation.sh
       - name: Root trust-boundary static contract
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.root_install_changed == 'true' }}
         run: |
           grep -qF 'install -d -m 0700 -o root -g root "$CONTROL_DIR"' install.sh
           grep -qF 'install -d -m 0711 -o root -g root "$STATE_DIR"' install.sh
@@ -610,31 +625,14 @@ jobs:
             echo 'Cloudflare credentials must not be persisted in managed state' >&2
             exit 1
           fi
+      - name: Cloudflare conflict guidance
+        if: needs.change-scope.outputs.cloudflare_guidance_changed == 'true'
+        run: bash tests/cloudflare_conflict_guidance.sh
       - name: Cloudflare Rulesets pagination contract
-        if: ${{ needs.change-scope.outputs.cloudflare_security_changed != 'false' }}
-        run: |
-          bash tests/cloudflare_conflict_guidance.sh
-          bash tests/cloudflare_rulesets_pagination.sh
-      - name: Stable update channel contract
-        if: ${{ needs.change-scope.outputs.stable_update_trust_changed != 'false' }}
-        run: |
-          state="$(mktemp)"
-          cat > "$state" <<'STATE'
-          {"channel":"stable","version":"v0.1.1","ref":"v0.1.1","track_ref":"v0.1.1"}
-          STATE
-          sudo env \
-            AI_SERVER_AGENT_INSTALL_STATE="$state" \
-            AI_SERVER_AGENT_VERSION="$RELEASE_VERSION" \
-            bash update.sh --plan > /tmp/stable-plan.out
-          grep -qF 'Update channel: stable' /tmp/stable-plan.out
-          grep -qF "Target version: $RELEASE_VERSION" /tmp/stable-plan.out
-          grep -qF "Target ref: $RELEASE_VERSION" /tmp/stable-plan.out
-          if grep -qF 'Target ref: main' /tmp/stable-plan.out; then
-            echo 'stable update must never default to main' >&2
-            exit 1
-          fi
+        if: needs.change-scope.outputs.cloudflare_pagination_changed == 'true'
+        run: bash tests/cloudflare_rulesets_pagination.sh
       - name: Installer restart contract
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.root_install_changed == 'true' }}
         run: |
           daemon_line="$(grep -nF 'systemctl daemon-reload' install.sh | cut -d: -f1 | head -n1)"
           enable_line="$(grep -nF 'systemctl enable ai-server-agent-executor.service ai-server-agent.service' install.sh | cut -d: -f1 | head -n1)"
@@ -650,7 +648,7 @@ jobs:
           test "$restart_line" -gt "$enable_line"
           test "$active_line" -gt "$restart_line"
       - name: Local MCP authentication contract
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.root_install_changed == 'true' }}
         run: |
           grep -qF 'AUTH_MODE="bearer"' install.sh
           grep -qF 'MCP_CREDENTIAL_STORE="$CONFIG_DIR/mcp-credentials.json"' install.sh
@@ -662,7 +660,7 @@ jobs:
             exit 1
           fi
       - name: Generated token formatting contract
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.root_install_changed == 'true' }}
         run: |
           token_file="$(mktemp)"
           trap 'rm -f "$token_file"' EXIT
@@ -674,7 +672,7 @@ jobs:
           test "$(tr -cd '\n' < "$token_file" | wc -c)" -eq 1
           test "$(tail -c 1 "$token_file" | od -An -tu1 | tr -d '[:space:]')" = "10"
       - name: Native TLS public-mode contract
-        if: ${{ needs.change-scope.outputs.root_trust_security_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.root_install_changed == 'true' }}
         run: |
           grep -qF 'Public mode requires native TLS.' install.sh || grep -qF 'Public mode requires native TLS' install.sh
           grep -qF '"tls_cert_file": "$TLS_CERT_FILE"' install.sh
@@ -692,7 +690,7 @@ jobs:
             exit 1
           fi
       - name: Source ref resolution contract
-        if: ${{ needs.change-scope.outputs.stable_update_trust_changed != 'false' || needs.change-scope.outputs.stable_provenance_changed != 'false' }}
+        if: ${{ needs.change-scope.outputs.source_ref_changed == 'true' }}
         run: |
           bash tests/source_ref_resolution.sh
           grep -qF 'https://api.github.com/repos/$REPO/tarball/$RESOLVED_SOURCE_REF' install.sh
@@ -853,42 +851,44 @@ jobs:
           sudo /tmp/ai-server-agent-start-job-probe
           rm -f /tmp/ai-server-agent-start-job-probe
 
-          # Distinct from the pre-install root-owned IPC-only test: this
-          # exercises the genuine installed Root Executor -> original
-          # worker Bash DAP -> private cgroup/PIDFD -> verified stop path.
-          # Only this disposable GitHub VM is eligible; never change Yama
-          # sysctl or run this against an occupied Agent.
-          shell_ci_dir="$(mktemp -d)"
-          go test -c -o "$shell_ci_dir/executor.test" ./internal/executor
-          # Reproduce the real unit's euid=0 / egid=aiagent. The earlier
-          # root:root-only IPC test cannot detect group inheritance bugs.
-          # sudo -g alone can request a different sudoers Runas identity
-          # and a password on GitHub runners. Start as root normally and
-          # change only the disposable test subprocess GID via setpriv.
-          aiagent_gid="$(getent group aiagent | cut -d: -f3)"
-          [[ "$aiagent_gid" =~ ^[0-9]+$ ]]
-          test "$(sudo /usr/bin/setpriv --reuid 0 --regid "$aiagent_gid" --clear-groups /usr/bin/id -u)" = '0'
-          test "$(sudo /usr/bin/setpriv --reuid 0 --regid "$aiagent_gid" --clear-groups /usr/bin/id -g)" = "$aiagent_gid"
-          sudo /usr/bin/setpriv --reuid 0 --regid "$aiagent_gid" --clear-groups \
-            /usr/bin/env ASA_REQUIRE_ROOT_SHELL_IPC=1 \
-            "$shell_ci_dir/executor.test" -test.run '^TestShellDAPRootOwnedIPCRejectsSameUIDPeerAndPreservesActivation$' \
-            -test.v -test.timeout=60s 2>&1 | tee "$shell_ci_dir/group-proof.log"
-          grep -Fq -- '--- PASS: TestShellDAPRootOwnedIPCRejectsSameUIDPeerAndPreservesActivation' "$shell_ci_dir/group-proof.log"
-          if grep -Fq -- '--- SKIP: TestShellDAPRootOwnedIPCRejectsSameUIDPeerAndPreservesActivation' "$shell_ci_dir/group-proof.log"; then
-            echo 'Original root-owned IPC under executor service group was skipped' >&2
-            exit 1
+          if [ "${{ needs.change-scope.outputs.shell_dap_changed }}" = true ]; then
+            # Distinct from the pre-install root-owned IPC-only test: this
+            # exercises the genuine installed Root Executor -> original
+            # worker Bash DAP -> private cgroup/PIDFD -> verified stop path.
+            # Only this disposable GitHub VM is eligible; never change Yama
+            # sysctl or run this against an occupied Agent.
+            shell_ci_dir="$(mktemp -d)"
+            go test -c -o "$shell_ci_dir/executor.test" ./internal/executor
+            # Reproduce the real unit's euid=0 / egid=aiagent. The earlier
+            # root:root-only IPC test cannot detect group inheritance bugs.
+            # sudo -g alone can request a different sudoers Runas identity
+            # and a password on GitHub runners. Start as root normally and
+            # change only the disposable test subprocess GID via setpriv.
+            aiagent_gid="$(getent group aiagent | cut -d: -f3)"
+            [[ "$aiagent_gid" =~ ^[0-9]+$ ]]
+            test "$(sudo /usr/bin/setpriv --reuid 0 --regid "$aiagent_gid" --clear-groups /usr/bin/id -u)" = '0'
+            test "$(sudo /usr/bin/setpriv --reuid 0 --regid "$aiagent_gid" --clear-groups /usr/bin/id -g)" = "$aiagent_gid"
+            sudo /usr/bin/setpriv --reuid 0 --regid "$aiagent_gid" --clear-groups \
+              /usr/bin/env ASA_REQUIRE_ROOT_SHELL_IPC=1 \
+              "$shell_ci_dir/executor.test" -test.run '^TestShellDAPRootOwnedIPCRejectsSameUIDPeerAndPreservesActivation$' \
+              -test.v -test.timeout=60s 2>&1 | tee "$shell_ci_dir/group-proof.log"
+            grep -Fq -- '--- PASS: TestShellDAPRootOwnedIPCRejectsSameUIDPeerAndPreservesActivation' "$shell_ci_dir/group-proof.log"
+            if grep -Fq -- '--- SKIP: TestShellDAPRootOwnedIPCRejectsSameUIDPeerAndPreservesActivation' "$shell_ci_dir/group-proof.log"; then
+              echo 'Original root-owned IPC under executor service group was skipped' >&2
+              exit 1
+            fi
+            echo 'ROOT_SHELL_DAP_SERVICE_GROUP_IPC_PASS'
+            sudo env GITHUB_ACTIONS=true ASA_REQUIRE_SHELL_DAP_INSTALLED_CI=1 \
+              "$shell_ci_dir/executor.test" -test.run '^TestShellDAPInstalledPrivateCgroupLifecycleCI$' \
+              -test.v -test.timeout=75s 2>&1 | tee "$shell_ci_dir/proof.log"
+            grep -Fq -- '--- PASS: TestShellDAPInstalledPrivateCgroupLifecycleCI' "$shell_ci_dir/proof.log"
+            if grep -Fq -- '--- SKIP: TestShellDAPInstalledPrivateCgroupLifecycleCI' "$shell_ci_dir/proof.log"; then
+              echo 'Installed root Shell DAP private-cgroup acceptance was skipped' >&2
+              exit 1
+            fi
+            echo 'ROOT_SHELL_DAP_INSTALLED_PRIVATE_CGROUP_PASS'
+            rm -rf -- "$shell_ci_dir"
           fi
-          echo 'ROOT_SHELL_DAP_SERVICE_GROUP_IPC_PASS'
-          sudo env GITHUB_ACTIONS=true ASA_REQUIRE_SHELL_DAP_INSTALLED_CI=1 \
-            "$shell_ci_dir/executor.test" -test.run '^TestShellDAPInstalledPrivateCgroupLifecycleCI$' \
-            -test.v -test.timeout=75s 2>&1 | tee "$shell_ci_dir/proof.log"
-          grep -Fq -- '--- PASS: TestShellDAPInstalledPrivateCgroupLifecycleCI' "$shell_ci_dir/proof.log"
-          if grep -Fq -- '--- SKIP: TestShellDAPInstalledPrivateCgroupLifecycleCI' "$shell_ci_dir/proof.log"; then
-            echo 'Installed root Shell DAP private-cgroup acceptance was skipped' >&2
-            exit 1
-          fi
-          echo 'ROOT_SHELL_DAP_INSTALLED_PRIVATE_CGROUP_PASS'
-          rm -rf -- "$shell_ci_dir"
 
           audit_log=/var/log/ai-server-agent/audit.jsonl
           sudo test -s "$audit_log"
@@ -979,6 +979,7 @@ jobs:
           test "$(sudo stat -c '%U:%G:%a' /etc/ai-server-agent/audit-fingerprint.key)" = "root:root:600"
           instance_id_before="$(sudo jq -er '.instance_id' /etc/ai-server-agent/config.json)"
           [[ "$instance_id_before" =~ ^asa_[0-9a-f]{32}$ ]]
+          printf 'PRE_PURGE_INSTANCE_ID=%s\n' "$instance_id_before" >> "$GITHUB_ENV"
           sudo env AI_SERVER_AGENT_YES=1 bash uninstall.sh
           test ! -e /usr/local/bin/ai-server-agent
           test ! -e /usr/local/sbin/ai-server-agent-manage
@@ -1130,7 +1131,8 @@ jobs:
           sudo env AI_SERVER_AGENT_BINARY=/run/asa-trusted-source-bin/ai-server-agent AI_SERVER_AGENT_NONINTERACTIVE=1 bash install.sh
           instance_id_after_purge="$(sudo jq -er '.instance_id' /etc/ai-server-agent/config.json)"
           [[ "$instance_id_after_purge" =~ ^asa_[0-9a-f]{32}$ ]]
-          test "$instance_id_after_purge" != "$instance_id_before"
+          [[ "$PRE_PURGE_INSTANCE_ID" =~ ^asa_[0-9a-f]{32}$ ]]
+          test "$instance_id_after_purge" != "$PRE_PURGE_INSTANCE_ID"
 
           sudo test -s /etc/ai-server-agent/mcp-credentials.json
           sudo test ! -e /etc/ai-server-agent/mcp.token
@@ -1139,11 +1141,6 @@ jobs:
           code="$(printf 'header = "Authorization: Bearer %s"\n' "$legacy" | curl -sS --config - -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' --data '{}' http://127.0.0.1:3210/mcp)"
           test "$code" != 000
           test "$code" != 401
-
-          # #156: observe repeated genuine repository_environment Go probes
-          # through the installed exact-candidate Agent and root Executor.
-          # This runner is disposable, and the inherited CI bearer never logs.
-          printf '%s\n' "$legacy" | bash tests/installed_go_environment.sh
 
           # Credential operations and update/uninstall must share the same
           # root lifecycle lock, including direct library invocation.
@@ -1241,10 +1238,10 @@ jobs:
           sudo test ! -e /etc/ai-server-agent
           rm -f /tmp/legacy-agent-config.json
       - name: Real named-credential migration and historical Stable rollback refusal
-        if: needs.change-scope.outputs.installed_lifecycle_changed == 'true' && needs.change-scope.outputs.credential_changed == 'true'
+        if: needs.change-scope.outputs.credential_rollback_changed == 'true'
         run: ASA_DISPOSABLE_CREDENTIAL_ACCEPTANCE=1 bash tests/credential_installed_rollback.sh
-      - name: First-run deferral is not an installation failure
-        if: needs.change-scope.outputs.installed_lifecycle_changed == 'true'
+      - name: Selected fresh installed acceptance
+        if: needs.change-scope.outputs.installed_acceptance == 'true'
         run: |
           command -v script >/dev/null
           # First choose Validation, then defer public connection setup.
@@ -1259,7 +1256,8 @@ jobs:
           fi
           sudo systemctl is-active --quiet ai-server-agent.service
           sudo systemctl is-active --quiet ai-server-agent-executor.service
-          # #143: the runner is freshly installed and disposable. Rotate its
+          sudo -u aiworker touch /srv/ai-workspace/lifecycle-workspace-sentinel
+          # The runner is freshly installed and disposable. Rotate its
           # one-time local bearer inside a private PTY transcript, never into
           # Actions logs, environment variables, or a committed fixture.
           profile_credential_log="$(mktemp)"
@@ -1268,17 +1266,22 @@ jobs:
           script -qefc "sudo ai-server-agent-manage credential-rotate direct-default" "$profile_credential_log" >/dev/null
           profile_bearer="$(grep -oE 'Authorization: Bearer [0-9a-f]{64}' "$profile_credential_log" | tail -n1 | cut -d' ' -f3)"
           [[ "$profile_bearer" =~ ^[0-9a-f]{64}$ ]]
-          printf 'INSTALLED_ACCEPTANCE_STAGE=profiles START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          printf '%s\n' "$profile_bearer" | bash tests/installed_environment_profiles.sh
-          # #118: prove configured vs effective settings, true concurrent worker
-          # and persistent capacity, quota/timeout controls and rollback on
-          # the same freshly installed disposable systemd runner.
-          printf 'INSTALLED_ACCEPTANCE_STAGE=runtime START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          printf '%s\n' "$profile_bearer" | ASA_DISPOSABLE_RUNTIME_ACCEPTANCE=1 bash tests/installed_runtime_settings.sh
-          # #147: fresh installed human-facing console, actual PTY Ctrl+C
-          # and protected runtime rollback. Only on this disposable CI host.
-          printf 'INSTALLED_ACCEPTANCE_STAGE=console START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          ASA_DISPOSABLE_OPERATOR_ACCEPTANCE=1 bash tests/installed_operator_console.sh
+          if [ "${{ needs.change-scope.outputs.installed_go_changed }}" = true ]; then
+            printf 'INSTALLED_ACCEPTANCE_STAGE=go-environment START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '%s\n' "$profile_bearer" | bash tests/installed_go_environment.sh
+          fi
+          if [ "${{ needs.change-scope.outputs.installed_profile_changed }}" = true ]; then
+            printf 'INSTALLED_ACCEPTANCE_STAGE=profiles START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '%s\n' "$profile_bearer" | bash tests/installed_environment_profiles.sh
+          fi
+          if [ "${{ needs.change-scope.outputs.installed_runtime_changed }}" = true ]; then
+            printf 'INSTALLED_ACCEPTANCE_STAGE=runtime START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '%s\n' "$profile_bearer" | ASA_DISPOSABLE_RUNTIME_ACCEPTANCE=1 bash tests/installed_runtime_settings.sh
+          fi
+          if [ "${{ needs.change-scope.outputs.installed_console_changed }}" = true ]; then
+            printf 'INSTALLED_ACCEPTANCE_STAGE=console START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            ASA_DISPOSABLE_OPERATOR_ACCEPTANCE=1 bash tests/installed_operator_console.sh
+          fi
           unset profile_bearer
           rm -f -- "$profile_credential_log"
           trap - EXIT

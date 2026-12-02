@@ -118,6 +118,21 @@ if [ "$(flag go_changed)" = true ]; then
   fi
 fi
 
+# Each safe operator test owns its own fixture.
+if [ "$(flag operator_runtime_changed)" = true ] || [ "$(flag operator_profile_changed)" = true ]; then
+  fixture="$(mktemp -d)"
+  trap 'rm -rf -- "$fixture"' EXIT
+  CGO_ENABLED=0 go build -trimpath -o "$fixture/ai-server-agent" ./cmd/ai-server-agent
+  if [ "$(flag operator_runtime_changed)" = true ]; then
+    ASA_RUNTIME_TEST_BINARY="$fixture/ai-server-agent" bash tests/runtime_settings.sh
+  fi
+  if [ "$(flag operator_profile_changed)" = true ]; then
+    ASA_PROFILE_TEST_BINARY="$fixture/ai-server-agent" bash tests/environment_profiles.sh
+  fi
+fi
+if [ "$(flag operator_menu_changed)" = true ]; then bash tests/operator_menu.sh; fi
+if [ "$(flag operator_presentation_changed)" = true ]; then bash tests/operator_presentation.sh; fi
+
 if [ "$(flag fixture_changed)" = true ]; then
   python3 -c 'import ast; from pathlib import Path; [ast.parse(Path(n).read_text(), filename=n) for n in ("scripts/optional-adapter-smoke.py", "tests/integrated_data_path.py")]'
 fi

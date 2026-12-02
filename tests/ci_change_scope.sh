@@ -31,14 +31,14 @@ check 'go_targets=test:internal/executor sql_changed=false core_changed=false' i
 check 'go_targets=source:internal/browser browser_flow_changed=true sql_changed=false cloudflare_security_changed=false root_trust_security_changed=false stable_provenance_changed=false' internal/browser/browser.go
 check 'go_targets=source:internal/browser browser_flow_changed=true' internal/browser/runtime/package-lock.json
 check 'go_targets=test:internal/managedincus go_changed=true' internal/managedincus/testdata/incus.py.tmpl
-check 'go_targets=source:internal/executor terminal_changed=true root_trust_security_changed=true sql_changed=false browser_flow_changed=false' internal/executor/terminal.go
+check 'go_targets=source:internal/executor terminal_changed=true root_trust_security_changed=false sql_changed=false browser_flow_changed=false' internal/executor/terminal.go
 check 'go_targets=source:internal/executor transfer_changed=true sql_changed=true lsp_changed=true' internal/executor/workspace_landlock.go
 check 'go_targets=source:internal/executor lsp_changed=true sql_changed=true browser_flow_changed=false' internal/executor/lsp_client.go
 for path in internal/executor/foundation.go internal/executor/executor.go internal/executor/sessions.go internal/executor/pinned_group.go internal/mcp/server.go cmd/ai-server-agent/main.go; do
   check 'runtime_changed=true go_changed=true browser_flow_changed=true lsp_changed=true terminal_changed=true transfer_changed=true sql_changed=true root_trust_security_changed=true installed_lifecycle_changed=true cloudflare_security_changed=false stable_provenance_changed=false stable_update_trust_changed=false' "$path"
 done
-check 'runtime_changed=true release_artifact_changed=true core_changed=true stable_provenance_changed=true go_changed=false browser_flow_changed=false sql_changed=false platform_changed=false root_trust_security_changed=false stable_update_trust_changed=false' scripts/release-candidate-version.txt
-check 'runtime_changed=true go_changed=true stable_provenance_changed=true root_trust_security_changed=true' scripts/release-candidate-version.txt internal/executor/foundation.go
+check 'runtime_changed=true release_artifact_changed=true core_changed=true stable_provenance_changed=false go_changed=false browser_flow_changed=false sql_changed=false platform_changed=false root_trust_security_changed=false stable_update_trust_changed=false' scripts/release-candidate-version.txt
+check 'runtime_changed=true go_changed=true stable_provenance_changed=false root_trust_security_changed=true' scripts/release-candidate-version.txt internal/executor/foundation.go
 check 'platform_changed=true arm64_lifecycle_changed=true root_trust_security_changed=true stable_provenance_changed=true stable_update_trust_changed=true installed_lifecycle_changed=true' install.sh
 check 'cloudflare_security_changed=true root_trust_security_changed=true stable_provenance_changed=false operator_changed=true' manage.sh
 check 'root_trust_security_changed=true stable_update_trust_changed=true cloudflare_security_changed=false' update.sh
@@ -47,10 +47,13 @@ check 'debian_changed=true platform_changed=false platform_policy_changed=false 
 check 'stable_provenance_changed=true platform_policy_changed=true platform_changed=false debian_changed=false root_trust_security_changed=false' scripts/install-stable.sh
 check 'stable_provenance_changed=true platform_policy_changed=false root_trust_security_changed=false' tests/stable_bootstrap.sh
 check 'cloudflare_security_changed=true root_trust_security_changed=false go_changed=false' tests/cloudflare_transaction.sh
-check 'cloudflare_security_changed=true root_trust_security_changed=true' tests/fresh_cloudflare_handoff.sh
+check 'cloudflare_security_changed=false root_trust_security_changed=true root_cloudflare_handoff_changed=true root_install_changed=false' tests/fresh_cloudflare_handoff.sh
 check 'root_trust_security_changed=true' tests/root_trust_boundary.sh
 check 'stable_provenance_changed=true' tests/stable_bootstrap.sh
 check 'credential_activation_changed=true credential_changed=false installed_lifecycle_changed=false root_trust_security_changed=false' tests/credential_activation_response.sh
+check 'credential_compatibility_changed=true credential_rollback_changed=false credential_changed=false installed_lifecycle_changed=false root_trust_security_changed=false' tests/credential_version_compatibility.sh
+check 'credential_rollback_changed=true credential_compatibility_changed=false credential_changed=false installed_lifecycle_changed=false root_trust_security_changed=false' tests/credential_installed_rollback.sh
+check 'credential_compatibility_changed=true credential_rollback_changed=true installed_lifecycle_changed=false' tests/credential_baseline.sh
 check 'browser_client_changed=true core_changed=true go_changed=false' tests/test_installed_browser_auth_smoke.py
 check 'runtime_changed=true browser_flow_changed=true stable_provenance_changed=false cloudflare_security_changed=false' README.md internal/browser/browser.go
 check 'runtime_changed=false core_changed=false automation_changed=true go_changed=false scope_checks=true reuse_checks=false package_plan_checks=false' tests/ci_change_scope.sh scripts/dev-check.sh
@@ -60,9 +63,30 @@ check 'runtime_changed=false automation_changed=true scope_checks=false reuse_ch
 check 'resource_manifest_changed=true go_changed=true go_targets=test:internal/systemexec binary_changed=false browser_flow_changed=false lsp_changed=false root_trust_security_changed=false' resources/optional-adapters/profiles/linux-amd64/rust-lsp.json
 check 'fixture_changed=true go_changed=false root_trust_security_changed=false' tests/integrated_data_path.py
 check 'runtime_changed=true automation_changed=true go_changed=true go_targets=all lsp_changed=true browser_flow_changed=true platform_changed=true arm64_lifecycle_changed=true cloudflare_security_changed=true root_trust_security_changed=true stable_provenance_changed=true stable_update_trust_changed=true' scripts/ci-change-scope.sh
-for path in .github/workflows/ci.yml docs/executable.sh new-unknown-root-file.conf internal/new-security-unknown/file.go go.mod; do
+for path in .github/workflows/ci.yml docs/executable.sh new-unknown-root-file.conf internal/new-security-unknown/file.go; do
   check 'runtime_changed=true go_changed=true browser_flow_changed=true platform_changed=true root_trust_security_changed=true stable_provenance_changed=true' "$path"
 done
+
+# Scope independence: each bounded fixture selects its own evidence.
+check 'go_targets=test:internal/browser browser_flow_changed=false core_changed=false' internal/browser/browser_test.go
+check 'go_targets=test:internal/browser browser_flow_changed=true' internal/browser/session_runner_test.go
+check 'root_workspace_changed=true root_install_changed=false root_runtime_changed=false installed_acceptance=false' internal/executor/workspace_root_acceptance_test.go
+check 'root_probe_changed=true root_install_changed=false root_execution_changed=false installed_go_changed=true installed_runtime_changed=false installed_profile_changed=false credential_changed=false' internal/executor/environment_version.go
+check 'installed_acceptance=true installed_runtime_changed=true installed_console_changed=false installed_profile_changed=false installed_go_changed=false installed_lifecycle_changed=false root_trust_security_changed=false' tests/installed_runtime_settings.sh
+check 'installed_acceptance=true installed_profile_changed=true installed_runtime_changed=false installed_console_changed=false installed_lifecycle_changed=false' tests/installed_environment_profiles.sh
+check 'installed_acceptance=true installed_console_changed=true installed_runtime_changed=false installed_profile_changed=false installed_lifecycle_changed=false' tests/installed_operator_console.sh
+check 'installed_acceptance=true installed_go_changed=true credential_changed=false installed_lifecycle_changed=false' tests/installed_go_environment.sh
+check 'operator_runtime_changed=true operator_profile_changed=false operator_menu_changed=false operator_presentation_changed=false installed_acceptance=false root_trust_security_changed=false' tests/runtime_settings.sh
+check 'operator_profile_changed=true operator_runtime_changed=false operator_menu_changed=false installed_acceptance=false' tests/environment_profiles.sh
+check 'operator_presentation_changed=true operator_menu_changed=false installed_acceptance=false' tests/operator_presentation.sh
+check 'root_runtime_changed=true root_install_changed=false root_workspace_changed=false installed_acceptance=false' tests/runtime_settings_root.sh
+check 'cloudflare_guidance_changed=true cloudflare_pagination_changed=false cloudflare_security_changed=false root_trust_security_changed=false' tests/cloudflare_conflict_guidance.sh
+check 'cloudflare_pagination_changed=true cloudflare_guidance_changed=false cloudflare_security_changed=false root_trust_security_changed=false' tests/cloudflare_rulesets_pagination.sh
+check 'stable_bootstrap_changed=true stable_installer_changed=false release_artifact_changed=false' tests/stable_bootstrap.sh
+check 'stable_bootstrap_changed=false stable_installer_changed=true release_artifact_changed=true' scripts/build-release.sh
+check 'go_changed=true go_targets=all automation_changed=false stable_provenance_changed=false cloudflare_security_changed=false installed_runtime_changed=true' go.mod
+check 'go_targets=all automation_changed=false' unknown-runtime.file
+check 'go_targets=source:internal/executor installed_runtime_changed=true installed_profile_changed=false installed_console_changed=false credential_changed=false' internal/executor/job_capacity.go
 
 range_tmp="$(mktemp -d)"
 trap 'rm -rf "$range_tmp"' EXIT
@@ -83,6 +107,21 @@ range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$range_base" HEAD)"
   printf '%s\n' "$range_output" >&2
   exit 1
 }
+
+# A mode/symlink change is not ordinary documentation prose.
+docs_head="$(git -C "$range_tmp" rev-parse HEAD)"
+git -C "$range_tmp" update-index --chmod=+x docs/change.md
+git -C "$range_tmp" commit -qm executable-doc
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$docs_head" HEAD)"
+grep -qx 'runtime_changed=true' <<<"$range_output"
+git -C "$range_tmp" checkout -q -f --detach "$docs_head"
+rm "$range_tmp/docs/change.md"
+ln -s base.md "$range_tmp/docs/change.md"
+git -C "$range_tmp" add docs/change.md
+git -C "$range_tmp" commit -qm symlink-doc
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$docs_head" HEAD)"
+grep -qx 'runtime_changed=true' <<<"$range_output"
+git -C "$range_tmp" checkout -q -f --detach "$docs_head"
 
 mkdir -p "$range_tmp/internal/browser"
 printf 'package browser\n' > "$range_tmp/internal/browser/renamed.go"
@@ -112,5 +151,30 @@ if (cd "$range_tmp" && bash "$SCOPE" --range nonexistent HEAD); then
   echo 'Unknown ref must not produce a successful skip' >&2
   exit 1
 fi
+
+# Actual manager: label-only changes qualify, severity or mode changes do not.
+cp "$ROOT/manage.sh" "$range_tmp/manage.sh"
+git -C "$range_tmp" add manage.sh
+git -C "$range_tmp" commit -qm manager-base
+manager_base="$(git -C "$range_tmp" rev-parse HEAD)"
+sed -i "s/ui_option 1 'Status and health'/ui_option 1 'View status and health'/" "$range_tmp/manage.sh"
+git -C "$range_tmp" add manage.sh
+git -C "$range_tmp" commit -qm menu-copy
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$manager_base" HEAD)"
+for expected in operator_presentation_changed=true operator_menu_changed=false installed_acceptance=false root_trust_security_changed=false cloudflare_security_changed=false arm64_lifecycle_changed=false; do
+  grep -Fxq "$expected" <<<"$range_output"
+done
+copy_head="$(git -C "$range_tmp" rev-parse HEAD)"
+sed -i "s/ui_option 1 'View status and health'/ui_option 1 'View status and health' caution/" "$range_tmp/manage.sh"
+git -C "$range_tmp" add manage.sh
+git -C "$range_tmp" commit -qm menu-severity
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$copy_head" HEAD)"
+grep -Fxq 'root_install_changed=true' <<<"$range_output"
+grep -Fxq 'installed_acceptance=true' <<<"$range_output"
+git -C "$range_tmp" checkout -q --detach "$copy_head"
+git -C "$range_tmp" update-index --chmod=+x manage.sh
+git -C "$range_tmp" commit -qm manager-mode
+range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$manager_base" HEAD)"
+grep -Fxq 'root_install_changed=true' <<<"$range_output"
 
 echo 'CI change-scope tests passed'

@@ -4,18 +4,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 command -v go >/dev/null
 command -v jq >/dev/null
-# Immutable v0.1.14 release: real pre-retirement named-credential schema.
-BASE=6468d48b4ff5f1f82ad446531dff9951e86a0e3c
-if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-  git fetch -q --depth=1 origin refs/tags/v0.1.14
-fi
-git cat-file -e "$BASE^{commit}" || { echo 'Historical named-credential base missing; require complete checkout' >&2; exit 1; }
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
-mkdir -p "$TMP/old-source"
-git archive "$BASE" | tar -x -C "$TMP/old-source"
-(cd "$TMP/old-source" && CGO_ENABLED=0 go build -trimpath -o "$TMP/old-agent" ./cmd/ai-server-agent)
-CGO_ENABLED=0 go build -trimpath -o "$TMP/new-agent" ./cmd/ai-server-agent
+baseline="${ASA_CREDENTIAL_BASELINE_DIR:-$TMP}"
+if [ -z "${ASA_CREDENTIAL_BASELINE_DIR:-}" ]; then
+  bash tests/credential_baseline.sh "$baseline"
+fi
+test -x "$baseline/old-agent"
+test -f "$baseline/old-source/install.sh"
+if [ -n "${ASA_CREDENTIAL_TEST_BINARY:-}" ]; then
+  test -x "$ASA_CREDENTIAL_TEST_BINARY"
+  cp "$ASA_CREDENTIAL_TEST_BINARY" "$TMP/new-agent"
+else
+  CGO_ENABLED=0 go build -trimpath -o "$TMP/new-agent" ./cmd/ai-server-agent
+fi
 awk '/^verify_existing_runtime_compatibility\(\)\{/ {grab=1} grab {print} grab && /^}$/ {exit}' install.sh > "$TMP/preflight-fn.sh"
 grep -q '^verify_existing_runtime_compatibility(){' "$TMP/preflight-fn.sh"
 # Execute the exact production preflight function in a subprocess with no
@@ -50,7 +52,7 @@ assert_refuse(){
 }
 MODE=direct-only; write_fixture "$MODE"
 assert_accept "$TMP/new-agent"
-assert_accept "$TMP/old-agent"
+assert_accept "$baseline/old-agent"
 
 # New Production is advisory but an older target cannot parse the config.
 # The actual installer preflight must refuse before binary/service replacement
@@ -62,7 +64,7 @@ before_cfg="$(sha256sum "$CONFIG_FILE" | awk '{print $1}')"
 before_store="$(sha256sum "$CREDENTIAL_STORE" | awk '{print $1}')"
 MODE=production-direct-only
 assert_accept "$TMP/new-agent"
-assert_refuse "$TMP/old-agent"
+assert_refuse "$baseline/old-agent"
 grep -Fq 'Production purpose selected' "$TMP/reject.out" || {
   echo 'Production downgrade refusal lacks an actionable purpose diagnosis' >&2
   exit 1
@@ -74,19 +76,19 @@ mv "$TMP/pre-production-config.json" "$CONFIG_FILE"
 
 MODE=gateway-active; write_fixture "$MODE"
 assert_accept "$TMP/new-agent"
-assert_refuse "$TMP/old-agent"
+assert_refuse "$baseline/old-agent"
 MODE=gateway-only; write_fixture "$MODE"
 assert_refuse "$TMP/new-agent"
-assert_refuse "$TMP/old-agent"
+assert_refuse "$baseline/old-agent"
 MODE=gateway-revoked; write_fixture "$MODE"
 assert_accept "$TMP/new-agent"
-assert_accept "$TMP/old-agent"
+assert_accept "$baseline/old-agent"
 MODE=secondary-active; write_fixture "$MODE"
 assert_accept "$TMP/new-agent"
-assert_refuse "$TMP/old-agent"
+assert_refuse "$baseline/old-agent"
 MODE=secondary-revoked; write_fixture "$MODE"
 assert_accept "$TMP/new-agent"
-assert_refuse "$TMP/old-agent"
+assert_refuse "$baseline/old-agent"
 # Dynamic named clients: the current Agent accepts 3+ distinct principals,
 # but an older target must refuse the extra credential before replacement.
 MODE=named-multiple; write_fixture secondary-active
@@ -97,7 +99,7 @@ jq '.credentials += [{
 }]' "$CREDENTIAL_STORE" > "$TMP/named-multiple.json"
 mv "$TMP/named-multiple.json" "$CREDENTIAL_STORE"
 assert_accept "$TMP/new-agent"
-assert_refuse "$TMP/old-agent"
+assert_refuse "$baseline/old-agent"
 # The staged-store command validates the supplied candidate instead of the
 # running store; an invalid replacement must fail without any writes.
 printf '%s\n' '{"version":1,"credentials":[]}' > "$TMP/invalid.json"
@@ -135,20 +137,20 @@ assert_update_refuse(){
 }
 MODE=direct-only; write_fixture "$MODE"
 assert_update_accept install.sh
-assert_update_accept "$TMP/old-source/install.sh"
+assert_update_accept "$baseline/old-source/install.sh"
 MODE=gateway-active; write_fixture "$MODE"
 assert_update_accept install.sh
-assert_update_refuse "$TMP/old-source/install.sh"
+assert_update_refuse "$baseline/old-source/install.sh"
 MODE=gateway-only; write_fixture "$MODE"
 assert_update_accept install.sh # target enforces its own exact-binary check
-assert_update_refuse "$TMP/old-source/install.sh"
+assert_update_refuse "$baseline/old-source/install.sh"
 MODE=gateway-revoked; write_fixture "$MODE"
-assert_update_refuse "$TMP/old-source/install.sh" # must explicitly prune first
+assert_update_refuse "$baseline/old-source/install.sh" # must explicitly prune first
 MODE=secondary-active; write_fixture "$MODE"
 assert_update_accept install.sh
-assert_update_refuse "$TMP/old-source/install.sh"
+assert_update_refuse "$baseline/old-source/install.sh"
 MODE=secondary-revoked; write_fixture "$MODE"
-assert_update_refuse "$TMP/old-source/install.sh"
+assert_update_refuse "$baseline/old-source/install.sh"
 MODE=named-multiple; write_fixture secondary-active
 jq '.credentials += [{
   principal:{id:"direct-chatgpt",class:"direct",name:"direct/chatgpt"},
@@ -157,7 +159,7 @@ jq '.credentials += [{
 }]' "$CREDENTIAL_STORE" > "$TMP/named-multiple.json"
 mv "$TMP/named-multiple.json" "$CREDENTIAL_STORE"
 assert_update_accept install.sh
-assert_update_refuse "$TMP/old-source/install.sh"
+assert_update_refuse "$baseline/old-source/install.sh"
 MODE=direct-only; write_fixture "$MODE"
 assert_update_refuse "$TMP/too-old-agent"
 echo 'Updater downloaded-installer compatibility gate PASS (new, historical named and unsupported legacy target)'

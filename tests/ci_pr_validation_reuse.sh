@@ -304,19 +304,18 @@ grep -qF 'gh run download "$run_id"' "$ROOT/.github/workflows/release.yml"
 # The branch-protected `test` check must aggregate every independently
 # selected acceptance job. Parallelizing installed tests must not leave their
 # success optional merely because they run in a separate Actions job.
-[ "$(grep -Fc '      - name: First-run deferral is not an installation failure' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
+[ "$(grep -Fc '      - name: Selected fresh installed acceptance' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
   echo 'Installed acceptance step must run exactly once' >&2; exit 1;
 }
-# The cold-runner split was not bounded reliably. Keep installed acceptance
-# after the established lifecycle/credential bootstrap on the same core host.
+# Keep one shared fresh installed setup after any selected credential lifecycle.
 awk '
   /^  core-test:$/ { in_core=1; next }
   in_core && /^  [a-z0-9_-]+:$/ { exit }
   in_core && /- name: Real named-credential migration and historical Stable rollback refusal$/ { migration=NR }
-  in_core && /- name: First-run deferral is not an installation failure$/ { first=NR }
+  in_core && /- name: Selected fresh installed acceptance$/ { first=NR }
   END { if (migration == 0 || first <= migration) exit 1 }
 ' "$ROOT/.github/workflows/ci.yml" || {
-  echo 'Installed acceptance must follow verified core credential lifecycle' >&2
+  echo 'Selected installed acceptance must follow any selected core credential lifecycle' >&2
   exit 1
 }
 awk '

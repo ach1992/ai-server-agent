@@ -12,7 +12,7 @@ trap 'rm -rf "$TMP"' EXIT
 CONFIG_DIR="$TMP"
 CONFIG_FILE="$TMP/config.json"
 CF_TXN_STATE="$TMP/cloudflare-transaction.json"
-RUNTIME_BINARY="$TMP/ai-server-agent"
+RUNTIME_BINARY="${ASA_RUNTIME_TEST_BINARY:-$TMP/ai-server-agent}"
 AGENT_USER="$(id -gn)"
 fail(){ echo "FAIL: $*" >&2; exit 1; }
 
@@ -32,7 +32,11 @@ cat > "$CONFIG_FILE" <<'JSON'
 }
 JSON
 chmod 0640 "$CONFIG_FILE"
-go build -o "$RUNTIME_BINARY" ./cmd/ai-server-agent
+if [ -n "${ASA_RUNTIME_TEST_BINARY:-}" ]; then
+  test -x "$RUNTIME_BINARY"
+else
+  go build -o "$RUNTIME_BINARY" ./cmd/ai-server-agent
+fi
 
 # Sandbox-only overrides: do not acquire a host root lock, restart host
 # services or change real host ownership in unprivileged regression tests.
@@ -203,7 +207,4 @@ grep -Fq 'persistent_service_slots=3 services' <(runtime_show) || fail 'service 
 grep -Fq 'stdio_session_slots=8 sessions' <(runtime_show) || fail 'session default not restored'
 grep -Fq 'browser_concurrent_slots=2 browsers' <(runtime_show) || fail 'Browser default not restored'
 
-ASA_PROFILE_TEST_BINARY="$RUNTIME_BINARY" bash "$ROOT/tests/environment_profiles.sh"
-bash "$ROOT/tests/operator_menu.sh"
-bash "$ROOT/tests/operator_presentation.sh"
 echo 'Runtime settings management PASS'

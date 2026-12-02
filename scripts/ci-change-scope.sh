@@ -2,18 +2,61 @@
 set -Eeuo pipefail
 
 # One plan for local and hosted validation. Unknown/shared inputs stay conservative.
-flags=(runtime_changed go_changed go_source_changed binary_changed native_test_changed lsp_changed browser_flow_changed
+flags=(runtime_changed go_changed binary_changed native_test_changed lsp_changed browser_flow_changed
   terminal_changed transfer_changed sql_changed shell_changed platform_changed platform_policy_changed debian_changed
   arm64_lifecycle_changed cloudflare_security_changed root_trust_security_changed
   stable_provenance_changed stable_update_trust_changed operator_changed
-  credential_changed credential_activation_changed shell_dap_changed browser_client_changed automation_changed scope_checks reuse_checks package_plan_checks workflow_checks fixture_changed resource_manifest_changed release_artifact_changed installed_lifecycle_changed)
+  credential_changed credential_compatibility_changed credential_rollback_changed credential_activation_changed shell_dap_changed browser_client_changed
+  installed_profile_changed installed_runtime_changed installed_console_changed installed_go_changed
+  operator_profile_changed operator_runtime_changed operator_menu_changed operator_presentation_changed
+  root_install_changed root_runtime_changed root_execution_changed root_workspace_changed root_probe_changed root_cloudflare_handoff_changed
+  stable_bootstrap_changed stable_installer_changed source_ref_changed cloudflare_guidance_changed cloudflare_pagination_changed automation_changed scope_checks reuse_checks package_plan_checks workflow_checks fixture_changed resource_manifest_changed release_artifact_changed installed_lifecycle_changed)
 for flag in "${flags[@]}"; do printf -v "$flag" false; done
 go_targets=()
+menu_labels_only=false
+
+set_all_runtime(){
+  local flag
+  for flag in "${flags[@]}"; do
+    case "$flag" in
+      automation_changed|scope_checks|reuse_checks|package_plan_checks|workflow_checks) ;;
+      *) printf -v "$flag" true ;;
+    esac
+  done
+  go_targets=(all)
+}
 
 set_all(){
-  local flag
-  for flag in "${flags[@]}"; do printf -v "$flag" true; done
-  go_targets=(all)
+  set_all_runtime
+  automation_changed=true
+  scope_checks=true
+  reuse_checks=true
+  package_plan_checks=true
+  workflow_checks=true
+}
+
+# Independent acceptance surfaces, not a single "anything Go" switch.
+set_operator(){
+  operator_profile_changed=true
+  operator_runtime_changed=true
+  operator_menu_changed=true
+  operator_presentation_changed=true
+  installed_profile_changed=true
+  installed_runtime_changed=true
+  installed_console_changed=true
+  root_runtime_changed=true
+}
+
+set_installation(){
+  root_install_changed=true
+  root_cloudflare_handoff_changed=true
+  root_workspace_changed=true
+  installed_lifecycle_changed=true
+  installed_go_changed=true
+  credential_changed=true
+  credential_activation_changed=true
+  shell_dap_changed=true
+  set_operator
 }
 
 set_shared_runtime(){
@@ -22,12 +65,22 @@ set_shared_runtime(){
   terminal_changed=true
   transfer_changed=true
   sql_changed=true
-  root_trust_security_changed=true
-  operator_changed=true
-  credential_changed=true
-  credential_activation_changed=true
+  root_execution_changed=true
+  root_workspace_changed=true
+  root_probe_changed=true
   shell_dap_changed=true
   installed_lifecycle_changed=true
+  installed_runtime_changed=true
+  installed_go_changed=true
+}
+
+set_shared_control(){
+  set_shared_runtime
+  root_install_changed=true
+  root_cloudflare_handoff_changed=true
+  root_runtime_changed=true
+  installed_profile_changed=true
+  credential_changed=true
 }
 
 mark_go(){
@@ -39,7 +92,6 @@ mark_go(){
     kind=test
   else
     kind=source
-    go_source_changed=true
     if [[ "$path" == internal/* || "$path" == cmd/* ]]; then binary_changed=true; fi
   fi
   if [[ "$path" == *_arm64_test.go || "$path" == *_linux_arm64_test.go ]]; then native_test_changed=true; fi
@@ -52,13 +104,38 @@ mark_go(){
 
 emit_scope(){
   local flag targets
+  if [ "$root_install_changed" = true ] || [ "$root_runtime_changed" = true ] ||
+     [ "$root_execution_changed" = true ] || [ "$root_workspace_changed" = true ] ||
+     [ "$root_probe_changed" = true ] || [ "$root_cloudflare_handoff_changed" = true ]; then
+    root_trust_security_changed=true
+  fi
+  if [ "$operator_runtime_changed" = true ] || [ "$operator_profile_changed" = true ] ||
+     [ "$operator_menu_changed" = true ] || [ "$operator_presentation_changed" = true ]; then
+    operator_changed=true
+  fi
+  if [ "$stable_bootstrap_changed" = true ] || [ "$stable_installer_changed" = true ]; then
+    stable_provenance_changed=true
+  fi
+  local installed_acceptance=false
+  if [ "$installed_profile_changed" = true ] || [ "$installed_runtime_changed" = true ] ||
+     [ "$installed_console_changed" = true ] || [ "$installed_go_changed" = true ]; then
+    installed_acceptance=true
+  fi
+  # Credential migration follows its established clean-purge lifecycle.
+  if [ "$credential_changed" = true ]; then
+    installed_lifecycle_changed=true
+    credential_compatibility_changed=true
+    credential_rollback_changed=true
+  fi
+  printf 'installed_acceptance=%s\n' "$installed_acceptance"
   for flag in "${flags[@]}"; do printf '%s=%s\n' "$flag" "${!flag}"; done
   # Core, Go acceptance and protected aggregate are separate execution paths.
   local core=false go_acceptance=false
   if [ "$binary_changed" = true ] || [ "$shell_changed" = true ] ||
-     [ "$root_trust_security_changed" = true ] || [ "$operator_changed" = true ] ||
-     [ "$credential_changed" = true ] || [ "$credential_activation_changed" = true ] ||
-     [ "$installed_lifecycle_changed" = true ] || [ "$browser_client_changed" = true ] ||
+     [ "$root_install_changed" = true ] || [ "$operator_changed" = true ] ||
+     [ "$credential_compatibility_changed" = true ] || [ "$credential_rollback_changed" = true ] || [ "$credential_activation_changed" = true ] ||
+     [ "$installed_lifecycle_changed" = true ] || [ "$installed_acceptance" = true ] ||
+     [ "$shell_dap_changed" = true ] || [ "$cloudflare_guidance_changed" = true ] || [ "$cloudflare_pagination_changed" = true ] || [ "$source_ref_changed" = true ] || [ "$browser_client_changed" = true ] ||
      [ "$fixture_changed" = true ] || [ "$resource_manifest_changed" = true ] ||
      [ "$release_artifact_changed" = true ] || [ "$stable_provenance_changed" = true ] ||
      [ "$stable_update_trust_changed" = true ] || [ "$cloudflare_security_changed" = true ] ||
@@ -89,7 +166,7 @@ classify_paths(){
       *.sh) shell_changed=true ;;
     esac
     case "$path" in
-      internal/browser/*_test.go|internal/executor/browser_*_test.go|internal/mcp/browser_*_test.go|internal/executor/terminal_test.go|internal/executor/terminal_wait_test.go|internal/executor/workspace_transfer_landlock_test.go|internal/executor/workspace_root_acceptance_test.go|internal/mcp/workspace_transfer_acceptance_test.go|internal/executor/code_sql_materialized_test.go|internal/executor/code_sql_relation_moves_test.go|internal/executor/code_sql_select_alias_test.go|internal/mcp/code_sql_select_alias_acceptance_test.go|internal/executor/code_inspect_test.go|internal/executor/lsp_client_test.go|internal/mcp/code_inspect_acceptance_test.go|internal/executor/dap_shell_installed_ci_test.go|internal/executor/dap_shell_ipc_test.go|internal/executor/environment_test.go|internal/executor/executor_test.go|internal/executor/*_root_test.go|internal/executor/shared_runtime_fixtures_test.go)
+      internal/browser/flow_test.go|internal/browser/flow_review_test.go|internal/browser/session_capture_test.go|internal/browser/session_crash_test.go|internal/browser/session_credential_acceptance_test.go|internal/browser/session_image_test.go|internal/browser/session_runner_test.go|internal/browser/profile_isolation_acceptance_test.go|internal/browser/session_sandbox_acceptance_test.go|internal/executor/browser_session_test.go|internal/executor/browser_host_uid_test.go|internal/executor/terminal_test.go|internal/executor/terminal_wait_test.go|internal/executor/workspace_transfer_landlock_test.go|internal/executor/workspace_root_acceptance_test.go|internal/mcp/workspace_transfer_acceptance_test.go|internal/executor/code_sql_materialized_test.go|internal/executor/code_sql_relation_moves_test.go|internal/executor/code_sql_select_alias_test.go|internal/mcp/code_sql_select_alias_acceptance_test.go|internal/executor/code_inspect_test.go|internal/executor/lsp_client_test.go|internal/mcp/code_inspect_acceptance_test.go|internal/executor/dap_shell_installed_ci_test.go|internal/executor/dap_shell_ipc_test.go|internal/executor/environment_test.go|internal/executor/executor_test.go|internal/executor/shared_runtime_fixtures_test.go)
         # These files contain hosted opt-in proofs or shared fixture code.
         ;;
       internal/*_test.go|cmd/*_test.go|examples/*_test.go|tests/*_test.go)
@@ -102,7 +179,7 @@ classify_paths(){
       internal/executor/code_sql*|internal/mcp/code_sql*|internal/systemexec/sql_lsp*)
         sql_changed=true
         runtime_changed=true ;;
-      internal/executor/lsp_*|internal/executor/code_inspect*|internal/mcp/code_inspect*|internal/executor/code_*acceptance_test.go|internal/systemexec/*lsp*|internal/systemexec/phpactor*|internal/systemexec/python_ty*|internal/systemexec/rust_analyzer*)
+      internal/executor/lsp_*|internal/executor/code_inspect*|internal/mcp/code_inspect*|internal/executor/code_*acceptance_test.go)
         lsp_changed=true
         sql_changed=true
         runtime_changed=true ;;
@@ -112,105 +189,178 @@ classify_paths(){
       internal/browser/*|internal/executor/browser_*|internal/mcp/browser_*|internal/systemexec/javascript_browser*|tests/browser_flow_ci.sh)
         browser_flow_changed=true
         runtime_changed=true
-        if [[ "$path" == internal/executor/browser_* || "$path" == *sandbox* || "$path" == *isolation* || "$path" == *credential* || "$path" == *host_uid* ]]; then
-          root_trust_security_changed=true
-        fi ;;
+        # Host account/install identity is owned by install.sh; the real
+        # Browser job exercises the broker, mapped UID and pinned runtime.
+        ;;
       internal/executor/terminal*|internal/mcp/terminal*|internal/executor/runtime_terminal*)
-        terminal_changed=true
-        root_trust_security_changed=true ;;
+        terminal_changed=true ;;
+      internal/executor/workspace_root_acceptance_test.go)
+        root_workspace_changed=true ;;
       internal/executor/workspace*|internal/mcp/workspace*|internal/executor/files*|internal/executor/worktree*)
         transfer_changed=true
         sql_changed=true
         lsp_changed=true
-        root_trust_security_changed=true ;;
+        root_workspace_changed=true
+        installed_runtime_changed=true ;;
       internal/managedincus/testdata/*)
         runtime_changed=true; go_changed=true; go_targets+=(test:internal/managedincus) ;;
       internal/executor/dap_shell*|internal/executor/shell_dap*|internal/executor/dap_cgroup*|internal/executor/dap_debuggee*)
-        root_trust_security_changed=true
         shell_dap_changed=true
         installed_lifecycle_changed=true ;;
       internal/executor/dap_*|internal/mcp/debug*|internal/systemexec/*dap*|internal/systemexec/python_debugpy*)
-        # Debugger behavior has its own Go tests; shared broker inputs below
-        # still select the other real acceptance paths.
-        root_trust_security_changed=true ;;
-      internal/executor/service_*|internal/serviceaccess/*|cmd/ai-server-agent/service_access*|internal/mcp/service_*)
-        browser_flow_changed=true
-        root_trust_security_changed=true
+        # Native optional DAP acceptance is host-specific; ordinary Go
+        # tests retain broker/containment regressions.
         ;;
-      internal/managedincus/*|internal/mcp/managed*|internal/executor/managed_*)
-        browser_flow_changed=true
-        root_trust_security_changed=true ;;
+      internal/executor/service_*|internal/serviceaccess/*|cmd/ai-server-agent/service_access*|internal/mcp/service_*|internal/managedincus/*|internal/mcp/managed*|internal/executor/managed_*)
+        browser_flow_changed=true ;;
       internal/cachemaintenance/*)
-        root_trust_security_changed=true ;;
+        # Cache prune has isolated ownership/lease tests in its package.
+        ;;
       internal/executor/php_index*|internal/executor/php_cache*)
         lsp_changed=true ;;
-      internal/executor/repository*|internal/mcp/repository*|examples/*.go)
-        # Go package tests cover these independent paths.
+      internal/executor/repository*|internal/mcp/repository*|internal/executor/environment*|internal/mcp/environment*)
+        root_probe_changed=true
+        installed_go_changed=true ;;
+      internal/executor/executor_test.go)
+        root_execution_changed=true ;;
+      internal/executor/job_capacity*|internal/executor/worker_admission*|internal/executor/runtime_list*)
+        installed_runtime_changed=true ;;
+      internal/executor/jobs*|internal/executor/job_claims*|internal/executor/sync_output*|internal/executor/output*)
+        root_execution_changed=true
+        installed_runtime_changed=true
+        installed_lifecycle_changed=true ;;
+      internal/audit/*|internal/executor/audit.go)
+        # Audit is shared by broker admissions and installed job lifecycle,
+        # but has no dependency on profile, credential migration or UI.
+        browser_flow_changed=true
+        installed_lifecycle_changed=true ;;
+      internal/manifest/*)
+        browser_flow_changed=true
+        installed_profile_changed=true ;;
+      internal/mcp/tls.go)
+        # Native TLS/bearer behavior is tested directly in the MCP package.
         ;;
-      internal/executor/*_root_test.go|internal/executor/*_acceptance_test.go|internal/executor/environment_test.go|internal/executor/executor_test.go|internal/executor/shared_runtime_fixtures_test.go)
-        # Unclassified opt-in fixtures cannot safely be inferred from a suffix.
+      internal/credential/*)
+        credential_changed=true
+        credential_activation_changed=true
+        browser_flow_changed=true
+        installed_profile_changed=true
+        installed_runtime_changed=true ;;
+      internal/config/runtime.go)
+        operator_runtime_changed=true
+        root_runtime_changed=true
+        installed_runtime_changed=true
+        set_shared_runtime ;;
+      internal/config/config.go|cmd/ai-server-agent/main.go)
+        set_shared_control
+        operator_runtime_changed=true
+        operator_profile_changed=true
+        installed_console_changed=true ;;
+      internal/mcp/server.go|internal/mcp/control_plane.go)
+        set_shared_control ;;
+      internal/mcp/text_fallback.go|internal/mcp/prerequisite_guidance.go|examples/*.go)
+        ;;
+      internal/executor/*_root_test.go|internal/executor/*_acceptance_test.go|internal/executor/shared_runtime_fixtures_test.go)
+        # Only hosted opt-ins above select hosted proofs. Unknown shared
+        # fixture changes retain dependent runtime acceptance.
         set_shared_runtime ;;
       internal/*_test.go|cmd/*_test.go|tests/*_test.go)
-        # Ordinary test-only changes select the owning Go package.
         ;;
-      internal/audit/*|internal/config/*|internal/credential/*|internal/executor/*|internal/mcp/*|internal/policy/*|internal/manifest/*|internal/secretoutput/*|internal/systemexec/*|cmd/*)
+      internal/executor/executor.go|internal/executor/identity.go)
         set_shared_runtime
-        # These common inputs can change the binary's lifecycle and
-        # authorization, but not the shell-only Cloudflare transactions or
-        # release HTTP/digest implementation.
+        root_install_changed=true ;;
+      internal/executor/foundation.go|internal/executor/sessions.go|internal/executor/pinned_group.go|internal/executor/protocol.go|internal/policy/*|internal/secretoutput/*|internal/systemexec/binary.go|internal/systemexec/versioned_binary.go)
+        set_shared_runtime ;;
+      internal/systemexec/bash_lsp.go|internal/systemexec/phpactor.go|internal/systemexec/python_ty.go|internal/systemexec/rust_analyzer.go|internal/systemexec/typescript.go|internal/systemexec/web_lsp.go)
+        # Optional native adapters have their own source and provisioned
+        # acceptance; changing one does not change the pinned gopls proof.
         ;;
+      internal/executor/*|internal/mcp/*|internal/systemexec/*|cmd/*)
+        set_shared_control ;;
       install.sh)
         runtime_changed=true; shell_changed=true; platform_changed=true; platform_policy_changed=true; debian_changed=true
-        arm64_lifecycle_changed=true; root_trust_security_changed=true
-        stable_provenance_changed=true; stable_update_trust_changed=true
+        arm64_lifecycle_changed=true; stable_installer_changed=true
+        stable_update_trust_changed=true; source_ref_changed=true
         release_artifact_changed=true
-        operator_changed=true; credential_changed=true; credential_activation_changed=true; cloudflare_security_changed=true; installed_lifecycle_changed=true ;;
+        set_installation ;;
       manage.sh)
-        runtime_changed=true; shell_changed=true; arm64_lifecycle_changed=true
-        cloudflare_security_changed=true; root_trust_security_changed=true
-        operator_changed=true; credential_changed=true; credential_activation_changed=true; stable_update_trust_changed=true; installed_lifecycle_changed=true ;;
+        runtime_changed=true; shell_changed=true
+        if [ "$menu_labels_only" = true ]; then
+          operator_presentation_changed=true
+        else
+          arm64_lifecycle_changed=true
+          cloudflare_security_changed=true; cloudflare_guidance_changed=true; cloudflare_pagination_changed=true; stable_update_trust_changed=true
+          set_installation
+        fi ;;
       update.sh)
-        runtime_changed=true; shell_changed=true; root_trust_security_changed=true
-        stable_update_trust_changed=true; credential_changed=true; credential_activation_changed=true; installed_lifecycle_changed=true ;;
+        runtime_changed=true; shell_changed=true
+        stable_update_trust_changed=true; source_ref_changed=true
+        root_install_changed=true; credential_changed=true
+        credential_activation_changed=true ;;
       uninstall.sh|ensure-lifecycle-lock.sh)
         runtime_changed=true; shell_changed=true; arm64_lifecycle_changed=true
-        root_trust_security_changed=true; cloudflare_security_changed=true; installed_lifecycle_changed=true ;;
+        root_install_changed=true
+        installed_lifecycle_changed=true ;;
       scripts/release-candidate-version.txt)
-        runtime_changed=true; release_artifact_changed=true; stable_provenance_changed=true ;;
+        runtime_changed=true; release_artifact_changed=true ;;
       scripts/build-release.sh)
-        runtime_changed=true; shell_changed=true; stable_provenance_changed=true
+        runtime_changed=true; shell_changed=true; stable_installer_changed=true
         release_artifact_changed=true ;;
       scripts/release-arches.txt)
         runtime_changed=true; platform_policy_changed=true
         arm64_lifecycle_changed=true; release_artifact_changed=true ;;
       scripts/install-stable.sh)
         runtime_changed=true; shell_changed=true; platform_policy_changed=true
-        stable_provenance_changed=true ;;
+        stable_bootstrap_changed=true ;;
       tests/stable_bootstrap.sh)
-        runtime_changed=true; shell_changed=true; stable_provenance_changed=true ;;
+        runtime_changed=true; shell_changed=true; stable_bootstrap_changed=true ;;
       tests/fresh_cloudflare_handoff.sh)
-        runtime_changed=true; shell_changed=true; root_trust_security_changed=true; cloudflare_security_changed=true ;;
+        runtime_changed=true; shell_changed=true; root_cloudflare_handoff_changed=true ;;
+      tests/cloudflare_conflict_guidance.sh)
+        runtime_changed=true; shell_changed=true; cloudflare_guidance_changed=true ;;
+      tests/cloudflare_rulesets_pagination.sh)
+        runtime_changed=true; shell_changed=true; cloudflare_pagination_changed=true ;;
       tests/cloudflare_*.sh)
         runtime_changed=true; shell_changed=true; cloudflare_security_changed=true ;;
       tests/root_trust_boundary.sh)
-        runtime_changed=true; shell_changed=true; root_trust_security_changed=true
-        arm64_lifecycle_changed=true ;;
+        runtime_changed=true; shell_changed=true; root_install_changed=true
+        installed_lifecycle_changed=true; arm64_lifecycle_changed=true ;;
       tests/root_trust_migration.sh|tests/privileged_install_paths.sh|tests/worker_home_migration.sh|tests/installed_manager_trust.sh|tests/browser_account_identity*.sh)
-        runtime_changed=true; shell_changed=true; root_trust_security_changed=true ;;
+        runtime_changed=true; shell_changed=true; root_install_changed=true ;;
       scripts/ci-debian-compatibility.sh)
         runtime_changed=true; shell_changed=true; debian_changed=true ;;
       tests/platform_compatibility.sh)
         runtime_changed=true; shell_changed=true; platform_policy_changed=true ;;
       tests/credential_activation_response.sh)
         runtime_changed=true; shell_changed=true; credential_activation_changed=true ;;
-      tests/credential_*.sh|tests/installed_go_environment.sh)
-        runtime_changed=true; shell_changed=true; credential_changed=true
-        root_trust_security_changed=true; installed_lifecycle_changed=true ;;
-      tests/runtime_settings*.sh|tests/environment_profiles.sh|tests/operator_*.sh|tests/installed_*.sh)
-        runtime_changed=true; shell_changed=true; operator_changed=true
-        root_trust_security_changed=true; installed_lifecycle_changed=true ;;
+      tests/credential_version_compatibility.sh)
+        runtime_changed=true; shell_changed=true; credential_compatibility_changed=true ;;
+      tests/credential_installed_rollback.sh)
+        runtime_changed=true; shell_changed=true; credential_rollback_changed=true ;;
+      tests/credential_baseline.sh)
+        runtime_changed=true; shell_changed=true; credential_compatibility_changed=true; credential_rollback_changed=true ;;
+      tests/credential_*.sh)
+        runtime_changed=true; shell_changed=true; credential_changed=true ;;
+      tests/installed_go_environment.sh)
+        runtime_changed=true; shell_changed=true; installed_go_changed=true ;;
+      tests/runtime_settings.sh)
+        runtime_changed=true; shell_changed=true; operator_runtime_changed=true ;;
+      tests/runtime_settings_root.sh)
+        runtime_changed=true; shell_changed=true; root_runtime_changed=true ;;
+      tests/environment_profiles.sh)
+        runtime_changed=true; shell_changed=true; operator_profile_changed=true ;;
+      tests/operator_menu.sh)
+        runtime_changed=true; shell_changed=true; operator_menu_changed=true ;;
+      tests/operator_presentation.sh)
+        runtime_changed=true; shell_changed=true; operator_presentation_changed=true ;;
+      tests/installed_runtime_settings.sh)
+        runtime_changed=true; shell_changed=true; installed_runtime_changed=true ;;
+      tests/installed_environment_profiles.sh)
+        runtime_changed=true; shell_changed=true; installed_profile_changed=true ;;
+      tests/installed_operator_console.sh)
+        runtime_changed=true; shell_changed=true; installed_console_changed=true ;;
       tests/source_ref_resolution.sh)
-        runtime_changed=true; shell_changed=true; stable_update_trust_changed=true ;;
+        runtime_changed=true; shell_changed=true; source_ref_changed=true ;;
       tests/installed_browser_auth_smoke.py|tests/test_installed_browser_auth_smoke.py)
         runtime_changed=true; browser_client_changed=true ;;
       scripts/dev-check.sh)
@@ -221,14 +371,21 @@ classify_paths(){
         automation_changed=true; reuse_checks=true ;;
       scripts/ci-go-packages.py|tests/test_ci_go_packages.py)
         automation_changed=true; package_plan_checks=true ;;
-      scripts/ci-change-scope.sh|scripts/ci-prepare-trusted-install-paths.sh|.github/workflows/*)
+      scripts/ci-change-scope.sh|scripts/ci-menu-labels.py|scripts/ci-prepare-trusted-install-paths.sh|.github/workflows/*)
         # A routing/workflow edit can affect every gate. Validate it once.
         set_all ;;
       go.mod|go.sum)
-        set_all ;;
+        # Module dependencies affect the complete Go binary, not the
+        # independent shell-only updater/bootstrap/Cloudflare fixtures.
+        runtime_changed=true; go_changed=true; binary_changed=true
+        go_targets=(all)
+        set_shared_control
+        operator_runtime_changed=true
+        operator_profile_changed=true
+        installed_console_changed=true ;;
       tests/browser_cli_acceptance.sh|scripts/optional-adapter-smoke.py|tests/integrated_data_path.py)
         runtime_changed=true; fixture_changed=true ;;
-      *) set_all ;;
+      *) set_all_runtime ;;
     esac
   done
   # A known empty tree diff needs no product tests. Missing/unknown event
@@ -244,7 +401,22 @@ classify_range(){
       exit 2
     }
   done
-  local result native=false path ref
+  local result native=false path ref raw oldmode newmode ignored
+  while IFS= read -r -d '' raw && IFS= read -r -d '' path; do
+    case "$path" in
+      README.md|AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
+        read -r oldmode newmode ignored <<< "${raw#:}"
+        if [[ ! "$oldmode" =~ ^(000000|100644)$ || ! "$newmode" =~ ^(000000|100644)$ ]]; then
+          set_all_runtime
+          emit_scope
+          return
+        fi ;;
+    esac
+  done < <(git diff --raw --no-renames -z "$base" "$head")
+  if ! git diff --quiet "$base" "$head" -- manage.sh &&
+     python3 -B "$(dirname "${BASH_SOURCE[0]}")/ci-menu-labels.py" "$base" "$head"; then
+    menu_labels_only=true
+  fi
   result="$(git diff --no-renames --name-only -z "$base" "$head" | classify_paths)"
   if ! grep -qE "^[a-z_]+_changed=true$" <<<"$result"; then
     printf '%s\n' "$result"
@@ -256,7 +428,7 @@ classify_range(){
     ':(exclude)SECURITY.md' \
     ':(exclude)LICENSE' \
     ':(exclude).gitignore' \
-    ':(exclude)docs/**/*.md'
+    ':(exclude,glob)docs/**/*.md'
   while IFS= read -r -d '' path; do
     [[ "$path" == *_test.go ]] || continue
     for ref in "$base" "$head"; do
@@ -288,7 +460,7 @@ fi
 : "${GITHUB_EVENT_NAME:=}"
 : "${GITHUB_EVENT_PATH:=}"
 [ -n "$GITHUB_EVENT_PATH" ] && [ -r "$GITHUB_EVENT_PATH" ] || {
-  set_all
+  set_all_runtime
   emit_scope
   exit 0
 }
@@ -305,14 +477,14 @@ case "$GITHUB_EVENT_NAME" in
     head="$(jq -r '.after // empty' "$GITHUB_EVENT_PATH")"
     ;;
   *)
-    set_all
+    set_all_runtime
     emit_scope
     exit 0
     ;;
 esac
 
 if [ -z "$base" ] || [ -z "$head" ] || [[ "$base" =~ ^0+$ ]]; then
-  set_all
+  set_all_runtime
   emit_scope
   exit 0
 fi

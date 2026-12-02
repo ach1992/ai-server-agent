@@ -123,10 +123,11 @@ acceptance suites after every edit:
 
 | Change | Selected validation |
 | --- | --- |
-| README, AGENTS, SECURITY, LICENSE, .gitignore, Markdown under docs | No product test, build, Security fixture or artifact. Only lightweight change classification to retain required check contexts. |
+| Ordinary text edits in README, AGENTS, SECURITY, LICENSE, .gitignore, Markdown under docs | No product test, build, Security fixture or artifact. Only lightweight change classification to retain required check contexts. |
 | Ordinary Go test | Owning package; opt-in hosted fixtures additionally select their real acceptance gate. |
 | Go source | Affected package and consumers; binary/native checks when the Agent binary is affected. |
 | SQL, LSP, Terminal, transfer or Browser code | Relevant real worker, gopls, tmux, Landlock or Chromium proof; shared runtime changes select affected paths together. |
+| Literal existing manager menu labels only (number, intent, file mode and all other lines unchanged) | Shell syntax and focused terminal presentation; no binary build or installed/security suites. |
 | Installer, manager, updater, release builder | Relevant platform, installed lifecycle, credential, operator, transaction or Stable trust proofs. |
 | Automation implementation | Classifier/reuse/Go planner validation and affected CI contracts. Workflow or routing changes receive the conservative full plan. |
 | Unknown executable/data input | Conservative validation; a new file is not exempt merely because it is under docs. |
@@ -144,7 +145,9 @@ workflow files just to force an artifact. Publication still requires successful
 exact-SHA main-push CI and Security, an intact matching artifact, and the
 separate operator authorization/Release workflow.
 
-The installed profile/runtime/operator fixtures intentionally retain their systemd restart-budget pauses. A trial that replaced the fixed 11–12-second waits with `systemctl reset-failed` produced an anomalously stalled installed-acceptance run (cancelled after approximately 15 minutes), with no usable cancelled-job log. Until that behavior is diagnosed and independently reproduced on a disposable host, preserving the previously validated real restart timing is preferable to resetting service failure counters in an unverified fixture. The complete Go/race suite and Browser/ARM64 acceptance can continue in parallel with this proven lifecycle.
+Installed profile, runtime, console and Go-environment acceptance are selected separately. They share an exact-candidate disposable installation when jointly selected; hermetic operator fixtures also run independently. Credential compatibility and real migration/rollback share one historical source/binary fixture, with independent scenario checks. Browser E2E runs actual pinned-runtime and root/mapped-UID proofs; ordinary broker/MCP assertions belong to scoped Go tests, not a second E2E run.
+
+The installed runtime fixture reads the effective systemd start interval and burst, reserves an extra start for rollback and waits only when its conservative budget is exhausted. Unknown/unusable policy retains the previously validated pause. No service limit is changed or counter reset. Profile and console tests retain their independently required timing. The complete selected Go/race and Browser/ARM64 acceptance can run in parallel with this lifecycle.
 
 This is validation selection, not risk classification: a task that is HIGH/HIGH_ASSURANCE still follows its accepted review/evidence contract even when one unrelated suite is provably irrelevant. Existing job/check names stay stable; a skipped irrelevant job is not evidence for a required high-risk surface.
 

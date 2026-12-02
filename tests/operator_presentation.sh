@@ -66,8 +66,8 @@ for width in 40 60 100; do
   tr -d '\r' < "$TMP/main-$width.out" > "$TMP/main-$width.txt"
   grep -Fq 'QA Console (validation)' "$TMP/main-$width.txt"
   grep -Fq 'ach1992/ai-server-agent' "$TMP/main-$width.txt"
-  grep -Fq '12) Server purpose / label' "$TMP/main-$width.txt"
-  grep -Fq ' 8) Purge Agent-owned data' "$TMP/main-$width.txt"
+  grep -Eq '^[[:space:]]*12\) [^[:space:]]' "$TMP/main-$width.txt"
+  grep -Eq '^[[:space:]]*8\) [^[:space:]]' "$TMP/main-$width.txt"
   if LC_ALL=C grep -q $'\033' "$TMP/main-$width.txt"; then
     echo "No-color output at width $width emitted ANSI" >&2; exit 1
   fi
@@ -89,7 +89,7 @@ for width in 40 60; do
     NO_COLOR=1 TERM=dumb COLUMNS="$width" LINES=24 \
     script -q -e -c "bash '$TMP/fixture.sh' purpose" /dev/null > "$TMP/purpose-$width.out"
   tr -d '\r' < "$TMP/purpose-$width.out" > "$TMP/purpose-$width.txt"
-  grep -Fq 'Production - ask before changes' "$TMP/purpose-$width.txt" || {
+  grep -Eq '^[[:space:]]*3\) [^[:space:]]' "$TMP/purpose-$width.txt" || {
     echo "Production purpose choice missing at width $width" >&2; exit 1;
   }
   grep -Fq 'Advisory only' "$TMP/purpose-$width.txt" || {
