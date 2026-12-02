@@ -52,3 +52,5 @@ PATH="$fixture/bin:$PATH" FIXTURE_MODE=dirty EXPECTED_REVISION="$revision-dirty"
 tar -xOzf "$archive" ai-server-agent_0.0.2_linux_amd64/ai-server-agent | grep -Fxq "fixture revision=$revision-dirty"
 tar -xOzf "$archive" ai-server-agent_0.0.2_linux_amd64/README.md | grep -Fxq 'dirty README'
 echo 'Release source snapshot: exact clean source, ignored-file exclusion and dirty identity PASS'
+
+printf "TEMPORARY_SNAPSHOT_PROBE_EXECUTED\n"
