@@ -120,6 +120,7 @@ func TestProjectSessionRecoveryStartingAndInvalidRequests(t *testing.T) {
 		func(r *Request) { r.Approval = true },
 		func(r *Request) { r.Path = "src/main.rs" },
 		func(r *Request) { r.ProjectCode.Analyzer = "/bin/cat" },
+		func(r *Request) { v := false; r.ProjectCode.CachePriming = &v },
 		func(r *Request) { r.ProjectCode.Queries = []ProjectCodeQuery{{Method: "symbols"}} },
 		func(r *Request) { r.ProjectCode.Operation = "unknown" },
 		func(r *Request) { r.Workspace = "relative" },

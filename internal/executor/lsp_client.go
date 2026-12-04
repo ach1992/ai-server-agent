@@ -158,6 +158,11 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 		return packet, true, nil
 	}
 	for {
+		// Continuous native notifications are not a reason to ignore an
+		// expired request. Check even when the broker never becomes idle.
+		if err := ctx.Err(); err != nil {
+			return lspPacket{}, err
+		}
 		if packet, found, err := parse(); found || err != nil {
 			return packet, err
 		}
@@ -169,6 +174,9 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 			return lspPacket{}, errors.New("lsp_output_retention_lost")
 		}
 		for _, event := range state.Events {
+			if err := ctx.Err(); err != nil {
+				return lspPacket{}, err
+			}
 			w.cursor = event.Sequence
 			if event.Stream != "stdout" {
 				continue // Diagnostic stderr is never interpreted as JSON-RPC.
@@ -200,6 +208,9 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 }
 
 func (w *lspWire) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	w.nextID++
 	id := w.nextID
 	if err := w.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {

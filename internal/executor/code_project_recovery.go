@@ -59,7 +59,7 @@ func validateProjectSessionRecovery(spec *ProjectCodeSpec, req Request) error {
 	// project execution or changed analysis context. The original directory
 	// may no longer exist; do not require resolving it to stop its old process.
 	if req.Path != "" || req.FileVersion != "" || len(spec.Queries) != 0 ||
-		spec.Analyzer != "" || len(spec.Features) != 0 || spec.AllFeatures || spec.NoDefaultFeatures || spec.Target != "" {
+		spec.Analyzer != "" || spec.CachePriming != nil || len(spec.Features) != 0 || spec.AllFeatures || spec.NoDefaultFeatures || spec.Target != "" {
 		return errors.New("project session recovery accepts only operation, workspace and session_id")
 	}
 	switch spec.Operation {

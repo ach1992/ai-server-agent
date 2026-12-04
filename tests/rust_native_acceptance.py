@@ -17,7 +17,7 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, worker_uid):
+def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, worker_uid, *, cancellation_only=False):
     def invoke(name, arguments, success=True):
         result, wire, text = call(name, arguments)
         require(result.get("ok") is success,
@@ -48,6 +48,8 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
     for name in ("cargo", "rustc", "rustdoc", "rustfmt", "cargo-clippy", "rust-analyzer"):
         program("ln", ["-s", "rustup", str(cargo_bin / name)])
     program("rustup", ["toolchain", "link", alias, str(toolchain_dir)])
+    if cancellation_only:
+        return exercise_cancellation(invoke, program, project)
     program("mkdir", ["-p", str(evidence_dir), str(project),
                      *(str(project / Path(name).parent) for name in FILES)])
     sources = dict(FILES)
@@ -468,3 +470,130 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
                                   "wire_bytes": semantic_wire,
                                   "server_info": semantic_report["server_info"]},
             "native_failed_test_exit": bad_test["exit_code"], "test_and_doctest": "PASS"}
+
+
+def exercise_cancellation(invoke, program, project):
+    """Actual Cargo cancellation with retained native compiler JSON.
+
+    The fixture owns both crates and an intentionally waiting build script.
+    Its 10-second operator timeout is selected only by the isolated runner,
+    not an Agent policy/default change.
+    """
+    program("mkdir", ["-p", str(project / "src"), str(project / "warned/src")])
+    count = 700
+    warnings = "pub fn marker() -> u32 {\n" + "".join(
+        f"    let unused_cancel_{i} = {i};\n" for i in range(count)
+    ) + "    7\n}\n"
+    files = {
+        "Cargo.toml": '[package]\nname="fixture_cancel"\nversion="0.1.0"\nedition="2024"\n'
+                      '[build-dependencies]\nwarned={path="warned"}\n',
+        "warned/Cargo.toml": '[package]\nname="warned"\nversion="0.1.0"\nedition="2021"\n',
+        "warned/src/lib.rs": warnings,
+        "src/main.rs": 'fn main() { println!("native recovery"); }\n',
+        "rust-toolchain.toml": '[toolchain]\nchannel="asa-native-fixture"\n',
+        "build.rs": """use std::{fs,path::Path,thread,time::Duration};
+fn main() {
+    // Cargo owns this ordinary same-process-group child.
+    assert_eq!(warned::marker(), 7);
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    fs::write("BLOCKED", stat).unwrap();
+    println!("cargo:rerun-if-changed=RELEASE");
+    while !Path::new("RELEASE").exists() {
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::write("COMPLETED", "native build script finished").unwrap();
+}
+""",
+    }
+    created, _, _ = invoke("workspace_apply_edits", {
+        "workspace": str(project), "edits": [
+            {"path": name, "must_not_exist": True, "content": value}
+            for name, value in files.items()]})
+    require(json.loads(created["output"])["complete"], "cancel fixture creation incomplete")
+    program("cargo", ["generate-lockfile", "--offline"], cwd=project)
+    argv = ["check", "--locked", "--offline", "--message-format=json"]
+    canceled, _, _ = program("cargo", argv, cwd=project, success=False)
+    require(canceled.get("process_started") and canceled.get("timed_out") and
+            canceled.get("error_code") == "timeout" and canceled["exit_code"] != 0,
+            "native timed-out process was not reported as a verified timeout")
+    require(canceled.get("truncated") and canceled.get("job_id") and
+            canceled["bytes_seen"] > canceled["bytes_returned"],
+            "canceled native compiler output lacks full recovery identity")
+    require(canceled.get("stderr") and canceled["stderr"]["bytes_seen"] > 0,
+            "native Cargo stderr lost during cancellation")
+    raw = bytearray()
+    windows = 0
+    while len(raw) < canceled["bytes_seen"]:
+        offset = len(raw)
+        part, _, _ = invoke("job_output", {"job_id": canceled["job_id"],
+                                           "stream": "stdout", "offset": offset,
+                                           "limit": 1048576})
+        require(not part.get("retention_truncated") and part["next_offset"] > offset,
+                "canceled compiler stream has a retention gap")
+        chunk = (base64.b64decode(part["output"]) if part["output_encoding"] == "base64"
+                 else part["output"].encode("utf-8"))
+        require(part["next_offset"] == offset + len(chunk) and
+                part["current_end"] == canceled["bytes_seen"],
+                "canceled compiler stream offset/count mismatch")
+        raw.extend(chunk)
+        windows += 1
+        require(part["eof"] == (len(raw) == canceled["bytes_seen"]),
+                "canceled compiler stream EOF mismatch")
+    # A canceled native stream may end mid-JSON record. Preserve raw bytes,
+    # distinguish complete records from a partial tail, and never synthesize
+    # a successful build-finished record for a stopped command.
+    lines = bytes(raw).splitlines(keepends=True)
+    complete = [json.loads(line) for line in lines if line.endswith(b"\n")]
+    partial = len(lines[-1]) if lines and not lines[-1].endswith(b"\n") else 0
+    native_warnings = [r["message"] for r in complete
+                       if r.get("reason") == "compiler-message" and
+                       (r["message"].get("code") or {}).get("code") == "unused_variables"]
+    require(len(native_warnings) == count and
+            all(m["level"] == "warning" for m in native_warnings) and
+            {span["line_start"] for m in native_warnings for span in m["spans"]
+             if span["is_primary"] and span["file_name"].endswith("warned/src/lib.rs")} ==
+            set(range(2, count + 2)),
+            "original native diagnostic fields were lost on cancellation")
+    require(not any(r.get("reason") == "build-finished" and r.get("success") is True
+                    for r in complete), "canceled command reported successful Cargo completion")
+
+    # The build script's actual Linux process generation is recorded before
+    # waiting. Verify that exact process is no longer live, not merely that
+    # Cargo's parent or the MCP call stopped.
+    marker, _, _ = invoke("workspace_read", {"workspace": str(project), "path": "BLOCKED"})
+    stat = marker["output"]
+    pid = int(stat.split(" ", 1)[0])
+    initial = stat[stat.rfind(")") + 2:].split()
+    starttime = initial[19]
+    def original_alive():
+        try:
+            data = Path(f"/proc/{pid}/stat").read_text()
+        except FileNotFoundError:
+            return False
+        fields = data[data.rfind(")") + 2:].split()
+        return fields[19] == starttime and fields[0] != "Z"
+    require(not original_alive(), "canceled build script is still running")
+    require(not (project / "COMPLETED").exists(), "canceled script completed unexpectedly")
+    released, _, _ = invoke("workspace_apply_edits", {"workspace": str(project),
+        "edits": [{"path": "RELEASE", "must_not_exist": True, "content": "continue\n"}]})
+    require(json.loads(released["output"])["complete"], "recovery release input not applied")
+    # Retain the existing target; a new explicit native check must recover
+    # successfully without a manual cache purge or invented successful exit.
+    recovered, _, _ = program("cargo", argv, cwd=project)
+    if recovered.get("truncated"):
+        # The same compiler warnings can be replayed from Cargo's cache.
+        # The last native build-finished record must still be in the tail.
+        require(recovered.get("tail_bytes", 0) > 0, "recovery preview has no tail")
+    require(recovered["exit_code"] == 0 and
+            '{"reason":"build-finished","success":true}' in recovered["output"] and
+            (project / "COMPLETED").read_text() == "native build script finished",
+            "Cargo failed to recover after verified cancellation")
+    return {"sample": "authenticated_native_cargo_timeout_recovery", "result": "PASS",
+            "timed_out": canceled["timed_out"], "error_code": canceled["error_code"],
+            "exit_code": canceled["exit_code"], "signal": canceled.get("signal"),
+            "duration_ms": canceled["duration_ms"], "stdout_bytes": len(raw),
+            "warning_count": len(native_warnings), "partial_tail_bytes": partial,
+            "recovery_windows": windows, "native_stderr_bytes": canceled["stderr"]["bytes_seen"],
+            "same_process_group_child_stopped": True,
+            "recovered_exit_code": recovered["exit_code"],
+            "recovered_duration_ms": recovered["duration_ms"]}

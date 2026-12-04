@@ -18,6 +18,7 @@ import (
 type ProjectCodeSpec struct {
 	Operation         string             `json:"operation,omitempty" jsonschema:"inspect (default), list, status, close; recovery addresses only the original project session"`
 	Queries           []ProjectCodeQuery `json:"queries,omitempty" jsonschema:"Ordered semantic queries in one fresh native project session; each may select another exact source version"`
+	CachePriming      *bool              `json:"cache_priming,omitempty" jsonschema:"Optional native eager semantic cache priming; fresh batches default to on-demand analysis, true prewarms native caches"`
 	Analyzer          string             `json:"analyzer,omitempty" jsonschema:"Optional installed rust-analyzer executable name or path; default ordinary worker PATH selection"`
 	Features          []string           `json:"features,omitempty" jsonschema:"Optional native Cargo feature names; omitted preserves analyzer/project defaults"`
 	AllFeatures       bool               `json:"all_features,omitempty" jsonschema:"Analyze all native Cargo features instead of an explicit feature list"`
@@ -43,22 +44,23 @@ type projectCodeResult struct {
 }
 
 type projectCodeReport struct {
-	Mode                 string              `json:"mode"`
-	GraphStatus          string              `json:"graph_status"`
-	RequestedCargo       map[string]any      `json:"requested_cargo"`
-	RootInputVersions    map[string]string   `json:"root_input_versions"`
-	UnverifiedRootInputs []string            `json:"unverified_root_inputs,omitempty"`
-	DiagnosticsScope     string              `json:"diagnostics_scope"`
-	ContextConsistency   string              `json:"context_consistency"`
-	Analyzer             string              `json:"analyzer"`
-	ServerInfo           json.RawMessage     `json:"server_info,omitempty"`
-	ManifestVersion      string              `json:"manifest_version"`
-	FileVersion          string              `json:"file_version"`
-	SourceVersions       map[string]string   `json:"source_versions"`
-	RequestedQueries     int                 `json:"requested_queries"`
-	Results              []projectCodeResult `json:"results"`
-	Complete             bool                `json:"complete"`
-	InitializationMS     int64               `json:"initialization_ms"`
+	Mode                  string              `json:"mode"`
+	GraphStatus           string              `json:"graph_status"`
+	RequestedCargo        map[string]any      `json:"requested_cargo"`
+	RootInputVersions     map[string]string   `json:"root_input_versions"`
+	UnverifiedRootInputs  []string            `json:"unverified_root_inputs,omitempty"`
+	DiagnosticsScope      string              `json:"diagnostics_scope"`
+	ContextConsistency    string              `json:"context_consistency"`
+	Analyzer              string              `json:"analyzer"`
+	ServerInfo            json.RawMessage     `json:"server_info,omitempty"`
+	ManifestVersion       string              `json:"manifest_version"`
+	FileVersion           string              `json:"file_version"`
+	SourceVersions        map[string]string   `json:"source_versions"`
+	RequestedQueries      int                 `json:"requested_queries"`
+	Results               []projectCodeResult `json:"results"`
+	Complete              bool                `json:"complete"`
+	RequestedCachePriming bool                `json:"requested_cache_priming"`
+	InitializationMS      int64               `json:"initialization_ms"`
 }
 
 type rustProjectStatus struct {
@@ -131,6 +133,10 @@ func validateProjectCode(spec *ProjectCodeSpec, req Request) error {
 	return nil
 }
 
+func (spec ProjectCodeSpec) eagerCachePriming() bool {
+	return spec.CachePriming != nil && *spec.CachePriming
+}
+
 func projectRustProfile(spec ProjectCodeSpec, manifest string) lspInspectionProfile {
 	cargo := map[string]any{"buildScripts": map[string]any{"enable": true}}
 	if spec.AllFeatures {
@@ -149,6 +155,10 @@ func projectRustProfile(spec ProjectCodeSpec, manifest string) lspInspectionProf
 		"cargo":          cargo,
 		"procMacro":      map[string]any{"enable": true},
 		"checkOnSave":    false,
+		// A fresh batch answers a bounded set of queries, rather than owning
+		// an editor index for hours. Preserve native semantic computation,
+		// but avoid speculative eager cache warming unless requested.
+		"cachePriming": map[string]any{"enable": spec.eagerCachePriming()},
 	}
 	return lspInspectionProfile{
 		extensions:  rustLSPSelectionProfile.extensions,
@@ -355,8 +365,9 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 		Analyzer:           binary, ServerInfo: wire.serverInfo, ManifestVersion: manifest.FileVersion,
 		FileVersion: req.FileVersion, SourceVersions: sourceVersions, RequestedQueries: len(spec.Queries),
 		Results: make([]projectCodeResult, 0), InitializationMS: time.Since(started).Milliseconds(),
-		RequestedCargo:    map[string]any{"features": spec.Features, "all_features": spec.AllFeatures, "no_default_features": spec.NoDefaultFeatures, "target": spec.Target},
-		RootInputVersions: map[string]string{}, DiagnosticsScope: "native_lsp_only; not a Cargo check or test result"}
+		RequestedCargo:        map[string]any{"features": spec.Features, "all_features": spec.AllFeatures, "no_default_features": spec.NoDefaultFeatures, "target": spec.Target},
+		RequestedCachePriming: spec.eagerCachePriming(),
+		RootInputVersions:     map[string]string{}, DiagnosticsScope: "native_lsp_only; not a Cargo check or test result"}
 	observed := make(map[string]string, len(sourceVersions))
 	for name, version := range sourceVersions {
 		observed[name] = version

@@ -533,6 +533,12 @@ func inspectProfileForPath(path string) (lspInspectionProfile, string, bool) {
 // Keep unsupported LSP methods distinct from missing adapters. The original
 // error identifies the requested method without implying a package repair.
 func codeInspectionFailure(err error) Response {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		r := fileError("code_inspection_canceled", "context", err)
+		r.Status = "unverified"
+		r.TimedOut = errors.Is(err, context.DeadlineExceeded)
+		return r
+	}
 	if errors.Is(err, errCodeTargetUnstable) {
 		return fileError("code_target_changed", "conflict", err)
 	}

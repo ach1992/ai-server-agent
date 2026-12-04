@@ -259,3 +259,27 @@ func TestWorkerGoDefinitionRealGopls(t *testing.T) {
 	}
 	t.Logf("real gopls full 512 KiB didOpen/definition resolved")
 }
+
+// Cancellation must win over an already-buffered notification and must not
+// emit a new RPC against an expired request, even with a busy native peer.
+func TestLSPCanceledContextDoesNotConsumeOrDispatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	wire := &lspWire{input: []byte("buffered native data")}
+	if _, err := wire.next(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled buffered read: %v", err)
+	}
+	if _, err := wire.call(ctx, "textDocument/hover", nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled query dispatched: %v", err)
+	}
+	if wire.nextID != 0 || string(wire.input) != "buffered native data" {
+		t.Fatal("canceled operation consumed or dispatched native messages")
+	}
+	for _, err := range []error{context.Canceled, context.DeadlineExceeded} {
+		r := codeInspectionFailure(fmt.Errorf("native operation: %w", err))
+		if r.OK || r.ErrorCode != "code_inspection_canceled" || r.Status != "unverified" ||
+			r.TimedOut != errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("cancellation truth lost: %+v", r)
+		}
+	}
+}

@@ -721,6 +721,9 @@ sudo python3 -B tests/integrated_data_path.py /absolute/task/path/candidate \
   --terminal-only --rust-native-toolchain /absolute/worker/toolchain/directory
 ```
 
+To exercise native Cargo timeout/recovery independently, use the same isolated root candidate fixture and toolchain with the additional `--rust-native-cancel-only` flag. It configures only its disposable Agent with the supported 10-second command timeout, waits in a real build script after 700 native compiler warnings, checks the exact child generation stopped, retrieves the complete captured JSONL by existing job output offsets, rejects fabricated successful completion and reruns Cargo on the same target after an explicit versioned release input. This is not a host-wide timeout change, a persistent-job restart test or proof of arbitrary detached subprocess cleanup.
+
+
 The optional proof copies the existing native Rustup proxy as the worker and
 uses native Rustup's local toolchain link in the disposable worker HOME.
 It does not modify or download the selected installed toolchain. It creates
@@ -772,7 +775,7 @@ multi-source switch/reopen with monotonic document generations, stale secondary
 source and target version conflicts, versioned cross-crate rename planning,
 rejection of stale plans before writes, preservation of external edits, native
 compilation, cancellation, session cleanup and actual
-authenticated MCP transport. The recovery regression exercises original principal/class/workspace, passive-session exclusion, observation without idle renewal, startup and close audit failure, native exit diagnostics and close after the source directory disappears. The actual bearer MCP test reconnects a second client to list, inspect and close an intentionally stalled worker analyzer, verifies the original request fails and the live broker record disappears. This is recovery of the same running Executor, not durable reattachment to an analyzer across Executor restart. Require the named PASS results, not SKIP;
+authenticated MCP transport. The real native project test also compares all eight semantic results for on-demand versus explicitly eager native priming on the same source versions, with REAL_RUST_PRIMING_EQUIVALENCE_PASS. Cancellation regressions verify an expired context cannot dispatch another request or consume a buffered native frame. The recovery regression exercises original principal/class/workspace, passive-session exclusion, observation without idle renewal, startup and close audit failure, native exit diagnostics and close after the source directory disappears. The actual bearer MCP test reconnects a second client to list, inspect and close an intentionally stalled worker analyzer, verifies the original request fails and the live broker record disappears. This is recovery of the same running Executor, not durable reattachment to an analyzer across Executor restart. Require the named PASS results, not SKIP;
 this is not proof of installed Stable behavior. The existing real passive
 Rust test independently verifies source-only Edition 2024, declaration
 version invalidation, and that project build scripts and wrapper configuration

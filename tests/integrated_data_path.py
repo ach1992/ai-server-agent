@@ -67,7 +67,7 @@ def running(response):
     return response.get("ok") and "ActiveState=active" in response.get("status", "").splitlines()
 
 
-def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
+def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_native_cancel_only=False):
     require(os.geteuid() == 0, "requires root on a dedicated non-production test host")
     candidate = Path(candidate).resolve(strict=True)
     require(candidate.is_file() and os.access(candidate, os.X_OK), "candidate must be executable")
@@ -123,6 +123,8 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
             "workspace_dir": str(workspace), "worker_user": "aiworker",
             "agent_user": "aiworker",
         }
+        if rust_native_cancel_only:
+            cfg["runtime"] = {"command_timeout_seconds": 10}
         if terminal_only:
             # Exercise the production named-principal credential boundary,
             # without touching any installed credential store or recording
@@ -267,7 +269,10 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
                 evidence.append(exercise(
                     call, workspace, worker_home,
                     Path(worker.pw_dir) / ".cargo" / "bin" / "rustup",
-                    rust_native_toolchain, worker.pw_uid))
+                    rust_native_toolchain, worker.pw_uid, cancellation_only=rust_native_cancel_only))
+                if rust_native_cancel_only:
+                    terminal_mode_success = True
+                    return
 
             for size in (1024, 32768, 65536, 1048576, 2097152):
                 command = f"printf 'BEGIN'; head -c {size} /dev/zero | tr '\\000' x; printf 'END'"
@@ -680,7 +685,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
         if safe_to_remove:
             shutil.rmtree(tmp)
             if terminal_mode_success:
-                print(json.dumps({"result": "PASS", "mode": "isolated_terminal",
+                print(json.dumps({"result": "PASS", "mode": "isolated_rust_cancellation" if rust_native_cancel_only else "isolated_terminal",
                                   "candidate_sha256": binary_hash, "evidence": evidence}, indent=2))
         else:
             print("fixture retained for safe recovery:", tmp, file=sys.stderr)
@@ -692,9 +697,14 @@ if __name__ == "__main__":
     parser.add_argument("--terminal-only", action="store_true")
     parser.add_argument("--rust-native-toolchain", type=Path,
                         help="existing native worker Rust toolchain directory; fixture-only Rustup link")
+    parser.add_argument("--rust-native-cancel-only", action="store_true",
+                        help="isolated 10-second command timeout and native Cargo diagnostic recovery proof")
     args = parser.parse_args()
+    if args.rust_native_cancel_only and args.rust_native_toolchain is None:
+        parser.error("--rust-native-cancel-only requires --rust-native-toolchain")
     if args.rust_native_toolchain is not None:
         if not args.terminal_only or not args.rust_native_toolchain.is_absolute():
             parser.error("--rust-native-toolchain requires --terminal-only and an absolute directory")
     main(args.candidate, terminal_only=args.terminal_only,
-         rust_native_toolchain=args.rust_native_toolchain)
+         rust_native_toolchain=args.rust_native_toolchain,
+         rust_native_cancel_only=args.rust_native_cancel_only)

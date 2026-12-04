@@ -49,10 +49,16 @@ func TestProjectCodeRequiresExplicitWorkerAndValidQueries(t *testing.T) {
 	}
 	profile := projectRustProfile(ProjectCodeSpec{Features: []string{"fast"}, NoDefaultFeatures: true, Target: "native-target"}, "/workspace/Cargo.toml")
 	raw, _ := json.Marshal(profile.initOptions)
-	for _, want := range []string{`"linkedProjects":["/workspace/Cargo.toml"]`, `"buildScripts":{"enable":true}`, `"procMacro":{"enable":true}`, `"features":["fast"]`, `"noDefaultFeatures":true`, `"target":"native-target"`} {
+	for _, want := range []string{`"linkedProjects":["/workspace/Cargo.toml"]`, `"buildScripts":{"enable":true}`, `"procMacro":{"enable":true}`, `"features":["fast"]`, `"noDefaultFeatures":true`, `"target":"native-target"`, `"cachePriming":{"enable":false}`} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("missing %s: %s", want, raw)
 		}
+	}
+	eager := true
+	explicit := projectRustProfile(ProjectCodeSpec{CachePriming: &eager}, "/workspace/Cargo.toml")
+	raw, _ = json.Marshal(explicit.initOptions)
+	if !strings.Contains(string(raw), `"cachePriming":{"enable":true}`) {
+		t.Fatalf("explicit eager priming lost: %s", raw)
 	}
 	passive := rustLSPProfile("/workspace/src/lib.rs", "/analyzer", "/rustc", "/sysroot", "2024")
 	p, _ := json.Marshal(passive.initOptions)
@@ -196,6 +202,23 @@ func TestCodeInspectRealRustProjectBatch(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(workspace, "core", "BUILD-SCRIPT-RAN")); err != nil || string(b) != "worker" {
 		t.Fatalf("authorized project build script missing: %v %q", err, b)
 	}
+	// The caller may select eager native priming for a broad batch. Compare
+	// actual semantic outputs on identical source versions and context.
+	lazy := report
+	eagerPriming := true
+	req.ProjectCode.CachePriming = &eagerPriming
+	eager := call()
+	req.ProjectCode.CachePriming = nil
+	if lazy.RequestedCachePriming || !eager.RequestedCachePriming ||
+		len(lazy.Results) != len(eager.Results) {
+		t.Fatalf("native priming selection lost: lazy=%+v eager=%+v", lazy, eager)
+	}
+	for i := range lazy.Results {
+		if string(lazy.Results[i].Result) != string(eager.Results[i].Result) {
+			t.Fatalf("priming changed semantic result %d: lazy=%s eager=%s", i, lazy.Results[i].Result, eager.Results[i].Result)
+		}
+	}
+	t.Logf("REAL_RUST_PRIMING_EQUIVALENCE_PASS lazy_init=%dms eager_init=%dms", lazy.InitializationMS, eager.InitializationMS)
 	// Multi-source reuse: two actual crates and a return to the original
 	// source in one native session. Every selected source is version-pinned.
 	originalQueries := req.ProjectCode.Queries
