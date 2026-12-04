@@ -214,11 +214,11 @@ func instructions(cfg config.Config) string {
 		label = fmt.Sprintf("Server label: %s. ", cfg.ServerLabel)
 	}
 	return fmt.Sprintf(`Configured workspace root is persistent.
-Environment purpose: %s. %s%s Role guidance, not an authorization boundary.
+Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
 
-Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP); code_project_inspect (executes). Build/test: run_command or start_job with job_status/job_output. argv=run_program/local_mcp. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
+Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP); code_project_inspect=execution. Build/test: run_command or start_job with job_status/job_output. argv=run_program/local_mcp. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
-Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. Use run_root_command or privileged read_file/write_file only when necessary. On approval_required obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role)
+Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. On approval_required obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role)
 }
 
 func annotations(readOnly, destructive, idempotent, openWorld bool) *mcpsdk.ToolAnnotations {
