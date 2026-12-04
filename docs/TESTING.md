@@ -715,7 +715,8 @@ It does not modify or download the selected installed toolchain. It creates
 the multi-crate fixture through versioned workspace operations, compares passive
 declarations with actual Cargo metadata and compiler identity, exercises bare
 Cargo commands, warm artifact freshness, an E0308 failure and versioned recovery,
-alternate features, native tests and doctests. Where jq is available, it
+alternate features, successful compiler warnings, an intentional failing test,
+then repaired native tests and doctests. Where jq is available, it
 demonstrates compact native compiler-message selection without losing
 structured spans, suggestions or severity; exact stdout/stderr remain in the
 fixture until cleanup. This is an optional source/candidate acceptance check,

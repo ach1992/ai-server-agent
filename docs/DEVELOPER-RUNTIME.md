@@ -308,6 +308,19 @@ Preserve an internal extension seam so a future **real** second execution contex
 
 Agent-managed capability tooling and repository-owned dependencies remain separate ownership classes.
 
+For ordinary Rust development, let native Rustup and Cargo resolve the selected
+project toolchain, feature graph, targets and build configuration. Worker
+`repository_environment` reports declarations and unverified executable
+candidates, not native resolution; use intentional `run_program` calls in the
+actual worktree for Rustup selection, Cargo metadata and compiler identity.
+Keep default Cargo target output local to each worktree. Sharing an identical
+target path can overwrite another worktree's executable and produce misleading
+freshness even after a successful rebuild. Use independent artifact paths for
+parallel/differing worktrees; evaluate compiler-cache reuse separately against
+correctness and measured benefit. The Agent does not enforce a Cargo target
+policy or silently clean user caches.
+
+
 ### Managed external tooling
 
 When a first-class Agent capability needs an external tool such as tmux, gopls, Delve, ast-grep or Playwright:
@@ -416,6 +429,21 @@ Source-byte limits, encoded MCP response limits, and the AI client's usable cont
 | Large files or generated evidence | Keep data at the source; return bounded metadata/preview and use safe, authorized ranged access or an expiring artifact handle only where a concrete consumer justifies one. |
 | Binary, images, PDF, archives, audio or other formats | Represent the type accurately; use protocol-native typed content or a resource/optional extraction mechanism only when supported and authorized. Transporting base64 bytes is not equivalent to AI understanding a document or image. |
 | Streaming logs, PTY/LSP/DAP and browser events | Bounded incremental output with explicit cursor/sequence, retention gaps, truncation and reconnection semantics; never imply dropped bytes can be replayed. |
+
+For Cargo feedback, use native `cargo metadata --format-version 1` with
+`run_program(parse_json=true)` when its complete stdout fits inline; a truncated
+result is not a resolved graph. Cargo compiler output from
+`cargo check --message-format=json` is a stream of records, not one JSON value.
+For larger runs retain native stdout/stderr in a worker-owned evidence location
+or use existing job-output continuation. Where `jq` is installed, select
+compiler-message records with
+`jq -c 'select(.reason == "compiler-message") | .message | del(.rendered)'`.
+This leaves structured severity, code, spans, children and suggestions intact
+while original rendered messages remain in the native stream. Check the Cargo
+exit code, build-finished record and completeness before interpreting success;
+the selector's exit status is not the build/test status. Native test/doctest
+results must be checked independently of compilation. See the repeatable
+[isolated Rust acceptance](TESTING.md#native-rust-performance-baseline).
 
 Keep existing worker/root authority, bounded resource admission, per-principal authorization, workspace confinement, object-version checks, audit/retention and separate generated-artifact lifecycle. Current inline/file/JPEG/trace budgets describe implemented reference slices, **not permanent size restrictions on authorized useful work**. Prefer configurable or capability-appropriate bounded windows, continuation, version/integrity checks and evidence-driven ceilings when larger practical transfers are justified; do not turn resource governance into denial of an otherwise authorized capability. Prefer extending existing data/file paths, not adding a universal parser, object store, public download endpoint, alternative file writer or speculative upload framework. The Issue #99 worker-side staged upload has a real binary-safe consumer with explicit whole-object/chunk integrity, bounded admission, atomic publication and partial-completion handling. This does not imply native client attachment handling.
 
