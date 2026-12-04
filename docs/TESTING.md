@@ -714,14 +714,35 @@ uses native Rustup's local toolchain link in the disposable worker HOME.
 It does not modify or download the selected installed toolchain. It creates
 the multi-crate fixture through versioned workspace operations, compares passive
 declarations with actual Cargo metadata and compiler identity, exercises bare
-Cargo commands, warm artifact freshness, an E0308 failure and versioned recovery,
+Cargo commands, native project semantic queries with cross-crate source versions,
+and a real build-script UID marker proving worker execution. Cold/warm Cargo
+checks use a separate fresh target from the analyzer. The proof also exercises
+warm artifact freshness, an E0308 failure and versioned recovery,
 alternate features, successful compiler warnings, an intentional failing test,
 then repaired native tests and doctests. Where jq is available, it
 demonstrates compact native compiler-message selection without losing
 structured spans, suggestions or severity; exact stdout/stderr remain in the
 fixture until cleanup. This is an optional source/candidate acceptance check,
-not installed Agent, full-context LSP, multiple-version, persistent-job or
+not installed Agent, full-graph consistency, multiple-version, persistent-job or
 cross-worktree performance proof.
+
+The optional real native project LSP tests use existing worker-owned Rustup and
+toolchain binaries (including rust-analyzer). On an unprivileged Linux worker
+with the standard runtime prerequisites:
+
+```bash
+AGENT_RUST_PROJECT_PROOF_RUSTUP=/absolute/worker/rustup \
+AGENT_RUST_PROJECT_PROOF_TOOLCHAIN=/absolute/worker/toolchain/directory \
+go test ./internal/executor ./internal/mcp -run 'TestCodeInspectRealRustProjectBatch|TestDirectMCPRustProjectAcceptance' -count=1 -v
+```
+
+The project fixture covers cross-crate navigation, selected feature types,
+trait implementation, generated source, proc macros, native diagnostics,
+source/target version conflicts, cancellation, session cleanup and actual
+authenticated MCP transport. Require the named PASS results, not SKIP;
+this is not proof of installed Stable behavior. The existing real passive
+Rust test independently verifies that project build scripts and wrapper
+configuration do not execute implicitly.
 
 For cross-worktree cache evaluation, add `--worktree-cache-only` to the native
 baseline command. It creates two disposable Git worktrees, compares independent

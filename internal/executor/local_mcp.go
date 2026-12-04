@@ -75,7 +75,6 @@ type localMCPState struct {
 	gate        chan struct{}    // one complete helper exchange at a time
 	initialized bool             // protected by entry.mu
 	uncertain   bool             // protected by entry.mu
-	stderrSeen  int64            // native bytes before broker retention/redaction, protected by entry.mu
 }
 
 // Reuse the authenticated Executor frame budget for small IPC headers and
@@ -289,31 +288,6 @@ func (s *Server) localMCPStatus(e *stdioSession) Response {
 	return Response{OK: true, Status: status, SessionID: e.id, Running: boolPtr(running), ExitCode: e.exitCode, LocalMCPIdentity: &identity}
 }
 
-// The helper's protocol stdout is a separate pipe. The ordinary broker event
-// ring holds only native stderr for this consumer. Copy the bounded snapshot
-// under its existing lock, then sanitize recognizable credential diagnostics.
-func localMCPDiagnostics(e *stdioSession) *ProgramStream {
-	e.mu.Lock()
-	seen := e.localMCP.stderrSeen
-	var raw bytes.Buffer
-	raw.Grow(e.bytes)
-	for _, event := range e.events {
-		if event.Stream == "stderr" {
-			raw.Write(event.Data)
-		}
-	}
-	e.mu.Unlock()
-	if seen == 0 {
-		return nil
-	}
-	text, clipped := secretoutput.BoundedDiagnosticText(raw.String(), maxStdioOutputBytes)
-	omitted := max(0, seen-int64(raw.Len())) + clipped
-	return &ProgramStream{
-		Output: text, OutputEncoding: "utf-8", BytesSeen: seen,
-		BytesReturned: int64(len(text)), Truncated: omitted > 0, OmittedBytes: omitted,
-	}
-}
-
 func (s *Server) localMCPAction(parent context.Context, req Request) (resp Response) {
 	if req.Root || req.Approval || req.PrincipalID == "" || req.PrincipalClass == "" || req.LocalMCP == nil {
 		return fileError("local_mcp_invalid_authority", "authorization", errors.New("local MCP requires an authenticated worker request and operation"))
@@ -368,7 +342,7 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 			return fileError("session_not_found", "state", err)
 		}
 		r := s.localMCPStatus(e)
-		r.Stderr = localMCPDiagnostics(e)
+		r.Stderr = sessionNativeDiagnostics(e)
 		return r
 	}
 	intent, _ := json.Marshal(spec)
@@ -431,7 +405,7 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 		if err != nil {
 			r := fileError("local_mcp_close_unverified", "state", err)
 			r.SessionID = e.id
-			r.Stderr = localMCPDiagnostics(e)
+			r.Stderr = sessionNativeDiagnostics(e)
 			return r
 		}
 		if attempted && !closeReply.OK {
@@ -439,11 +413,11 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 			closeReply.Running = boolPtr(false)
 			closeReply.SessionID = e.id
 			closeReply.OperatorHint = "Local helper stopped; downstream protocol close was not confirmed. This does not prove that an independently running server stopped."
-			closeReply.Stderr = localMCPDiagnostics(e)
+			closeReply.Stderr = sessionNativeDiagnostics(e)
 			return closeReply
 		}
 		r := Response{OK: true, SessionID: e.id, Status: "closed", Running: boolPtr(false)}
-		r.Stderr = localMCPDiagnostics(e)
+		r.Stderr = sessionNativeDiagnostics(e)
 		return r
 	}
 	if state.Status != "connected" && !(spec.Operation == "open" && state.Status == "connecting") {
@@ -451,7 +425,7 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 		state.Error = "session is disconnected or has an uncertain previous exchange; inspect downstream state, then close/reopen explicitly"
 		state.ErrorCode = "local_mcp_session_unavailable"
 		state.ErrorClass = "state"
-		state.Stderr = localMCPDiagnostics(e)
+		state.Stderr = sessionNativeDiagnostics(e)
 		return state
 	}
 	resp = s.localMCPExchange(ctx, e, localMCPWorkerRequest{Spec: spec})
@@ -475,9 +449,9 @@ func (s *Server) localMCPAction(parent context.Context, req Request) (resp Respo
 		} else {
 			resp.Running = boolPtr(false)
 		}
-		resp.Stderr = localMCPDiagnostics(e)
+		resp.Stderr = sessionNativeDiagnostics(e)
 	} else if !resp.OK {
-		resp.Stderr = localMCPDiagnostics(e)
+		resp.Stderr = sessionNativeDiagnostics(e)
 	}
 	return resp
 }

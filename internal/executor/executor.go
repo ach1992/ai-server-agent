@@ -294,6 +294,8 @@ func (s *Server) dispatch(req Request) Response {
 		return s.worktreeRemoveContext(context.Background(), req)
 	case "code_inspect":
 		return s.codeInspect(context.Background(), req)
+	case "code_project_inspect":
+		return s.codeProjectInspect(context.Background(), req)
 	case "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop":
 		return s.debugAction(context.Background(), req)
 	case "terminal_open", "terminal_read", "terminal_write", "terminal_interrupt", "terminal_resize", "terminal_close", "terminal_reconnect":

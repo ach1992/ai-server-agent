@@ -28,6 +28,7 @@ type Request struct {
 	Command            string               `json:"command,omitempty"`
 	Program            *ProgramSpec         `json:"program,omitempty"`
 	LocalMCP           *LocalMCPSpec        `json:"local_mcp,omitempty"`
+	ProjectCode        *ProjectCodeSpec     `json:"project_code,omitempty"`
 	ParseJSON          bool                 `json:"parse_json,omitempty"`
 	Root               bool                 `json:"root,omitempty"`
 	Approval           bool                 `json:"approval,omitempty"`

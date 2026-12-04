@@ -77,6 +77,27 @@ func TestDirectMCPGoSemanticClientAcceptance(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Fatalf("required Go toolchain is absent: %v", err)
 	}
+	runDirectMCPSemanticAcceptance(t, "", "")
+}
+
+func TestDirectMCPRustProjectAcceptance(t *testing.T) {
+	rustup, toolchain := os.Getenv("AGENT_RUST_PROJECT_PROOF_RUSTUP"), os.Getenv("AGENT_RUST_PROJECT_PROOF_TOOLCHAIN")
+	if testing.Short() || (rustup == "" && toolchain == "") {
+		t.Skip("requires opt-in native Rustup and installed toolchain")
+	}
+	if rustup == "" || toolchain == "" {
+		t.Fatal("incomplete native Rust acceptance inputs")
+	}
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		t.Skip("requires unprivileged Linux worker")
+	}
+	runDirectMCPSemanticAcceptance(t, rustup, toolchain)
+}
+
+// One isolated, real bearer SDK -> Agent -> Unix Executor -> worker fixture.
+// Both native Go and Rust acceptance share the actual process/lifecycle setup.
+func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
+	t.Helper()
 	current, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +113,29 @@ func TestDirectMCPGoSemanticClientAcceptance(t *testing.T) {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	rustAnalyzer := ""
+	if rustup != "" {
+		home := filepath.Join(cfg.StateDir, "worker-home")
+		bin := filepath.Join(home, ".cargo", "bin")
+		if err := os.MkdirAll(bin, 0700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("cp", rustup, filepath.Join(bin, "rustup"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("copy native proxy: %v %s", err, out)
+		}
+		for _, name := range []string{"cargo", "rustc", "rustdoc", "rust-analyzer"} {
+			if err := os.Symlink("rustup", filepath.Join(bin, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := exec.Command(filepath.Join(bin, "rustup"), "toolchain", "link", "asa-mcp-project", toolchain)
+		link.Env = []string{"HOME=" + home, "PATH=/usr/local/bin:/usr/bin:/bin:" + bin, "LANG=C.UTF-8", "RUSTUP_AUTO_INSTALL=0"}
+		if out, err := link.CombinedOutput(); err != nil {
+			t.Fatalf("link native toolchain: %v %s", err, out)
+		}
+		rustAnalyzer = filepath.Join(bin, "rust-analyzer")
 	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -177,6 +221,14 @@ func TestDirectMCPGoSemanticClientAcceptance(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, tool := range catalog.Tools {
+		if tool.Name == "code_project_inspect" {
+			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint ||
+				tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint ||
+				tool.Annotations.OpenWorldHint == nil || !*tool.Annotations.OpenWorldHint {
+				t.Fatal("executable project analysis must disclose worker effects")
+			}
+			continue
+		}
 		if strings.HasPrefix(tool.Name, "code_") {
 			seen[tool.Name] = true
 			if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint ||
@@ -220,6 +272,59 @@ func TestDirectMCPGoSemanticClientAcceptance(t *testing.T) {
 			t.Fatalf("%s unbounded fallback = %d bytes", name, len(text.Text))
 		}
 		return response, text.Text
+	}
+
+	if rustAnalyzer != "" {
+		source := "fn main(){ let _ = fixture_core::answer(); }\n"
+		for path, body := range map[string]string{
+			"Cargo.toml":          "[workspace]\nmembers=[\"core\",\"cli\"]\nresolver=\"3\"\n",
+			"rust-toolchain.toml": "[toolchain]\nchannel=\"asa-mcp-project\"\n",
+			"core/Cargo.toml":     "[package]\nname=\"fixture_core\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+			"core/src/lib.rs":     "pub fn answer()->u32{7}\n",
+			"core/build.rs":       "fn main(){std::fs::write(\"MCP-BUILD-RAN\",\"ok\").unwrap();}\n",
+			"cli/Cargo.toml":      "[package]\nname=\"fixture_cli\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nfixture_core={path=\"../core\"}\n",
+			"cli/src/main.rs":     source,
+		} {
+			file := filepath.Join(cfg.WorkspaceDir, path)
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stat, _ := call("workspace_stat", map[string]any{"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs"})
+		if !stat.OK || stat.FileVersion == "" {
+			t.Fatalf("native source stat: %+v", stat)
+		}
+		target, _ := call("workspace_stat", map[string]any{"workspace": cfg.WorkspaceDir, "path": "core/src/lib.rs"})
+		args := map[string]any{"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs", "file_version": stat.FileVersion,
+			"analyzer": rustAnalyzer, "queries": []map[string]any{
+				{"method": "definition", "character": strings.Index(source, "answer") + 1},
+				{"method": "hover", "character": strings.Index(source, "answer") + 1},
+			}}
+		result, fallback := call("code_project_inspect", args)
+		if !result.OK || result.FileVersion != stat.FileVersion || !strings.Contains(result.Output, "core/src/lib.rs") ||
+			!strings.Contains(result.Output, target.FileVersion) || !strings.Contains(result.Output, "u32") ||
+			!strings.Contains(result.Output, `"complete":true`) {
+			t.Fatalf("real native project MCP result: %+v", result)
+		}
+		if !strings.Contains(fallback, "core/src/lib.rs") {
+			t.Fatalf("native project text fallback lost: %s", fallback)
+		}
+		if marker, err := os.ReadFile(filepath.Join(cfg.WorkspaceDir, "core", "MCP-BUILD-RAN")); err != nil || string(marker) != "ok" {
+			t.Fatalf("worker build script not observed: %v %q", err, marker)
+		}
+		// Old source version must be rejected before dispatch of another native session.
+		if err := os.WriteFile(filepath.Join(cfg.WorkspaceDir, "cli/src/main.rs"), []byte(source+"// changed\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stale, _ := call("code_project_inspect", args)
+		if stale.OK || stale.ErrorCode != "file_changed" {
+			t.Fatalf("stale native source accepted: %+v", stale)
+		}
+		t.Logf("REAL_AUTHENTICATED_RUST_PROJECT_MCP_PASS duration=%dms", result.DurationMS)
+		return
 	}
 
 	// This realistic 53 KiB Go source exceeds the previous 32 KiB adapter

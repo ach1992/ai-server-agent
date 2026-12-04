@@ -568,30 +568,7 @@ func (s *Server) workerLSPInspection(ctx context.Context, req Request, profile l
 	wire := newLSPWire(s, req, id)
 	wire.staticConfiguration = profile.staticConfiguration
 	uri := fileURI(file)
-	root := fileURI(workspace)
-	textDocumentCapabilities := map[string]any{
-		"publishDiagnostics": map[string]any{"versionSupport": true},
-	}
-	if !profile.pushOnlyDiagnostics {
-		// VS Code HTML/CSS language services switch to pull-only when this
-		// client capability exists, but their current pull endpoint rejects
-		// requests. An explicitly push-only adapter must not advertise it.
-		textDocumentCapabilities["diagnostic"] = map[string]any{"dynamicRegistration": false}
-	}
-	initialized, err := wire.call(ctx, "initialize", map[string]any{
-		"processId": nil, "rootUri": root,
-		"initializationOptions": profile.initOptions,
-		"workspaceFolders":      []map[string]string{{"uri": root, "name": filepath.Base(workspace)}},
-		"capabilities": map[string]any{
-			"workspace":    map[string]any{"configuration": true},
-			"general":      map[string]any{"positionEncodings": []string{"utf-16"}},
-			"textDocument": textDocumentCapabilities,
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	serverCapabilities, err := parseLSPServerCapabilities(initialized)
+	serverCapabilities, err := initializeInspection(ctx, wire, profile, workspace)
 	if err != nil {
 		return nil, err
 	}
@@ -649,6 +626,57 @@ func (s *Server) workerLSPInspection(ctx context.Context, req Request, profile l
 			return nil, fmt.Errorf("lsp_initial_document_not_ready: %w", err)
 		}
 	}
+	return s.queryInspection(ctx, req, profile, wire, serverCapabilities, workspace, uri, method, line, character, nil)
+}
+
+func initializeInspection(ctx context.Context, wire *lspWire, profile lspInspectionProfile, workspace string) (lspServerCapabilities, error) {
+	root := fileURI(workspace)
+	textDocumentCapabilities := map[string]any{
+		"publishDiagnostics": map[string]any{"versionSupport": true},
+	}
+	if !profile.pushOnlyDiagnostics {
+		// VS Code HTML/CSS language services switch to pull-only when this
+		// client capability exists, but their current pull endpoint rejects
+		// requests. An explicitly push-only adapter must not advertise it.
+		textDocumentCapabilities["diagnostic"] = map[string]any{"dynamicRegistration": false}
+	}
+	capabilities := map[string]any{
+		"workspace":    map[string]any{"configuration": true},
+		"general":      map[string]any{"positionEncodings": []string{"utf-16"}},
+		"textDocument": textDocumentCapabilities,
+	}
+	if wire.projectMode {
+		capabilities["experimental"] = map[string]any{"serverStatusNotification": true}
+		capabilities["window"] = map[string]any{"workDoneProgress": true}
+	}
+	initialized, err := wire.call(ctx, "initialize", map[string]any{
+		"processId": nil, "rootUri": root,
+		"initializationOptions": profile.initOptions,
+		"workspaceFolders":      []map[string]string{{"uri": root, "name": filepath.Base(workspace)}},
+		"capabilities":          capabilities,
+	})
+	if err != nil {
+		return lspServerCapabilities{}, err
+	}
+	if wire.projectMode {
+		var info struct {
+			ServerInfo json.RawMessage `json:"serverInfo"`
+		}
+		if json.Unmarshal(initialized, &info) == nil {
+			wire.serverInfo = info.ServerInfo
+		}
+	}
+	serverCapabilities, err := parseLSPServerCapabilities(initialized)
+	if err != nil {
+		return lspServerCapabilities{}, err
+	}
+	return serverCapabilities, nil
+}
+
+// One normalized query and its target snapshots, shared by passive and explicit
+// project-execution consumers. The optional observed map binds a batch to every
+// version it has returned; it never grants filesystem or edit authority.
+func (s *Server) queryInspection(ctx context.Context, req Request, profile lspInspectionProfile, wire *lspWire, serverCapabilities lspServerCapabilities, workspace, uri, method string, line, character int, observed map[string]string) (json.RawMessage, error) {
 	doc := map[string]string{"uri": uri}
 	position := map[string]int{"line": line, "character": character}
 	query := func() (json.RawMessage, error) {
@@ -661,6 +689,9 @@ func (s *Server) workerLSPInspection(ctx context.Context, req Request, profile l
 			raw, queryErr = wire.call(ctx, "textDocument/references", map[string]any{"textDocument": doc, "position": position, "context": map[string]bool{"includeDeclaration": true}})
 		case "symbols":
 			raw, queryErr = wire.call(ctx, "textDocument/documentSymbol", map[string]any{"textDocument": doc})
+		case "hover", "implementation", "signature_help":
+			nativeMethod := map[string]string{"hover": "textDocument/hover", "implementation": "textDocument/implementation", "signature_help": "textDocument/signatureHelp"}[method]
+			raw, queryErr = wire.call(ctx, nativeMethod, map[string]any{"textDocument": doc, "position": position})
 		case "diagnostics":
 			if serverCapabilities.pullDiagnostics() && !profile.pushOnlyDiagnostics {
 				raw, queryErr = wire.call(ctx, "textDocument/diagnostic", map[string]any{"textDocument": doc})
@@ -724,10 +755,18 @@ func (s *Server) workerLSPInspection(ctx context.Context, req Request, profile l
 			return nil, fmt.Errorf("%w: target file snapshot not stable", errCodeTargetUnstable)
 		}
 		versions[target] = stat.FileVersion
-		if err := wire.notify("textDocument/didOpen", map[string]any{
-			"textDocument": map[string]any{"uri": fileURI(filepath.Join(workspace, target)), "languageId": profile.languageForPath(target), "version": 1, "text": read.Output},
-		}); err != nil {
-			return nil, err
+		targetURI := fileURI(filepath.Join(workspace, target))
+		if observed != nil {
+			if previous, exists := observed[target]; exists && previous != stat.FileVersion {
+				return nil, fmt.Errorf("%w: target changed between project queries", errCodeTargetUnstable)
+			}
+		}
+		if _, opened := wire.opened[targetURI]; !opened {
+			if err := wire.notify("textDocument/didOpen", map[string]any{
+				"textDocument": map[string]any{"uri": targetURI, "languageId": profile.languageForPath(target), "version": 1, "text": read.Output},
+			}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if haveCrossFileTarget {
@@ -757,6 +796,11 @@ func (s *Server) workerLSPInspection(ctx context.Context, req Request, profile l
 		stable := s.workerWorkspaceFile(ctx, targetReq)
 		if !stable.OK || stable.FileVersion != versions[target] {
 			return nil, fmt.Errorf("%w: target file changed during semantic resolution", errCodeTargetUnstable)
+		}
+	}
+	if observed != nil {
+		for target, version := range versions {
+			observed[target] = version
 		}
 	}
 	return bindCodeLocationVersions(first, versions)

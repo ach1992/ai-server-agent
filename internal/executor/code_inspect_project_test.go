@@ -1,0 +1,241 @@
+package executor
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestProjectCodeRequiresExplicitWorkerAndValidQueries(t *testing.T) {
+	req := Request{PrincipalID: "p", PrincipalClass: "direct", Workspace: "/workspace", FileVersion: "v1:fixture"}
+	spec := &ProjectCodeSpec{Queries: []ProjectCodeQuery{{Method: "hover"}}}
+	if err := validateProjectCode(spec, req); err != nil {
+		t.Fatal(err)
+	}
+	for _, mutate := range []func(*Request){
+		func(r *Request) { r.Root = true },
+		func(r *Request) { r.Approval = true },
+		func(r *Request) { r.PrincipalID = "" },
+		func(r *Request) { r.PrincipalClass = "" },
+		func(r *Request) { r.FileVersion = "" },
+		func(r *Request) { r.Workspace = "" },
+	} {
+		invalid := req
+		mutate(&invalid)
+		if err := validateProjectCode(spec, invalid); err == nil {
+			t.Fatalf("invalid authority accepted: %+v", invalid)
+		}
+	}
+	for _, invalid := range []ProjectCodeSpec{
+		{},
+		{Queries: []ProjectCodeQuery{{Method: "execute_command"}}},
+		{Queries: []ProjectCodeQuery{{Method: "hover", Line: -1}}},
+		{Queries: spec.Queries, AllFeatures: true, Features: []string{"feature"}},
+	} {
+		if err := validateProjectCode(&invalid, req); err == nil {
+			t.Fatalf("invalid query accepted: %+v", invalid)
+		}
+	}
+	profile := projectRustProfile(ProjectCodeSpec{Features: []string{"fast"}, NoDefaultFeatures: true, Target: "native-target"}, "/workspace/Cargo.toml")
+	raw, _ := json.Marshal(profile.initOptions)
+	for _, want := range []string{`"linkedProjects":["/workspace/Cargo.toml"]`, `"buildScripts":{"enable":true}`, `"procMacro":{"enable":true}`, `"features":["fast"]`, `"noDefaultFeatures":true`, `"target":"native-target"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("missing %s: %s", want, raw)
+		}
+	}
+	passive := rustLSPProfile("/workspace/src/lib.rs", "/analyzer", "/rustc", "/sysroot")
+	p, _ := json.Marshal(passive.initOptions)
+	if !strings.Contains(string(p), `"buildScripts":{"enable":false}`) || !strings.Contains(string(p), `"procMacro":{"enable":false}`) {
+		t.Fatalf("passive profile widened: %s", p)
+	}
+}
+
+// Opt-in real native analyzer. The test creates private disposable Rustup
+// links and local multi-crate source; never downloads or mutates the selected
+// installed compiler/toolchain. All analyzer actions use the production
+// worker session broker and safe versioned workspace reader.
+func TestCodeInspectRealRustProjectBatch(t *testing.T) {
+	installedRustup := os.Getenv("AGENT_RUST_PROJECT_PROOF_RUSTUP")
+	toolchain := os.Getenv("AGENT_RUST_PROJECT_PROOF_TOOLCHAIN")
+	if installedRustup == "" && toolchain == "" {
+		t.Skip("requires installed worker Rustup and native toolchain directory")
+	}
+	if installedRustup == "" || toolchain == "" {
+		t.Fatal("incomplete native proof inputs")
+	}
+	requireWorkerLandlockV2(t)
+	s, req, workspace := testStdioBroker(t)
+	s.runs = newRunLimiterWith(2, 1)
+	home := filepath.Join(s.cfg.StateDir, "worker-home")
+	bin := filepath.Join(home, ".cargo", "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Copy exact proxy basename so Rustup and its aliases retain argv[0].
+	copyProxy := exec.Command("cp", installedRustup, filepath.Join(bin, "rustup"))
+	if out, err := copyProxy.CombinedOutput(); err != nil {
+		t.Fatalf("copy fixture proxy: %v %s", err, out)
+	}
+	for _, name := range []string{"cargo", "rustc", "rustdoc", "rust-analyzer"} {
+		if err := os.Symlink("rustup", filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := commandEnv(home, executionPath(home, false))
+	link := exec.Command(filepath.Join(bin, "rustup"), "toolchain", "link", "asa-project-fixture", toolchain)
+	link.Env = env
+	if out, err := link.CombinedOutput(); err != nil {
+		t.Fatalf("link fixture native toolchain: %v %s", err, out)
+	}
+	helper := os.Getenv("AGENT_RUST_PROJECT_PROOF_HELPER")
+	if helper == "" {
+		goBin, err := exec.LookPath("go")
+		if err != nil {
+			t.Fatal(err)
+		}
+		helper = filepath.Join(t.TempDir(), "asa-project-helper")
+		build := exec.Command(goBin, "build", "-o", helper, "./cmd/ai-server-agent")
+		build.Dir = filepath.Join("..", "..")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("helper: %v %s", err, out)
+		}
+	}
+	s.workspaceHelperBinary = helper
+	source := "fn main() { let value = fixture_core::answer(); let _: u32 = value; let _ = fixture_core::from_macro(); let _ = fixture_core::GENERATED; let _: &dyn fixture_core::Answer = &fixture_core::Value; }\n"
+	files := map[string]string{
+		"Cargo.toml":          "[workspace]\nmembers=[\"core\",\"cli\",\"derive\"]\nresolver=\"3\"\n",
+		"rust-toolchain.toml": "[toolchain]\nchannel=\"asa-project-fixture\"\n",
+		"core/Cargo.toml":     "[package]\nname=\"fixture_core\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[features]\ndefault=[\"enabled\"]\nenabled=[]\n[dependencies]\nfixture_macro={path=\"../derive\"}\n",
+		"core/build.rs":       "fn main() { let out = std::env::var(\"OUT_DIR\").unwrap(); std::fs::write(std::path::Path::new(&out).join(\"generated.rs\"), \"pub const GENERATED: u32 = 7;\").unwrap(); std::fs::write(\"BUILD-SCRIPT-RAN\", \"worker\").unwrap(); }\n",
+		"core/src/lib.rs":     "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n#[cfg(feature=\"enabled\")]\npub fn answer() -> u32 { GENERATED }\n#[cfg(not(feature=\"enabled\"))]\npub fn answer() -> u64 { 9 }\nfixture_macro::declare!();\npub trait Answer { fn value(&self)->u32; }\npub struct Value;\nimpl Answer for Value { fn value(&self)->u32{7} }\n",
+		"derive/Cargo.toml":   "[package]\nname=\"fixture_macro\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\nproc-macro=true\n",
+		"derive/src/lib.rs":   "use proc_macro::TokenStream;\n#[proc_macro]\npub fn declare(_:TokenStream)->TokenStream { \"pub fn from_macro()->u32 { 8 }\".parse().unwrap() }\n",
+		"cli/Cargo.toml":      "[package]\nname=\"fixture_cli\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nfixture_core={path=\"../core\",default-features=false}\n[features]\ndefault=[\"fixture_core/enabled\"]\n",
+		"cli/src/main.rs":     source,
+	}
+	for name, body := range files {
+		path := filepath.Join(workspace, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stat := func(path string) string {
+		t.Helper()
+		r := s.workerWorkspaceFile(context.Background(), Request{Action: "workspace_stat", Workspace: workspace, Path: path})
+		if !r.OK || r.FileVersion == "" {
+			t.Fatalf("stat %s: %+v", path, r)
+		}
+		return r.FileVersion
+	}
+	req.Path, req.FileVersion = "cli/src/main.rs", stat("cli/src/main.rs")
+	pos := strings.Index(source, "answer")
+	req.ProjectCode = &ProjectCodeSpec{Analyzer: filepath.Join(bin, "rust-analyzer"), Queries: []ProjectCodeQuery{
+		{Method: "definition", Character: pos + 1}, {Method: "hover", Character: pos + 1}, {Method: "symbols"},
+		{Method: "references", Character: pos + 1}, {Method: "signature_help", Character: pos + 7},
+		{Method: "hover", Character: strings.Index(source, "from_macro") + 1},
+		{Method: "hover", Character: strings.Index(source, "GENERATED") + 1},
+		{Method: "implementation", Character: strings.Index(source, "Answer") + 1},
+	}}
+	req.TimeoutMS = 90000
+	call := func() projectCodeReport {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+		defer cancel()
+		resp := s.codeProjectInspect(ctx, req)
+		if !resp.OK {
+			t.Fatalf("native project analysis failed: %+v", resp)
+		}
+		var report projectCodeReport
+		if err := json.Unmarshal([]byte(resp.Output), &report); err != nil {
+			t.Fatal(err)
+		}
+		if !report.Complete || report.GraphStatus != "native_ready" || len(report.Results) != len(req.ProjectCode.Queries) {
+			t.Fatalf("incomplete native report: %s", resp.Output)
+		}
+		t.Logf("native batch total=%dms init=%dms: %s", resp.DurationMS, report.InitializationMS, resp.Output)
+		s.sessions.mu.Lock()
+		active := len(s.sessions.sessions)
+		s.sessions.mu.Unlock()
+		if active != 0 {
+			t.Fatalf("project broker leak: %d", active)
+		}
+		return report
+	}
+	report := call()
+	def := string(report.Results[0].Result)
+	if !strings.Contains(def, "core/src/lib.rs") || !strings.Contains(def, stat("core/src/lib.rs")) {
+		t.Fatalf("cross-crate definition not proven: %s", def)
+	}
+	if !strings.Contains(string(report.Results[1].Result), "u32") {
+		t.Fatalf("default feature type not resolved: %s", report.Results[1].Result)
+	}
+	if len(report.Results) < 7 || !strings.Contains(string(report.Results[5].Result), "from_macro") || !strings.Contains(string(report.Results[5].Result), "u32") {
+		t.Fatalf("native proc-macro result unresolved: %+v", report.Results)
+	}
+	if !strings.Contains(string(report.Results[6].Result), "GENERATED") || !strings.Contains(string(report.Results[6].Result), "u32") {
+		t.Fatalf("generated Rust result unresolved: %s", report.Results[6].Result)
+	}
+	if len(report.Results) != 8 || !strings.Contains(string(report.Results[7].Result), "core/src/lib.rs") ||
+		!strings.Contains(string(report.Results[7].Result), stat("core/src/lib.rs")) {
+		t.Fatalf("native implementation navigation not proven: %+v", report.Results)
+	}
+	if b, err := os.ReadFile(filepath.Join(workspace, "core", "BUILD-SCRIPT-RAN")); err != nil || string(b) != "worker" {
+		t.Fatalf("authorized project build script missing: %v %q", err, b)
+	}
+	req.ProjectCode.NoDefaultFeatures = true
+	report = call()
+	if !strings.Contains(string(report.Results[1].Result), "u64") {
+		t.Fatalf("alternate feature graph not resolved: %s", report.Results[1].Result)
+	}
+	// A native project session must not be started for an obsolete version.
+	if err := os.WriteFile(filepath.Join(workspace, req.Path), []byte(source+"// edit\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if stale := s.codeProjectInspect(context.Background(), req); stale.OK || stale.ErrorCode != "file_changed" {
+		t.Fatalf("stale project source accepted: %+v", stale)
+	}
+	req.FileVersion = stat(req.Path)
+	req.ProjectCode.NoDefaultFeatures = false
+	req.ProjectCode.Queries = []ProjectCodeQuery{{Method: "definition", Character: pos + 1}}
+	s.codeTargetSnapshotHook = func() {
+		if err := os.WriteFile(filepath.Join(workspace, "core/src/lib.rs"), []byte(files["core/src/lib.rs"]+"// raced target\n"), 0600); err != nil {
+			panic(err)
+		}
+	}
+	changed := s.codeProjectInspect(context.Background(), req)
+	s.codeTargetSnapshotHook = nil
+	if changed.OK || !strings.Contains(changed.Output, "code_target_changed") {
+		t.Fatalf("raced project target was accepted or conflict lost: %+v", changed)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, req.Path), []byte("fn broken( {\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req.FileVersion = stat(req.Path)
+	req.ProjectCode.Queries = []ProjectCodeQuery{{Method: "diagnostics"}}
+	report = call()
+	if !strings.Contains(string(report.Results[0].Result), "syntax-error") {
+		t.Fatalf("native syntax diagnostic missing: %s", report.Results[0].Result)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled := s.codeProjectInspect(ctx, req)
+	if canceled.OK {
+		t.Fatal("canceled batch reported success")
+	}
+	s.sessions.mu.Lock()
+	active := len(s.sessions.sessions)
+	s.sessions.mu.Unlock()
+	if active != 0 {
+		t.Fatalf("canceled project session leak: %d", active)
+	}
+	fmt.Println("REAL_RUST_PROJECT_BATCH_PASS")
+}

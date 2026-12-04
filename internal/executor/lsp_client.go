@@ -41,6 +41,9 @@ type lspWire struct {
 	published               map[string]json.RawMessage
 	staticConfiguration     map[string]any // fixed adapter-owned values, never project data
 	initialSyntheticVersion map[string]int // only Rust in-memory diagnostic replay; reject old reports
+	projectMode             bool
+	rustStatus              *rustProjectStatus
+	serverInfo              json.RawMessage
 }
 
 func newLSPWire(server *Server, owner Request, sessionID string) *lspWire {
@@ -143,6 +146,13 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 			if err := w.recordDiagnostics(packet); err != nil {
 				return lspPacket{}, false, err
 			}
+		}
+		if w.projectMode && packet.Method == "experimental/serverStatus" && len(packet.ID) == 0 {
+			var status rustProjectStatus
+			if err := json.Unmarshal(packet.Params, &status); err != nil {
+				return lspPacket{}, false, errors.New("rust_project_invalid_status")
+			}
+			w.rustStatus = &status
 		}
 		return packet, true, nil
 	}
@@ -371,6 +381,9 @@ type lspServerCapabilities struct {
 	DefinitionProvider     json.RawMessage `json:"definitionProvider"`
 	ReferencesProvider     json.RawMessage `json:"referencesProvider"`
 	DocumentSymbolProvider json.RawMessage `json:"documentSymbolProvider"`
+	HoverProvider          json.RawMessage `json:"hoverProvider"`
+	ImplementationProvider json.RawMessage `json:"implementationProvider"`
+	SignatureHelpProvider  json.RawMessage `json:"signatureHelpProvider"`
 }
 
 func lspProviderEnabled(provider json.RawMessage) bool {
@@ -391,6 +404,12 @@ func (c lspServerCapabilities) supports(method string) bool {
 		return lspProviderEnabled(c.ReferencesProvider)
 	case "symbols":
 		return lspProviderEnabled(c.DocumentSymbolProvider)
+	case "hover":
+		return lspProviderEnabled(c.HoverProvider)
+	case "implementation":
+		return lspProviderEnabled(c.ImplementationProvider)
+	case "signature_help":
+		return lspProviderEnabled(c.SignatureHelpProvider)
 	case "diagnostics":
 		return true // push-only servers do not declare diagnosticProvider.
 	default:
@@ -411,6 +430,7 @@ func parseLSPServerCapabilities(raw json.RawMessage) (lspServerCapabilities, err
 	for _, provider := range []json.RawMessage{
 		reply.Capabilities.DiagnosticProvider, reply.Capabilities.DefinitionProvider,
 		reply.Capabilities.ReferencesProvider, reply.Capabilities.DocumentSymbolProvider,
+		reply.Capabilities.HoverProvider, reply.Capabilities.ImplementationProvider, reply.Capabilities.SignatureHelpProvider,
 	} {
 		if !lspProviderValid(provider) {
 			return lspServerCapabilities{}, errors.New("lsp_invalid_capability_provider")

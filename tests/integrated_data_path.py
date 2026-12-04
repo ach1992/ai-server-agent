@@ -266,7 +266,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
                 evidence.append(exercise(
                     call, workspace, worker_home,
                     Path(worker.pw_dir) / ".cargo" / "bin" / "rustup",
-                    rust_native_toolchain))
+                    rust_native_toolchain, worker.pw_uid))
 
             for size in (1024, 32768, 65536, 1048576, 2097152):
                 command = f"printf 'BEGIN'; head -c {size} /dev/zero | tr '\\000' x; printf 'END'"

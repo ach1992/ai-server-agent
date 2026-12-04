@@ -41,3 +41,28 @@ func (s *Server) registerCodeTools() {
 		})
 	}
 }
+
+// Separate annotation and operation: this is executable project analysis,
+// never an opt-out flag hidden in a read-only inspection tool.
+type ProjectCodeInput struct {
+	Workspace   string `json:"workspace" jsonschema:"Exact Cargo workspace directory containing Cargo.toml"`
+	Path        string `json:"path" jsonschema:"Workspace-relative Rust source path"`
+	FileVersion string `json:"file_version" jsonschema:"Exact version from workspace_stat or workspace_read"`
+	executor.ProjectCodeSpec
+}
+
+func (s *Server) registerProjectCodeTool() {
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
+		Name:        "code_project_inspect",
+		Description: "Analyze one versioned Rust source in its real Cargo project; batch native LSP queries in one aiworker session. Executes build scripts/proc macros; may write files or use network. Passive code_* never opt into this mode. Inspect partial results; Cargo owns build/test truth.",
+		Annotations: annotations(false, true, false, true),
+	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in ProjectCodeInput) (*mcpsdk.CallToolResult, executor.Response, error) {
+		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{
+			Action: "code_project_inspect", Workspace: in.Workspace, Path: in.Path, FileVersion: in.FileVersion, ProjectCode: &in.ProjectCodeSpec, TimeoutMS: s.commandTimeoutMS(),
+		})
+		if err != nil {
+			return executorTransportErrorResult(err)
+		}
+		return s.responseResult(resp)
+	})
+}

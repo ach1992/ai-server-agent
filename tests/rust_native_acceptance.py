@@ -16,7 +16,7 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
+def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, worker_uid):
     def invoke(name, arguments, success=True):
         result, wire, text = call(name, arguments)
         require(result.get("ok") is success,
@@ -29,6 +29,7 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
 
     project = workspace / "rust-project"
     evidence_dir = workspace / "rust-evidence"
+    native_target = project / "native-check-target"
     cargo_bin = worker_home / ".cargo" / "bin"
     alias = "asa-native-fixture"
 
@@ -49,6 +50,12 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
     program("mkdir", ["-p", str(evidence_dir), str(project),
                      *(str(project / Path(name).parent) for name in FILES)])
     sources = dict(FILES)
+    # Native build-script execution is authorized only by this explicit
+    # project fixture. Prove it actually runs with the selected worker UID.
+    sources["core/build.rs"] = sources["core/build.rs"].replace(
+        "fn main() {", """fn main() {
+    let uid = std::process::Command::new("id").arg("-u").output().unwrap();
+    std::fs::write("MCP-RUST-PROJECT-UID", uid.stdout).unwrap();""", 1)
     sources["rust-toolchain.toml"] = '[toolchain]\nchannel = "' + alias + '"\n'
     result, _, _ = invoke("workspace_apply_edits", {
         "workspace": str(project),
@@ -92,9 +99,38 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
             {p["edition"] for p in graph["packages"]} == {"2021", "2024"},
             "native metadata lost workspace members/editions")
 
+    source_path = "cli/src/main.rs"
+    stat, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": source_path})
+    target_stat, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": "core/src/lib.rs"})
+    column = sources[source_path].index("calculate") + 1
+    marker_stat, _, _ = call("workspace_stat", {
+        "workspace": str(project), "path": "core/MCP-RUST-PROJECT-UID"})
+    require(not marker_stat.get("ok"), "build script ran before explicit project inspection")
+    semantic, semantic_wire, _ = invoke("code_project_inspect", {
+        "workspace": str(project), "path": source_path, "file_version": stat["file_version"],
+        "queries": [{"method": "definition", "character": column},
+                    {"method": "hover", "character": column},
+                    {"method": "signature_help", "character": column + len("calculate")}]})
+    semantic_report = json.loads(semantic["output"])
+    require(semantic_report["complete"] and semantic_report["graph_status"] == "native_ready",
+            "real project-aware graph not ready")
+    require(any(location.get("uri") == "core/src/lib.rs" and
+                location.get("file_version") == target_stat["file_version"]
+                for location in semantic_report["results"][0]["result"]),
+            "cross-crate definition did not preserve exact target version")
+    require("u32" in json.dumps(semantic_report["results"][1]["result"]),
+            "actual project hover type missing")
+    uid_marker, _, _ = invoke("workspace_read", {
+        "workspace": str(project), "path": "core/MCP-RUST-PROJECT-UID"})
+    require(uid_marker["output"].strip() == str(worker_uid),
+            "native project execution did not retain worker UID")
+
+    # The semantic session may already have populated Cargo default target/.
+    # Keep the native cold/warm measurements on a fresh independent target.
     def cargo_check(success=True):
         result, wire, text = program(
-            "cargo", ["check", "--workspace", "--locked", "--offline", "--message-format=json"],
+            "cargo", ["check", "--workspace", "--locked", "--offline", "--message-format=json",
+                      "--target-dir", str(native_target)],
             cwd=project, success=success)
         require(result.get("output_encoding") == "utf-8" and not result.get("truncated"),
                 "fixture stdout incomplete")
@@ -103,7 +139,9 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
                 "Cargo build-finished disagrees with process result")
         return result, records, wire, text
 
-    cold, _, cold_wire, _ = cargo_check()
+    cold, cold_records, cold_wire, _ = cargo_check()
+    require(any(r.get("reason") == "compiler-artifact" and r.get("fresh") is False
+                for r in cold_records), "cold Cargo target was not fresh")
     warm, warm_records, warm_wire, _ = cargo_check()
     artifacts = [r for r in warm_records if r.get("reason") == "compiler-artifact"]
     require(artifacts and all(r.get("fresh") is True for r in artifacts),
@@ -134,7 +172,8 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
     # against the raw records. jq is optional and used only when installed.
     out = evidence_dir / "compiler.stdout"
     err = evidence_dir / "compiler.stderr"
-    command = ("cargo check --workspace --locked --offline --message-format=json >"
+    command = ("cargo check --workspace --locked --offline --message-format=json --target-dir "
+               + shlex.quote(str(native_target)) + " >"
                + shlex.quote(str(out)) + " 2>" + shlex.quote(str(err)))
     saved, _, _ = invoke("run_command", {"workspace": str(project), "command": command}, False)
     require(saved["exit_code"] == 101, "redirected Cargo failure lost exit status")
@@ -173,7 +212,8 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
                 (r["message"].get("code") or {}).get("code") == "unused_variables"
                 for r in warning_records), "successful build warning was lost")
     edit(original + '#[test]\nfn intentional_failure() { assert_eq!(1, 2); }\n')
-    bad_test, _, _ = program("cargo", ["test", "-p", "fixture_cli", "--locked", "--offline"],
+    bad_test, _, _ = program("cargo", ["test", "-p", "fixture_cli", "--locked", "--offline",
+                                           "--target-dir", str(native_target)],
                              cwd=project, success=False)
     require(bad_test["exit_code"] == 101 and
             "intentional_failure ... FAILED" in bad_test["output"] and
@@ -181,9 +221,10 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
             "native failing test was not distinguished from a successful build")
     edit(original)
     alt, _, _ = program("cargo", ["check", "-p", "fixture_cli", "--no-default-features",
-                                 "--locked", "--offline"], cwd=project)
+                                 "--locked", "--offline", "--target-dir", str(native_target)], cwd=project)
     require(alt["exit_code"] == 0, "alternative feature selection failed")
-    tested, _, _ = program("cargo", ["test", "--workspace", "--locked", "--offline"],
+    tested, _, _ = program("cargo", ["test", "--workspace", "--locked", "--offline",
+                                     "--target-dir", str(native_target)],
                            cwd=project)
     require("test cli_works ... ok" in tested["output"] and
             "test expected ... ok" in tested["output"] and
@@ -203,4 +244,9 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
             "repaired_check_ms": repaired["duration_ms"],
             "diagnostic_selection": selection_evidence,
             "alternate_features": "PASS", "warning_severity": "PASS",
+            "project_semantics": {"result": "PASS", "worker_uid": worker_uid,
+                                  "duration_ms": semantic["duration_ms"],
+                                  "native_initialization_ms": semantic_report["initialization_ms"],
+                                  "wire_bytes": semantic_wire,
+                                  "server_info": semantic_report["server_info"]},
             "native_failed_test_exit": bad_test["exit_code"], "test_and_doctest": "PASS"}
