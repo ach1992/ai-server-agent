@@ -339,6 +339,96 @@ exclude a detached cache server. Prefer native Cargo defaults absent measured
 benefit; never impose a global wrapper or shared target policy.
 
 
+### Rust project workflow and optional tools
+
+Use ordinary worker commands or structured execution in the actual worktree,
+not privileged commands or a separate Agent tool for each Cargo subcommand.
+Start from the repository's own toolchain, manifest, lockfile, Cargo config and
+validation policy. Check native selection and installed components with
+`rustup show active-toolchain`, `rustc -vV`, `cargo -V`,
+`rustup component list --installed` and `rustup target list --installed`
+in that context. Native [Rustup components](https://rust-lang.github.io/rustup/concepts/components.html)
+and [profiles](https://rust-lang.github.io/rustup/concepts/profiles.html)
+are the provisioning boundary. Add a missing compatible component or target
+to the explicitly selected toolchain only when the project needs it; retain
+other installed toolchains. A missing optional component is not a core Agent
+failure. Verify native linker and system-library prerequisites separately;
+a Rust standard library target alone is not proof of a usable cross-build.
+
+Typical project-owned feedback, with selected packages/features/targets and
+lockfile policy adjusted to the actual repository:
+
+```bash
+cargo fmt --all -- --check
+cargo check --message-format=json
+cargo clippy --all-targets
+cargo test
+cargo test --doc
+```
+
+Add `--locked` when the project owns a resolved lockfile, and `--offline`
+only when the needed graph is already available. Use `--all-features` only
+for a supported simultaneous feature set; otherwise exercise the real
+feature combinations separately. Strict lint levels belong to the project.
+Interpret native exits, compiler codes and source spans using the existing
+[structured feedback path](#ai-facing-bounded-data-delivery) and versioned
+workspace edits. For a web/backend workload, include real service startup,
+endpoint responses, relevant failure/recovery and verified process cleanup,
+not just a successful compilation. For systems and Foundation workloads,
+include native library/linking, public API and dependent-consumer checks as
+applicable. Preserve native test modes not covered by a selected runner.
+
+Choose optional tools by an evidenced consumer need, not a mandatory Agent
+installation bundle:
+
+- **Routine:** native Cargo, Rustfmt and Clippy where available; native
+  rust-analyzer for authorized project analysis, and compatible LLDB/DAP
+  for debugging when provisioned through the existing trusted adapter
+  contract. A matching toolchain-provided LLD is an optional project
+  linker choice; benchmark representative builds and native outputs before
+  changing project defaults. Keep ordinary shell and debugger escape hatches.
+- **When a project benefits:** [nextest](https://nexte.st/) for test scheduling
+  and feedback while retaining required native doctests and other unsupported
+  modes; [RustSec cargo-audit](https://rustsec.org/) for advisories, or
+  [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) when dependency,
+  license and source policy also needs enforcement. Avoid duplicated
+  equivalent advisory checks and distinguish advisory database freshness
+  from a successful scan. [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov)
+  for coverage, [cargo-hack](https://github.com/taiki-e/cargo-hack) for
+  appropriate feature combinations, cargo-expand for macro investigation,
+  and cargo-semver-checks for published library/API compatibility when those
+  capabilities are required. Coverage and semver checks do not replace
+  native behavior tests. These extensions are candidates, not an attestation
+  that they are installed, compatible or faster on a particular host.
+- **Demand-driven:** native Miri/sanitizer/fuzz, profiling, benchmarking,
+  async tracing, alternative linkers or cross/WASM tooling. Verify the
+  specific supported target, workload and toolchain; do not install a
+  complete tool suite in anticipation of future projects.
+
+Reuse compatible existing tools. For a missing extension, select a maintained
+native distribution compatible with the actual compiler/host and verify
+provenance and integrity; use a project-selected reproducible version and
+native install/update/removal (for example, a compatible versioned
+`cargo install --locked --version ... <crate>`). Verify the executable
+identity and representative command after any change; retain a known-good
+version or documented native recovery path. No Agent-wide PATH override,
+forced toolchain upgrade, new package manager or shared release profile.
+
+Keep artifact lifecycle distinct from toolchains and downloaded dependencies.
+Use explicit project/worktree targets and native metadata to identify the
+actual artifact location, not a guessed `target/` path. Inspect actual
+filesystem pressure and active build/analyzer/service consumers before any
+cleanup. For a known disposable target, preview native
+[`cargo clean`](https://doc.rust-lang.org/cargo/commands/cargo-clean.html)
+with `--dry-run` when supported by the selected Cargo, verify the exact
+path and ownership, then clean only with appropriate authorization and no
+active consumer. Do not silently delete shared registry/git downloads,
+installed toolchains or retained release artifacts. The existing
+[Go cache lifecycle](OPERATIONS.md#go-build-cache-lifecycle-optional-feature-since-stable-v0123-closed-219)
+does not manage Cargo caches; introduce a shared lifecycle adapter only for a
+demonstrated recurring need. No new automatic deletion or fixed Cargo capacity
+policy is introduced here.
+
 ### Managed external tooling
 
 When a first-class Agent capability needs an external tool such as tmux, gopls, Delve, ast-grep or Playwright:
