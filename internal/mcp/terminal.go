@@ -84,6 +84,11 @@ func (s *Server) registerTerminalTools() {
 				ReasonCode: "terminal_read_wait_unavailable", ErrorCode: "terminal_read_wait_unavailable",
 				ErrorClass: "compatibility", SessionID: input.SessionID, SessionEpoch: input.SessionEpoch})
 		}
+		// Old Executors do not return requested_cursor. The Agent knows
+		// the exact read input and can preserve it without inventing state.
+		if resp.OK && resp.RequestedCursor == nil && resp.SessionEpoch != "" && resp.SessionEpoch == input.SessionEpoch {
+			resp.RequestedCursor = &input.Cursor
+		}
 		return s.responseResult(resp)
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{

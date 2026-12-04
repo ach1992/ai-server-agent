@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/ach1992/ai-server-agent/internal/policy"
+	"github.com/ach1992/ai-server-agent/internal/systemexec"
 )
 
 // ProgramSpec is the shell-free execution contract shared by worker and root
@@ -140,11 +143,14 @@ func executionIntent(req Request) string {
 // Keep a canonical fingerprint of the complete request separate from the
 // human-approval heuristic: JSON escape/serialization is not command syntax.
 func (s *Server) executionPolicy(req Request, cwd string) policy.Decision {
-	if req.Program == nil {
-		return s.guard.Evaluate(req.Command, req.Root)
-	}
 	home := filepath.Join(s.cfg.StateDir, "worker-home")
-	path, err := programPath(req.Program.Executable, cwd, executionPath(home, req.Root))
+	pathEnv := executionPath(home, req.Root)
+	if req.Program == nil {
+		return s.guard.EvaluateShell(req.Command, req.Root, func(name string) bool {
+			return knownSystemGrep(name, cwd, pathEnv)
+		})
+	}
+	path, err := programPath(req.Program.Executable, cwd, pathEnv)
 	if err != nil {
 		path = req.Program.Executable
 	}
@@ -158,7 +164,38 @@ func (s *Server) executionPolicy(req Request, cwd string) policy.Decision {
 		// same root-risk heuristic; never log the plaintext.
 		input, _ = io.ReadAll(reader)
 	}
-	return s.guard.EvaluateProgram(path, req.Program.Args, string(input), true)
+	return s.guard.EvaluateProgramWithGrepIdentity(path, req.Program.Args, string(input), true,
+		err == nil && knownSystemGrep(path, cwd, pathEnv))
+}
+
+// The fixed-string exception is deliberately limited to the distribution
+// grep entrypoint, selected by the real execution PATH. /bin can be the
+// standard usrmerge alias, but a local wrapper or another symlink target
+// does not inherit those argument semantics. Root-admin replacement remains
+// outside the advisory guard's threat model, as for other trusted OS tools.
+func knownSystemGrep(name, cwd, pathEnv string) bool {
+	path, err := programPath(name, cwd, pathEnv)
+	if err != nil || (path != "/usr/bin/grep" && path != "/bin/grep") {
+		return false
+	}
+	if systemexec.Trusted(path) {
+		return true
+	}
+	if path != "/bin/grep" || !systemexec.Trusted("/usr/bin/grep") {
+		return false
+	}
+	// Accept only the conventional root-owned usrmerge directory alias,
+	// not an arbitrary chain of symlinks ending at a familiar spelling.
+	info, err := os.Lstat("/bin")
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != 0 {
+		return false
+	}
+	target, err := os.Readlink("/bin")
+	return err == nil && (target == "usr/bin" || target == "/usr/bin")
 }
 
 func executionInputError(req Request) *Response {

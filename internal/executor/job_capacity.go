@@ -56,7 +56,11 @@ type activeKindCounts struct{ tasks, services int }
 // The active unit *alone* cannot attest whether its job is a task or service.
 // The protected record is authoritative; missing/corrupt records fail closed.
 func activeAgentJobKindCounts(jobsDir string) (activeKindCounts, error) {
-	ids, err := activeAgentUnitIDs()
+	return activeAgentJobKindCountsContext(context.Background(), jobsDir)
+}
+
+func activeAgentJobKindCountsContext(ctx context.Context, jobsDir string) (activeKindCounts, error) {
+	ids, err := activeAgentUnitIDsContext(ctx)
 	if err != nil {
 		return activeKindCounts{}, err
 	}
@@ -77,6 +81,9 @@ func activeAgentJobKindCounts(jobsDir string) (activeKindCounts, error) {
 	}
 	claims := make(map[string]jobClaim, len(files))
 	for _, entry := range files {
+		if err := ctx.Err(); err != nil {
+			return counts, err
+		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}

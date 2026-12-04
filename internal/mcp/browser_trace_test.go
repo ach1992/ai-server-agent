@@ -134,10 +134,10 @@ func TestBrowserSessionTraceDirectMCPWindowAndVersion(t *testing.T) {
 			t.Fatalf("metadata-only record disclosed raw ZIP or omitted digest: %s", js)
 		}
 		if i == 1 && (!strings.Contains(printed.Text, base64.StdEncoding.EncodeToString(raw)) ||
-			!strings.Contains(printed.Text, version) || !strings.Contains(printed.Text, `"eof": true`)) {
+			!strings.Contains(printed.Text, version) || !strings.Contains(printed.Text, `"eof":true`)) {
 			t.Fatalf("model-visible binary window missing data/version/EOF: %s", printed.Text)
 		}
-		if i == 2 && (!strings.Contains(printed.Text, `"status": "discarded"`) ||
+		if i == 2 && (!strings.Contains(printed.Text, `"status":"discarded"`) ||
 			strings.Contains(printed.Text, base64.StdEncoding.EncodeToString(raw))) {
 			t.Fatalf("discard response exposed bytes or hid status: %s", printed.Text)
 		}

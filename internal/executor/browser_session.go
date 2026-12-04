@@ -389,7 +389,6 @@ type browserStdioState struct {
 const (
 	browserSessionMaxScript       = 110 << 10
 	browserSessionMaxFrame        = 18 << 10
-	browserSessionMaxCalls        = 128
 	managedBrowserScriptBytes     = 64 << 10
 	managedBrowserScriptWireBytes = 6*managedBrowserScriptBytes + 512 // worst-case JSON escape + envelope
 )

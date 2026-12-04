@@ -759,9 +759,21 @@ func runDirectMCPTransferAcceptance(t *testing.T, installedBinary string) {
 					t.Fatalf("unusable egress offset %d: %+v", offset, window)
 				}
 				if window.BytesReturned >= 64<<10 {
-					summary := result.Content[0].(*mcpsdk.TextContent).Text
-					if !strings.Contains(summary, "structuredContent") || !strings.Contains(summary, "next_offset=") || strings.Contains(summary, window.Output) {
-						t.Fatalf("large raw-byte range leaked into text fallback or lacked continuation")
+					body := result.Content[0].(*mcpsdk.TextContent).Text
+					var prefix executor.Response
+					if err := json.Unmarshal([]byte(body), &prefix); err != nil || len(body) > cfg.EffectiveRuntime().TextFallbackBytes ||
+						prefix.NextOffset == nil || *prefix.NextOffset <= offset || *prefix.NextOffset >= *window.NextOffset ||
+						prefix.FileVersion != window.FileVersion || !strings.Contains(body, `"text_projection":"byte_prefix"`) {
+						t.Fatalf("large raw-byte window lost usable text prefix: %v", err)
+					}
+					var prefixBytes []byte
+					if prefix.OutputEncoding == "base64" {
+						prefixBytes, err = base64.StdEncoding.DecodeString(prefix.Output)
+					} else {
+						prefixBytes = []byte(prefix.Output)
+					}
+					if err != nil || !bytes.Equal(prefixBytes, raw[offset:*prefix.NextOffset]) {
+						t.Fatal("text projection bytes do not match exact staged object")
 					}
 				}
 				var payload []byte

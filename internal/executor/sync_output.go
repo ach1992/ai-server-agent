@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -43,26 +45,33 @@ func (b *syncOutputBudget) take(n int64) error {
 }
 
 type syncOutputCapture struct {
-	mu         sync.Mutex
-	server     *Server
-	budget     *syncOutputBudget
-	forceSpool bool
-	preview    *boundedOutputCollector
-	buffer     []byte
-	file       *os.File
-	marker     *os.File
-	markerPath string
-	statusPath string
-	jobID      string
-	seen       int64
-	max        int64
-	failure    error
+	mu                 sync.Mutex
+	server             *Server
+	budget             *syncOutputBudget
+	forceSpool         bool
+	artifact           bool // retained non-process report, not command exit evidence
+	ctx                context.Context
+	artifactRecordPath string
+	preview            *boundedOutputCollector
+	buffer             []byte
+	file               *os.File
+	marker             *os.File
+	markerPath         string
+	statusPath         string
+	jobID              string
+	seen               int64
+	max                int64
+	failure            error
+}
+
+func (s *Server) syncOutputSpoolBytes() int64 {
+	return int64(s.cfg.EffectiveRuntime().SyncOutputSpoolMiB) << 20
 }
 
 func newSyncOutputCapture(s *Server) *syncOutputCapture {
 	return &syncOutputCapture{
 		server: s, preview: newBoundedOutputCollector(maxSyncOutputBytes),
-		max: int64(s.cfg.EffectiveRuntime().SyncOutputSpoolMiB) << 20,
+		max: s.syncOutputSpoolBytes(),
 	}
 }
 
@@ -70,6 +79,10 @@ func (w *syncOutputCapture) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.failure != nil {
+		return 0, w.failure
+	}
+	if w.ctx != nil && w.ctx.Err() != nil {
+		w.failure = w.ctx.Err()
 		return 0, w.failure
 	}
 	if int64(len(p)) > w.max-w.seen {
@@ -95,7 +108,9 @@ func (w *syncOutputCapture) Write(p []byte) (int, error) {
 		return 0, w.failure
 	}
 	w.seen += int64(len(p))
-	_, _ = w.preview.Write(p)
+	if !w.artifact {
+		_, _ = w.preview.Write(p)
+	}
 	return len(p), nil
 }
 
@@ -115,19 +130,57 @@ func writeComplete(f *os.File, p []byte) error {
 // An actual fallocate reservation consumes available filesystem blocks; the
 // next concurrent admission sees the reduced free capacity. Thus the audit
 // and persistent-Job reserve cannot be double-booked by concurrent spools.
+func (s *Server) lockSyncSpool(ctx context.Context) error {
+	if ctx.Done() == nil {
+		s.syncSpoolMu.Lock()
+		return nil
+	}
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.syncSpoolMu.TryLock() {
+			if err := ctx.Err(); err != nil {
+				s.syncSpoolMu.Unlock()
+				return err
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
 func (w *syncOutputCapture) spill() error {
+	ctx := w.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	jobsDir, claimsDir, err := w.server.ensureJobState()
 	if err != nil {
 		return err
 	}
 	if w.server.jobsMu.TryLock() {
-		_ = w.server.cleanupCompletedJobArtifacts(jobsDir, claimsDir)
+		_ = w.server.cleanupCompletedJobArtifactsContext(ctx, jobsDir, claimsDir)
 		w.server.jobsMu.Unlock()
 	}
-	w.server.syncSpoolMu.Lock()
+	if err := w.server.lockSyncSpool(ctx); err != nil {
+		return err
+	}
 	defer w.server.syncSpoolMu.Unlock()
 
-	reserve := jobAuditSafetyReserveAtStartup(w.server.cfg) + w.max
+	reserve := jobAuditSafetyReserveAtStartupContext(ctx, w.server.cfg) + w.max
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	checkReserve := jobStateHasReserve
 	if w.server.syncSpoolReserveCheckTestHook != nil {
 		checkReserve = w.server.syncSpoolReserveCheckTestHook
@@ -139,6 +192,9 @@ func (w *syncOutputCapture) spill() error {
 	}
 
 	for n := 0; n < 3; n++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		nonce, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 		if err != nil {
 			return err
@@ -197,6 +253,9 @@ func (w *syncOutputCapture) spill() error {
 		if err := unix.Fallocate(int(f.Fd()), 0, 0, w.max); err != nil {
 			return fail(fmt.Errorf("reserve %d bytes of transcript space: %w", w.max, err))
 		}
+		if err := ctx.Err(); err != nil {
+			return fail(err)
+		}
 		if err := writeComplete(f, w.buffer); err != nil {
 			return fail(err)
 		}
@@ -225,6 +284,9 @@ func (w *syncOutputCapture) abortSyncSpool(cause error) error {
 		cause = errors.Join(cause, w.file.Close())
 		w.file = nil
 	}
+	if w.artifactRecordPath != "" {
+		cause = errors.Join(cause, removeIfExists(w.artifactRecordPath))
+	}
 	if w.statusPath != "" {
 		cause = errors.Join(cause, removeIfExists(w.statusPath))
 		cause = errors.Join(cause, removeIfExists(strings.TrimSuffix(w.statusPath, ".status")+".log"))
@@ -240,13 +302,16 @@ func (w *syncOutputCapture) abortSyncSpool(cause error) error {
 }
 
 // Finish is called after the process has exited or has been stopped. Only
-// after truncate/fsync/close and a durable numeric status may it advertise
-// the existing job_output recovery ID.
+// after truncate/fsync/close and durable terminal evidence (real exit code
+// or non-process artifact record) may it advertise the job_output recovery ID.
 func (w *syncOutputCapture) Finish(resp *Response, maxTextFallbackBytes int) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.failure == nil && w.ctx != nil {
+		w.failure = w.ctx.Err()
+	}
 	if w.file == nil && w.failure == nil && len(w.buffer) > 0 {
-		wire, err := json.MarshalIndent(resp, "", "  ")
+		wire, err := json.Marshal(resp)
 		if err != nil {
 			w.failure = err
 		} else if w.forceSpool || len(wire)+2048 > maxTextFallbackBytes || w.preview.Result().Truncated {
@@ -274,8 +339,29 @@ func (w *syncOutputCapture) Finish(resp *Response, maxTextFallbackBytes int) err
 		return w.failure
 	}
 	w.file = nil
-	if err := writeJobStatus(w.statusPath, resp.ExitCode); err != nil {
-		w.failure = w.abortSyncSpool(err)
+	if w.ctx != nil && w.ctx.Err() != nil {
+		w.failure = w.abortSyncSpool(w.ctx.Err())
+		return w.failure
+	}
+	var statusErr error
+	if w.artifact {
+		// Keep the legacy primary status in its recognized unknown form.
+		// A root-owned, versioned terminal extension proves data availability
+		// without making older readers mistake this for a completed process.
+		paths := jobPathsFor(filepath.Dir(w.statusPath), w.jobID)
+		statusErr = createJobFile(paths.programStatus, uint32(os.Geteuid()), uint32(os.Getegid()))
+		if statusErr == nil {
+			w.artifactRecordPath = paths.programStatus
+			statusErr = writeJobStatusText(paths.programStatus, jobArtifactRecord)
+		}
+		if statusErr == nil {
+			statusErr = writeJobStatusText(w.statusPath, jobStatusUnknown)
+		}
+	} else {
+		statusErr = writeJobStatus(w.statusPath, resp.ExitCode)
+	}
+	if statusErr != nil {
+		w.failure = w.abortSyncSpool(statusErr)
 		return w.failure
 	}
 	if err := removeIfExists(w.markerPath); err != nil {
@@ -322,6 +408,10 @@ func (s *Server) syncSpoolHasCommittedStatus(path string) (bool, error) {
 	if len(raw) < 2 || raw[len(raw)-1] != '\n' {
 		return false, nil
 	}
+	if string(raw) == jobStatusUnknown+"\n" {
+		id := strings.TrimSuffix(filepath.Base(path), ".status")
+		return s.hasRetainedArtifact(jobPathsFor(filepath.Dir(path), id), jobStatusUnknown)
+	}
 	exitCode, parseErr := strconv.Atoi(string(raw[:len(raw)-1]))
 	return parseErr == nil && string(raw) == strconv.Itoa(exitCode)+"\n", nil
 }
@@ -329,15 +419,24 @@ func (s *Server) syncSpoolHasCommittedStatus(path string) (bool, error) {
 // cleanupInterruptedSyncSpools is safe both on Executor startup and during
 // normal Job retention. It never retires an active capture: flock remains held
 // for the entire lifetime of the owning process. Crash-left partial output is
-// discarded; a fully committed numeric status retains its completed Job.
+// discarded; fully committed exit or artifact evidence retains its data.
 func (s *Server) cleanupInterruptedSyncSpools(jobsDir string) error {
-	s.syncSpoolMu.Lock()
+	return s.cleanupInterruptedSyncSpoolsContext(context.Background(), jobsDir)
+}
+
+func (s *Server) cleanupInterruptedSyncSpoolsContext(ctx context.Context, jobsDir string) error {
+	if err := s.lockSyncSpool(ctx); err != nil {
+		return err
+	}
 	defer s.syncSpoolMu.Unlock()
 	entries, err := os.ReadDir(jobsDir)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), syncSpoolMarkerSuffix) {
 			continue
 		}

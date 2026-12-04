@@ -405,6 +405,22 @@ page.screenshot = async options => {
 	if er != nil || len(archive.File) == 0 {
 		t.Fatalf("Playwright trace ZIP not readable: %v", er)
 	}
+	// At EOF the protocol still returns an exact correlated empty window.
+	// Exercise the former cumulative read allowance cheaply, on the same
+	// pinned trace, then prove that a nonempty read still succeeds.
+	for i := 0; i < 8200; i++ {
+		nonce := fmt.Sprintf("%032x", 100000+i)
+		send(map[string]any{"type": "trace_read", "nonce": nonce, "offset": traceSize, "file_version": version})
+		frame := read()
+		if frame["event"] != "trace_chunk" || frame["nonce"] != nonce || frame["data"] != "" {
+			t.Fatalf("trace EOF read %d refused: %v", i, frame)
+		}
+	}
+	send(map[string]any{"type": "trace_read", "nonce": strings.Repeat("9", 32), "offset": 0, "file_version": version})
+	if frame := read(); frame["event"] != "trace_chunk" || frame["data"] == "" {
+		t.Fatalf("trace no longer readable: %v", frame)
+	}
+	t.Log("REAL_BROWSER_TRACE_COUNT_PASS 8200 additional pinned reads")
 	// Version mismatch is a known refusal; it cannot leak a previous ZIP.
 	send(map[string]any{"type": "trace_read", "nonce": strings.Repeat("a", 32),
 		"offset": 0, "file_version": "sha256:" + strings.Repeat("0", 64)})

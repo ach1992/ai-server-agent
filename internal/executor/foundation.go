@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -139,9 +140,13 @@ func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 		case "runtime_list":
 			return s.runtimeListContext(ctx, req)
 		case "code_inspect":
-			return s.codeInspect(ctx, req)
+			return s.retainInspectionReport(ctx, s.codeInspect(ctx, req))
 		case "code_project_inspect":
-			return s.codeProjectInspect(ctx, req)
+			resp := s.codeProjectInspect(ctx, req)
+			if req.ProjectCode != nil && (req.ProjectCode.Operation == "" || req.ProjectCode.Operation == "inspect") {
+				return s.retainInspectionReport(ctx, resp)
+			}
+			return resp
 		case "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop":
 			return s.debugAction(ctx, req)
 		case "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search":
@@ -679,7 +684,7 @@ func (s *Server) runContextWithCommand(parent context.Context, req Request, comm
 		resp.Stderr = programStream(stderrResponse, nil)
 		// Text-only clients need both recovery IDs if the combined envelope
 		// is too large, even when each stream would individually fit.
-		wire, marshalErr := json.MarshalIndent(resp, "", "  ")
+		wire, marshalErr := json.Marshal(resp)
 		if marshalErr != nil || len(wire)+2048 > textBudget {
 			out.forceSpool, stderr.forceSpool = true, true
 		}
@@ -706,18 +711,6 @@ func (s *Server) runContextWithCommand(parent context.Context, req Request, comm
 		}
 	}
 	return s.finishActionAudit(req, auditAction, auditMode(req.Root), intent, dec.Category, started, resp)
-}
-func encodeExecutorResponse(resp Response) []byte {
-	payload, err := json.Marshal(resp)
-	if err == nil && len(payload)+1 <= maxExecutorResponseBytes {
-		return append(payload, '\n')
-	}
-	fallback := Response{
-		Error:      "executor response exceeded the local frame limit",
-		ReasonCode: "response_too_large",
-	}
-	payload, _ = json.Marshal(fallback)
-	return append(payload, '\n')
 }
 
 // CallTransportError records whether the request could have reached the executor.
@@ -760,24 +753,21 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 	transportFailure := func(stage string, notStarted bool, err error) (Response, error) {
 		return Response{}, &CallTransportError{Stage: stage, NotStarted: notStarted, Err: err, RequestID: req.RequestID, OperationID: operationID}
 	}
-	// The internal executor socket also has an 8 MiB request-frame limit.
-	// Large escaped workspace edits must fail deterministically BEFORE
-	// connecting; otherwise the decoder would reject a valid raw-size batch
-	// with a transport error rather than a bounded resource result.
-	if req.Action == "workspace_write" || req.Action == "workspace_apply_edits" ||
-		req.Action == "workspace_read" || req.Action == "workspace_transfer" || req.Action == "workspace_text_search" || req.Action == "service_use" || req.Action == "run_program" || req.Program != nil || req.Action == "local_mcp" {
-		wire, err := json.Marshal(req)
-		if err != nil {
-			resp := fileError("invalid_request", "validation", err)
-			resp.Status, resp.RequestID, resp.OperationID = "not_started", req.RequestID, operationID
-			return resp, nil
-		}
-		if len(wire)+1 > maxExecutorRequestBytes {
-			resp := fileError("input_too_large", "resource", fmt.Errorf("serialized executor request exceeds %d-byte frame", maxExecutorRequestBytes))
-			resp.Status, resp.RequestID, resp.OperationID = "not_started", req.RequestID, operationID
-			return resp, nil
-		}
+	// Encode once, before connecting. Apply the existing frame boundary to
+	// every action; an oversized serialized request never becomes an
+	// ambiguous post-dispatch decoder failure.
+	wire, err := json.Marshal(req)
+	if err != nil {
+		resp := fileError("invalid_request", "validation", err)
+		resp.Status, resp.Stage, resp.RequestID, resp.OperationID = "not_started", "prepare", req.RequestID, operationID
+		return resp, nil
 	}
+	if len(wire)+1 > maxExecutorRequestBytes {
+		resp := fileError("input_too_large", "resource", fmt.Errorf("serialized executor request exceeds %d-byte frame", maxExecutorRequestBytes))
+		resp.Status, resp.Stage, resp.RequestID, resp.OperationID = "not_started", "prepare", req.RequestID, operationID
+		return resp, nil
+	}
+	wire = append(wire, '\n')
 	dialer := net.Dialer{Timeout: 5 * time.Second}
 	c, err := dialer.DialContext(ctx, "unix", socket)
 	if err != nil {
@@ -791,7 +781,7 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 	if err := ctx.Err(); err != nil {
 		return transportFailure("send", true, err)
 	}
-	if err := json.NewEncoder(c).Encode(req); err != nil {
+	if _, err := io.Copy(c, bytes.NewReader(wire)); err != nil {
 		return transportFailure("send", false, err)
 	}
 	payload, err := io.ReadAll(io.LimitReader(c, maxExecutorResponseBytes+1))

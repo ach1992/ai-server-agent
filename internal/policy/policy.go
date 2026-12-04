@@ -115,7 +115,75 @@ func literalOutputCommand(command string) bool {
 	return quote == 0
 }
 
+// Recognize only an inert single-command fixed-string search. Do not
+// interpret general shell syntax, arbitrary options, expansions, pipes,
+// redirection, or quoted paths. The pattern is data; actual file operands
+// still go through the ordinary root risk heuristic.
+var literalGrepCommand = regexp.MustCompile(`^((?:/usr/bin/|/bin/)?grep)[ \t]+((?:-[FnivwxclLqHhso]+[ \t]+)+)(--[ \t]+)?'([^'\r\n]*)'[ \t]+((?:[A-Za-z0-9_./][A-Za-z0-9_./-]*[ \t]*)+)$`)
+
+func fixedGrepRiskOperands(args []string) ([]string, bool) {
+	fixed := false
+	i := 0
+	endOptions := false
+	for i < len(args) {
+		arg := args[i]
+		if arg == "--" {
+			endOptions = true
+			i++
+			break
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			break
+		}
+		for _, c := range arg[1:] {
+			if !strings.ContainsRune("FnivwxclLqHhso", c) {
+				return nil, false
+			}
+			if c == 'F' {
+				fixed = true
+			}
+		}
+		i++
+	}
+	if !fixed || i >= len(args) || (!endOptions && strings.HasPrefix(args[i], "-")) {
+		return nil, false
+	}
+	// The one pattern argument is data. Require ordinary file operands;
+	// options after the pattern can otherwise change its interpretation.
+	files := args[i+1:]
+	if len(files) == 0 {
+		return nil, false
+	}
+	for _, f := range files {
+		if f == "" || strings.HasPrefix(f, "-") || strings.ContainsAny(f, "\r\n") {
+			return nil, false
+		}
+	}
+	return files, true
+}
+
+func literalGrepRiskOperands(command string) (string, []string, bool) {
+	m := literalGrepCommand.FindStringSubmatch(command)
+	if m == nil {
+		return "", nil, false
+	}
+	args := strings.Fields(m[2])
+	if m[3] != "" {
+		args = append(args, "--")
+	}
+	args = append(args, m[4])
+	args = append(args, strings.Fields(m[5])...)
+	files, ok := fixedGrepRiskOperands(args)
+	return m[1], files, ok
+}
+
 func (g *Guard) Evaluate(command string, root bool) Decision {
+	return g.EvaluateShell(command, root, nil)
+}
+
+// Only the execution owner can establish which external program the shell
+// would select. A spelling match alone cannot confer known grep semantics.
+func (g *Guard) EvaluateShell(command string, root bool, knownGrep func(string) bool) Decision {
 	s := strings.TrimSpace(command)
 	if s == "" {
 		return Decision{Allowed: false, Category: "invalid", Reason: "empty command"}
@@ -126,6 +194,9 @@ func (g *Guard) Evaluate(command string, root bool) Decision {
 	if literalOutputCommand(s) {
 		return Decision{Allowed: true, Category: "root", Reason: "literal text output does not execute the quoted operation"}
 	}
+	if name, files, ok := literalGrepRiskOperands(s); ok && knownGrep != nil && knownGrep(name) {
+		return g.evaluateRootRisk(name + " " + strings.Join(files, " "))
+	}
 	return g.evaluateRootRisk(s)
 }
 
@@ -134,6 +205,10 @@ func (g *Guard) Evaluate(command string, root bool) Decision {
 // print-only exception is not applied to arbitrary executable paths. Known
 // system print binaries handle their arguments as data without shell parsing.
 func (g *Guard) EvaluateProgram(path string, args []string, input string, root bool) Decision {
+	return g.EvaluateProgramWithGrepIdentity(path, args, input, root, false)
+}
+
+func (g *Guard) EvaluateProgramWithGrepIdentity(path string, args []string, input string, root, knownGrep bool) Decision {
 	if path == "" {
 		return Decision{Allowed: false, Category: "invalid", Reason: "empty executable"}
 	}
@@ -141,6 +216,10 @@ func (g *Guard) EvaluateProgram(path string, args []string, input string, root b
 		return Decision{Allowed: true, Category: "worker", Reason: "runs as the unprivileged worker user"}
 	}
 	switch path {
+	case "/usr/bin/grep", "/bin/grep":
+		if files, ok := fixedGrepRiskOperands(args); ok && knownGrep {
+			return g.evaluateRootRisk(path + " " + strings.Join(files, " ") + "\n" + input)
+		}
 	case "/usr/bin/echo", "/bin/echo", "/usr/bin/printf", "/bin/printf":
 		// These are external system binaries, not a caller-defined shell
 		// function or an executable discovered in a project directory.

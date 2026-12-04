@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/ach1992/ai-server-agent/internal/audit"
+	"github.com/ach1992/ai-server-agent/internal/secretoutput"
 )
 
 const maxCorrelationIDBytes = 128
@@ -68,32 +71,38 @@ func auditWorkspaceTargetPaths(req Request, action string) ([]string, int) {
 	if req.Root || req.Action != action {
 		return nil, 0
 	}
-	var candidates []string
+	// Audit is a bounded diagnostic projection, independent of the number
+	// of files a legitimate versioned edit can apply.
+	const maxAuditTargetPaths = 12
+	const maxAuditTargetPathBytes = 256
+	paths := make([]string, 0, min(len(req.WorkspaceEdits)+1, maxAuditTargetPaths))
+	omitted := 0
+	add := func(candidate string) {
+		if len(paths) >= maxAuditTargetPaths {
+			omitted++
+			return
+		}
+		clean, err := safeWorkspaceRelativeFile(candidate)
+		if err != nil || !utf8.ValidString(clean) || len(clean) > maxAuditTargetPathBytes || strings.IndexFunc(clean, unicode.IsControl) >= 0 {
+			omitted++
+			return
+		}
+		paths = append(paths, clean)
+	}
 	switch action {
 	case "workspace_write":
-		candidates = []string{req.Path}
+		add(req.Path)
 	case "workspace_apply_edits":
 		for _, edit := range req.WorkspaceEdits {
-			candidates = append(candidates, edit.Path)
+			add(edit.Path)
 		}
 	case "workspace_transfer":
 		if req.TransferOp != "commit" {
 			return nil, 0
 		}
-		candidates = []string{req.Path}
+		add(req.Path)
 	default:
 		return nil, 0
-	}
-	const maxAuditTargetPathBytes = 256
-	paths := make([]string, 0, min(len(candidates), maxWorkspaceBatchFiles))
-	omitted := 0
-	for _, candidate := range candidates {
-		clean, err := safeWorkspaceRelativeFile(candidate)
-		if err != nil || !utf8.ValidString(clean) || len(clean) > maxAuditTargetPathBytes || strings.IndexFunc(clean, unicode.IsControl) >= 0 || len(paths) >= maxWorkspaceBatchFiles {
-			omitted++
-			continue
-		}
-		paths = append(paths, clean)
 	}
 	if len(paths) == 0 {
 		return nil, omitted
@@ -174,7 +183,17 @@ func (s *Server) finishActionAudit(req Request, action, mode, command, policyCat
 	}
 	if auditErr := s.audit.WriteCompletion(entry); auditErr != nil {
 		resp.AuditDegraded = true
-		resp.AuditError = "audit completion could not be durably recorded; further action-capable operations are blocked until the audit path is repaired and the executor is restarted"
+		cause, omitted := secretoutput.BoundedDiagnosticText(auditErr.Error(), 512)
+		resp.AuditError = "completion audit failed: " + cause
+		if omitted != 0 {
+			resp.AuditError += " [diagnostic truncated]"
+		}
+		resp.AuditError += "; repair audit path and restart executor; original operation outcome retained"
+		// One log entry at the original completion failure, not every
+		// later request that encounters the same latched condition.
+		if !errors.Is(auditErr, audit.ErrDegraded) {
+			log.Printf("audit_completion_failed time_utc=%s action=%q request_id=%q operation_id=%q cause=%q", time.Now().UTC().Format(time.RFC3339Nano), action, req.RequestID, req.OperationID, cause)
+		}
 	}
 	return resp
 }
@@ -182,9 +201,9 @@ func (s *Server) finishActionAudit(req Request, action, mode, command, policyCat
 func auditUnavailableResponse(err error) Response {
 	detail := "required pre-action audit record could not be durably written; action was not started"
 	if err != nil {
-		msg := strings.TrimSpace(err.Error())
-		if len(msg) > 256 {
-			msg = msg[:256]
+		msg, omitted := secretoutput.BoundedDiagnosticText(strings.TrimSpace(err.Error()), 512)
+		if omitted != 0 {
+			msg += " [diagnostic truncated]"
 		}
 		if msg != "" {
 			detail += ": " + msg
@@ -208,7 +227,9 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func validateCorrelationID(name, value string) error {
+// ValidateCorrelationID is shared by the authenticated protocol and its text
+// projection so a valid non-secret correlation ID is never silently clipped.
+func ValidateCorrelationID(name, value string) error {
 	if value == "" {
 		return nil
 	}
@@ -231,7 +252,7 @@ func ensureRequestCorrelation(req *Request) error {
 		}
 		req.RequestID = id
 	}
-	if err := validateCorrelationID("request_id", req.RequestID); err != nil {
+	if err := ValidateCorrelationID("request_id", req.RequestID); err != nil {
 		return err
 	}
 	if !req.Approval {
@@ -243,5 +264,15 @@ func ensureRequestCorrelation(req *Request) error {
 		}
 		req.ApprovalID = id
 	}
-	return validateCorrelationID("approval_id", req.ApprovalID)
+	return ValidateCorrelationID("approval_id", req.ApprovalID)
+}
+
+// Diagnostic read logging never changes the observed successful read.
+func markReadAuditFailure(resp *Response, err error) {
+	resp.AuditDegraded = true
+	detail, omitted := secretoutput.BoundedDiagnosticText(err.Error(), 256)
+	if omitted != 0 {
+		detail += " [audit diagnostic truncated]"
+	}
+	resp.AuditError = "read succeeded, but diagnostic audit record could not be written: " + detail
 }

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"reflect"
 	"strings"
@@ -107,5 +108,16 @@ func TestAuditRootWriteKeepsPathsFingerprintOnly(t *testing.T) {
 	}
 	if entry.CommandFingerprint == "" || len(entry.TargetPaths) != 0 {
 		t.Fatalf("root path audit not fingerprint-only: %+v", entry)
+	}
+}
+
+func TestAuditEditProjectionIndependentOfBatchCapacity(t *testing.T) {
+	req := Request{Action: "workspace_apply_edits"}
+	for i := 0; i < 41; i++ {
+		req.WorkspaceEdits = append(req.WorkspaceEdits, WorkspaceFileEdit{Path: fmt.Sprintf("src/%d.go", i)})
+	}
+	paths, omitted := auditWorkspaceTargetPaths(req, req.Action)
+	if len(paths) != 12 || omitted != 29 || paths[0] != "src/0.go" || paths[11] != "src/11.go" {
+		t.Fatalf("audit projection: %v omitted=%d", paths, omitted)
 	}
 }

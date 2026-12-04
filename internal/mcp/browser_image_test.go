@@ -176,16 +176,16 @@ func TestBrowserImageDirectMCPStagingWindowsAndDiscard(t *testing.T) {
 		}
 		if i == 2 && (!strings.Contains(printed.Text, base64.StdEncoding.EncodeToString(raw[:2048])) ||
 			!strings.Contains(printed.Text, version) ||
-			!strings.Contains(printed.Text, `"next_offset": 2048`) ||
-			!strings.Contains(printed.Text, `"eof": false`)) {
+			!strings.Contains(printed.Text, `"next_offset":2048`) ||
+			!strings.Contains(printed.Text, `"eof":false`)) {
 			t.Fatalf("2048-byte retried read did not expose Base64 and pinned cursor: %s", printed.Text)
 		}
 		if i == 3 && (!strings.Contains(printed.Text, base64.StdEncoding.EncodeToString(raw[size-32:])) ||
-			!strings.Contains(printed.Text, `"eof": true`) ||
+			!strings.Contains(printed.Text, `"eof":true`) ||
 			!strings.Contains(printed.Text, version)) {
 			t.Fatalf("exact EOF read lost data or version: %s", printed.Text)
 		}
-		if i == 4 && (!strings.Contains(printed.Text, `"status": "discarded"`) ||
+		if i == 4 && (!strings.Contains(printed.Text, `"status":"discarded"`) ||
 			strings.Contains(printed.Text, base64.StdEncoding.EncodeToString(raw[:2048]))) {
 			t.Fatalf("discard leaked data or obscured cleanup: %s", printed.Text)
 		}
@@ -240,8 +240,8 @@ func TestBrowserImageMinimumTextFallbackUsesRequestedWindowSize(t *testing.T) {
 	if !ok || len(text.Text) > 4096 ||
 		!strings.Contains(text.Text, resp.Output) ||
 		!strings.Contains(text.Text, version) ||
-		!strings.Contains(text.Text, `"next_offset": 2048`) ||
-		!strings.Contains(text.Text, `"eof": false`) {
+		!strings.Contains(text.Text, `"next_offset":2048`) ||
+		!strings.Contains(text.Text, `"eof":false`) {
 		t.Fatalf("minimum text-only fallback dropped resumable image data: %+v", result.Content)
 	}
 }

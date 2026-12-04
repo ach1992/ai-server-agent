@@ -462,3 +462,11 @@ func TestClientCallContextConnectFailureIsNotStarted(t *testing.T) {
 		t.Fatalf("invalid operation identity was reflected: %v", err)
 	}
 }
+
+func TestOversizedExecutorRequestIsPredispatch(t *testing.T) {
+	resp, err := ClientCallContext(context.Background(), filepath.Join(t.TempDir(), "absent.sock"), "fixture", Request{Action: "run", Command: strings.Repeat("x", maxExecutorRequestBytes)})
+	if err != nil || resp.OK || resp.ErrorCode != "input_too_large" || resp.ErrorClass != "resource" ||
+		resp.Status != "not_started" || resp.Stage != "prepare" || resp.RequestID == "" {
+		t.Fatalf("oversized input lost pre-dispatch identity: %+v err=%v", resp, err)
+	}
+}

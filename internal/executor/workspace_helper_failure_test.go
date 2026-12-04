@@ -2,10 +2,13 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/audit"
 	"github.com/ach1992/ai-server-agent/internal/config"
@@ -135,6 +138,74 @@ func TestWorkspaceHelperRedactedStderrFinalBoundsAndRawAccounting(t *testing.T) 
 			}
 			if tc.seen == 0 && resp.BytesSeen <= 4096 {
 				t.Fatalf("native exceeded cap but accounting falsely bounded: %+v", resp)
+			}
+		})
+	}
+}
+
+// Exercise the parent process boundary separately from the deterministic
+// real filesystem prefix test. A fixture that exits cleanly on TERM can
+// deliver a receipt; an unresponsive in-flight fixture cannot.
+func TestWorkspaceEditHelperCancellationDistinguishesReceiptAndUnknown(t *testing.T) {
+	for _, cooperative := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cooperative=%t", cooperative), func(t *testing.T) {
+			s, repo := helperFailureServer(t)
+			helper := filepath.Join(t.TempDir(), "helper")
+			ready := filepath.Join(repo, "src/ready")
+			effect := filepath.Join(repo, "src/first.txt")
+			// Only the disposable fixture path is changed. No real host
+			// process or production workspace is touched.
+			outcome := WorkspaceEditResult{Partial: true, Applied: 1, Files: []WorkspaceEditFileOutcome{
+				{Path: "src/first.txt", Status: "applied", FileVersion: "v1:" + strings.Repeat("a", 64)},
+				{Path: "src/second.txt", Status: "not_attempted"},
+			}}
+			receipt := workspaceEditStopped(outcome, "commit", context.Canceled)
+			wire, _ := json.Marshal(receipt)
+			// Construct the trap as one safely quoted shell argument;
+			// nested JSON quoting must survive intact.
+			handler := "trap " + shellQuote("printf '%s\\n' "+shellQuote(string(wire))+"; exit 0") + " TERM\n"
+			if !cooperative {
+				handler = "trap '' TERM\n"
+			}
+			script := "#!/bin/sh\n" + handler + "printf fixture > " + shellQuote(effect) + "\n: > " + shellQuote(ready) + "\nwhile :; do sleep 0.05; done\n"
+			if err := os.WriteFile(helper, []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			s.workspaceHelperBinary = helper
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan Response, 1)
+			go func() {
+				done <- s.workerWorkspaceFile(ctx, Request{Action: "workspace_apply_edits", Workspace: repo, WorkspaceEdits: []WorkspaceFileEdit{
+					{Path: "src/first.txt", MustNotExist: true, Content: editPtr("fixture")},
+					{Path: "src/second.txt", MustNotExist: true, Content: editPtr("fixture")},
+				}})
+			}()
+			until := time.Now().Add(5 * time.Second)
+			for {
+				if _, err := os.Stat(ready); err == nil {
+					break
+				}
+				if time.Now().After(until) {
+					t.Fatal("helper never reached fixture boundary")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			cancel()
+			select {
+			case got := <-done:
+				if cooperative {
+					if got.Status != "partial" || got.ErrorCode != "workspace_edit_interrupted" || got.Output != receipt.Output {
+						t.Fatalf("clean canceled receipt lost: %+v", got)
+					}
+				} else if got.OK || got.ErrorCode != "unknown_completion" || got.Status != "unknown" || got.JobID != "" {
+					t.Fatalf("forced termination falsely verified: %+v", got)
+				}
+				if data, err := os.ReadFile(effect); err != nil || string(data) != "fixture" {
+					t.Fatalf("fixture effect missing: %v", err)
+				}
+			case <-time.After(8 * time.Second):
+				t.Fatal("helper cancellation did not terminate")
 			}
 		})
 	}

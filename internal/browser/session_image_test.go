@@ -193,6 +193,18 @@ x.putImageData(a,0,0);</script></body></html>`)
 	if bad := read(); bad["reason"] != "image_invalid_offset" {
 		t.Fatalf("out-of-range offset was not rejected: %v", bad)
 	}
+	// Retry/paginate the same retained image beyond the former lifetime
+	// allowance without a new capture or loss of the current page.
+	for i := 0; i < 520; i++ {
+		nonce := fmt.Sprintf("%032x", 100000+i)
+		send(map[string]any{"type": "image_read", "nonce": nonce, "file_version": version, "offset": 0, "limit": 1})
+		frame := read()
+		part, err := base64.StdEncoding.DecodeString(fmt.Sprint(frame["data"]))
+		if err != nil || frame["event"] != "image_chunk" || frame["nonce"] != nonce || len(part) != 1 || part[0] != downloaded[0] {
+			t.Fatalf("image read %d lost version/data: %v", i, frame)
+		}
+	}
+	t.Log("REAL_BROWSER_IMAGE_COUNT_PASS 520 additional pinned reads")
 	newImage := capture("00000000000000000000000000002002", 320, 100, 0, 100)
 	if newImage["event"] != "image_meta" || newImage["sha256"] == digest {
 		t.Fatalf("replacement JPEG was not staged with a new digest: %v", newImage)

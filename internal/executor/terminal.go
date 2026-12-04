@@ -41,31 +41,40 @@ type TerminalOutputEvent struct {
 }
 
 type tmuxTerminalState struct {
-	root           bool
-	epoch          string
-	recovered      bool
-	scoped         bool // production backend lives in its own bounded systemd scope
-	recordVersion  int  // 1: legacy hard TTL; 2: separate renewable PID1 timer
-	scopeUncertain bool // PID1 may own a backend but exact-stop verification failed
-	inReply        bool
-	replyLines     []string
-	lastReply      string
-	actionMu       sync.Mutex // serializes control commands and their acknowledgements
-	socketDir      string
-	socket         string
-	name           string
-	pane           string
-	columns        int
-	rows           int
-	pending        []byte
-	chunks         []terminalChunk
-	retained       int
-	latest         uint64
-	ack            uint64
-	ackFailed      bool
-	readWaiter     bool // at most one bounded sleeping reader, never blocks writes
-	exited         bool
-	protocolError  string
+	root             bool
+	epoch            string
+	recovered        bool
+	scoped           bool // production backend lives in its own bounded systemd scope
+	recordVersion    int  // 1: legacy hard TTL; 2: separate renewable PID1 timer
+	scopeUncertain   bool // PID1 may own a backend but exact-stop verification failed
+	inReply          bool
+	replyLines       []string
+	lastReply        string
+	actionMu         sync.Mutex // serializes control commands and their acknowledgements
+	socketDir        string
+	socket           string
+	name             string
+	pane             string
+	columns          int
+	rows             int
+	pending          []byte
+	chunks           []terminalChunk
+	retained         int
+	outputChunkBytes int // sized to the configured text delivery budget
+	latest           uint64
+	ack              uint64
+	ackFailed        bool
+	readWaiter       bool // at most one bounded sleeping reader, never blocks writes
+	exited           bool
+	protocolError    string
+}
+
+// A terminal event is represented as base64 twice in the existing response
+// contract (aggregate output and pane event). Ensure an event can normally fit
+// the configured text-only envelope, even at the minimum supported budget.
+// This changes framing, not supported command length, output size or lifetime.
+func terminalOutputChunkBytes(textBudget int) int {
+	return min(maxStdioEventBytes, max(1, (textBudget-1536)*3/8))
 }
 
 // accept is called with the owning stdioSession.mu held, ensuring parsed output
@@ -118,16 +127,20 @@ func (t *tmuxTerminalState) accept(p []byte) {
 				t.protocolError = "terminal_invalid_output_encoding"
 				return
 			}
+			chunkBytes := t.outputChunkBytes
+			if chunkBytes <= 0 {
+				chunkBytes = maxStdioEventBytes
+			}
+			// Keep the existing byte retention independent of the event
+			// framing needed by text-only clients.
+			maxEvents := max(maxStdioOutputEvents, (maxStdioOutputBytes+chunkBytes-1)/chunkBytes)
 			for len(decoded) > 0 {
-				n := len(decoded)
-				if n > maxStdioEventBytes {
-					n = maxStdioEventBytes
-				}
+				n := min(len(decoded), chunkBytes)
 				t.latest++
 				t.chunks = append(t.chunks, terminalChunk{seq: t.latest, pane: fields[1], data: append([]byte(nil), decoded[:n]...)})
 				t.retained += n
 				decoded = decoded[n:]
-				for t.retained > maxStdioOutputBytes || len(t.chunks) > maxStdioOutputEvents {
+				for t.retained > maxStdioOutputBytes || len(t.chunks) > maxEvents {
 					t.retained -= len(t.chunks[0].data)
 					t.chunks[0] = terminalChunk{}
 					t.chunks = t.chunks[1:]
@@ -318,7 +331,7 @@ func (s *Server) terminalOpenAdmitted(req Request) Response {
 		_ = os.Remove(dir)
 		return terminalError("terminal_epoch_unavailable", err)
 	}
-	t := &tmuxTerminalState{root: req.Root, socketDir: dir, socket: socket, name: name, columns: req.Columns, rows: req.Rows, epoch: epoch}
+	t := &tmuxTerminalState{root: req.Root, socketDir: dir, socket: socket, name: name, columns: req.Columns, rows: req.Rows, epoch: epoch, outputChunkBytes: terminalOutputChunkBytes(s.cfg.EffectiveRuntime().TextFallbackBytes)}
 	binary, err := s.resolveTmuxBinary()
 	if err != nil {
 		_ = os.Remove(dir)
@@ -565,7 +578,7 @@ func (s *Server) terminalRead(req Request) Response {
 	if len(t.chunks) > 0 {
 		earliest = t.chunks[0].seq
 	}
-	result := Response{OK: true, Status: "running", SessionID: e.id, SessionEpoch: t.epoch, Earliest: earliest, Latest: t.latest, NextCursor: req.Cursor, Running: boolPtr(!e.exited && !t.exited && !e.closed), Rows: t.rows, Columns: t.columns, OutputEncoding: "base64", ReadWaitSupported: req.WaitMS > 0}
+	result := Response{OK: true, Status: "running", SessionID: e.id, SessionEpoch: t.epoch, RequestedCursor: &req.Cursor, Earliest: earliest, Latest: t.latest, NextCursor: req.Cursor, Running: boolPtr(!e.exited && !t.exited && !e.closed), Rows: t.rows, Columns: t.columns, OutputEncoding: "base64", ReadWaitSupported: req.WaitMS > 0}
 	result.Truncated = req.Cursor < earliest-1
 	output := make([]byte, 0, limit)
 	for _, chunk := range t.chunks {

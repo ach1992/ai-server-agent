@@ -111,4 +111,7 @@ func TestWorkerWorkspaceRootDelegation(t *testing.T) {
 	if forbidden.OK {
 		t.Fatalf("Git admin workspace unexpectedly accepted: %+v", forbidden)
 	}
+	t.Run("retained_artifact_record_authority", func(t *testing.T) {
+		assertRetainedArtifactRecordCannotBeAssertedByWorker(t, uint32(uid), uint32(gid))
+	})
 }

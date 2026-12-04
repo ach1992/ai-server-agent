@@ -78,7 +78,7 @@ func TestDiagnosticTextFallbackPrioritizesCompleteRecoveryEnvelope(t *testing.T)
 	escaped := strings.Repeat("\x00\t", 2000)
 	resp := executor.Response{
 		OK: false, Status: escaped, ErrorCode: escaped, ReasonCode: escaped,
-		ErrorClass: escaped, RequestID: escaped, OperationID: escaped,
+		ErrorClass: escaped, RequestID: strings.Repeat("R", 128), OperationID: strings.Repeat("O", 128),
 		Error: escaped, AuditError: escaped, AuditDegraded: true,
 		JobID: "job-stable-recovery-id", FileVersion: "sha256:valid-file-recovery-version",
 		FileSize: &fileSize, RequestedOffset: 214, NextOffset: &next, EOF: &eof,
@@ -99,7 +99,7 @@ func TestDiagnosticTextFallbackPrioritizesCompleteRecoveryEnvelope(t *testing.T)
 		"retention_truncated=true", "limit<=2048", "structuredContent",
 		"retryable=false", "audit_degraded=true",
 		"status=", "error_code=", "reason_code=", "error_class=",
-		"request_id=", "operation_id=", "error=", "audit_error=",
+		"request_id=" + fmt.Sprintf("%q", resp.RequestID), "operation_id=" + fmt.Sprintf("%q", resp.OperationID), "error=", "audit_error=",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("recovery-critical fallback fragment lost: %s: %q", want, got)
@@ -191,5 +191,46 @@ func TestLocalMCPIdentityTextFallback(t *testing.T) {
 		!strings.Contains(text, `transport="stdio"`) || !strings.Contains(text, "diagnostic_truncated=true") ||
 		len(structured.RuntimeEntries) != len(inventory.RuntimeEntries) {
 		t.Fatalf("inventory identity or truncation lost: %s", text)
+	}
+}
+
+func TestDiagnosticTextFallbackNeverClipsValidatedRecoveryIDs(t *testing.T) {
+	next, eof, started := int64(123456789), false, true
+	resp := executor.Response{
+		OK: false, Status: "output_incomplete", Stage: "response", ErrorCode: "response_too_large", ErrorClass: "data",
+		ReasonCode: "response_too_large", RequestID: "req-" + strings.Repeat("r", 124), OperationID: "op-" + strings.Repeat("o", 125),
+		Delivery: &executor.ResponseDelivery{OriginalOK: true, OriginalStatus: "completed", OmittedFields: []string{"output", "stderr.output"}},
+		JobID:    strings.Repeat("1", 39), JobStream: "stderr", SessionID: "stdio_fixture", SessionEpoch: "epoch-1234",
+		Stderr:         &executor.ProgramStream{JobID: strings.Repeat("2", 39), BytesSeen: 99999, Truncated: true, CaptureError: strings.Repeat("native detail ", 500)},
+		ProcessStarted: &started, ExitCode: 0, NextOffset: &next, EOF: &eof, RequestedOffset: 17, FileVersion: "v1:" + strings.Repeat("a", 64),
+		AuditDegraded: true, AuditError: "token=PRIVATE-FIXTURE; " + strings.Repeat("\x00", 5000),
+		Error: "password=PRIVATE-FIXTURE; " + strings.Repeat("\x00", 5000), OperatorHint: strings.Repeat("diagnostic ", 4000),
+		Output: strings.Repeat("x", 50000), OutputEncoding: "utf-8",
+	}
+	result, structured, err := responseResultWithLimit(resp, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := result.Content[0].(*mcpsdk.TextContent).Text
+	for key, value := range map[string]string{"request_id": resp.RequestID, "operation_id": resp.OperationID, "job_id": resp.JobID, "stderr_job_id": resp.Stderr.JobID,
+		"session_id": resp.SessionID, "session_epoch": resp.SessionEpoch, "file_version": resp.FileVersion, "job_stream": "stderr"} {
+		if !strings.Contains(out, fmt.Sprintf("%s=%q", key, value)) {
+			t.Fatalf("lost exact %s: %q", key, out)
+		}
+	}
+	for _, fragment := range []string{"original_ok=true", "original_status=\"completed\"", "process_started=true", "exit_code=0", "requested_offset=17", "next_offset=123456789", "diagnostic_truncated=true"} {
+		if !strings.Contains(out, fragment) {
+			t.Fatalf("lost %s: %q", fragment, out)
+		}
+	}
+	if len(out) > 4096 || strings.Contains(out, "PRIVATE-FIXTURE") || structured.RequestID != resp.RequestID || structured.OperationID != resp.OperationID {
+		t.Fatalf("unsafe or altered recovery envelope: len=%d", len(out))
+	}
+	// Invalid untrusted values are not transformed into actionable IDs.
+	resp.RequestID = strings.Repeat("x", 129)
+	resp.OperationID = "invalid\nkey"
+	out = diagnosticTextFallback(resp, 4096)
+	if strings.Contains(out, " request_id=") || strings.Contains(out, " operation_id=") || !strings.Contains(out, "diagnostic_truncated=true") {
+		t.Fatalf("invalid identity was presented as recoverable: %q", out)
 	}
 }

@@ -71,9 +71,7 @@ const discardImage = () => {
   imageBytes = null;
   imageDigest = '';
 };
-let imageReads = 0;
 const imageMaxBytes = 1024 * 1024;
-const maxImageReads = 512; // four complete 1 MiB downloads
 const imageReadBytes = 8192;
 const traceMaxBytes = 16 * 1024 * 1024;
 const traceReadBytes = 8192;
@@ -213,35 +211,16 @@ const reply = data => process.stdout.write('ASA_BROWSER_SESSION ' + JSON.stringi
 // runners omit this flag; their default screenshot protocol remains valid.
 reply({ event: 'ready', fit_quality: true, capture_region: true, image_staging: true, capture_max_bytes: 262144, script_max_bytes: 65536 });
 try {
-  // Browser actions remain capped at 128. Read-only 8 KiB ZIP windows have
-  // a distinct *finite* budget: 8192 windows = at most 64 MiB of streamed
-  // trace bytes across this session (four full 16 MiB downloads).
-  // This leaves the ordinary Browser action capacity unchanged.
-  let actions = 0;
-  let traceReads = 0;
-  const maxTraceReads = 8192;
+  // Each request is serialized and bounded independently. Retained
+  // images/traces, disk/profile monitoring and the authenticated broker
+  // lease govern resources; no cumulative count can terminate useful work.
   for await (const line of createInterface({input: process.stdin, crlfDelay: Infinity})) {
     if (Buffer.byteLength(line, 'utf8') > 6*65536+512) {
       reply({ event: 'error', reason: 'session_input_limit' }); break;
     }
     let input;
     try { input = JSON.parse(line); } catch { reply({event:'error',reason:'invalid_request'}); break; }
-    // Closing must always be possible, even when a read/action budget has
-    // already been spent. It does not add any new user-visible capability.
     if (input?.type === 'close') break;
-    if (input?.type === 'trace_read') {
-      if (++traceReads > maxTraceReads) {
-        reply({event:'error',nonce:input.nonce,reason:'trace_read_budget_exhausted'});
-        continue;
-      }
-    } else if (input?.type === 'image_read') {
-      if (++imageReads > maxImageReads) {
-        reply({event:'error',nonce:input.nonce,reason:'image_read_budget_exhausted'});
-        continue;
-      }
-    } else if (++actions > 128) {
-      reply({event:'error',nonce:input?.nonce,reason:'session_input_limit'}); break;
-    }
     // Screenshot is an explicit, bounded image consumer. Opt-in fit_quality
     // keeps the SAME viewport clip but tries at most three JPEG qualities.
     // The default retains exactly one attempt at the requested quality.

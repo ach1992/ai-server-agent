@@ -266,8 +266,8 @@ func (s *Server) readFile(req Request) Response {
 	if next < before.Size {
 		omitted = before.Size - next
 	}
-	_ = s.audit.Write(audit.Entry{Phase: "complete", Action: "read_file", Mode: "root", Command: path, Success: audit.Bool(true), RequestID: req.RequestID, OperationID: req.OperationID, ApprovalID: req.ApprovalID, PrincipalID: req.PrincipalID, PrincipalClass: req.PrincipalClass, PrincipalName: req.PrincipalName})
-	return Response{
+
+	resp := Response{
 		OK:              true,
 		Output:          output,
 		OutputEncoding:  encoding,
@@ -282,6 +282,10 @@ func (s *Server) readFile(req Request) Response {
 		FileVersion:     version,
 		EOF:             boolPtr(eof),
 	}
+	if auditErr := s.audit.Write(audit.Entry{Phase: "complete", Action: "read_file", Mode: "root", Command: path, Success: audit.Bool(true), RequestID: req.RequestID, OperationID: req.OperationID, ApprovalID: req.ApprovalID, PrincipalID: req.PrincipalID, PrincipalClass: req.PrincipalClass, PrincipalName: req.PrincipalName}); auditErr != nil {
+		markReadAuditFailure(&resp, auditErr)
+	}
+	return resp
 }
 
 type fileWriteTestHooks struct {
