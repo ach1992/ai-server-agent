@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-var environmentSHARe = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var environmentSHARe = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 var environmentVersionRe = regexp.MustCompile(`(?i)(?:^|[^0-9])v?([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?`)
 
 type environmentVersion struct {
