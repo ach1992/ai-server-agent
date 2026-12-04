@@ -56,6 +56,7 @@ type RepositoryState struct {
 type RepositoryDiscoveryError struct {
 	Path      string `json:"path"`
 	ErrorCode string `json:"error_code"`
+	Error     string `json:"error,omitempty"`
 }
 
 type workspaceTestHooks struct {

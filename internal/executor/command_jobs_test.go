@@ -1307,3 +1307,87 @@ func TestStructuredJobExpiredExtensionsCleanup(t *testing.T) {
 		}
 	}
 }
+
+func TestJobRetentionBatchesTerminalInventoryAndRechecksExpiry(t *testing.T) {
+	s, jobs, claims := verifiedStopFixture(t)
+	bin := strings.Split(os.Getenv("PATH"), ":")[0]
+	count := filepath.Join(bin, "calls")
+	script := "#!/bin/sh\ncase \"$1\" in\n list-units) printf '%s\\n' \"$*\" >> " + shellQuote(count) + "; case \"$*\" in *'ai-job-990000.service') printf 'ai-job-990000.service loaded active running test\\n';; esac ;;\n *) exit 64 ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-time.Hour)
+	for i := 0; i <= maxCompletedJobArtifacts; i++ {
+		id := fmt.Sprintf("%d", 990000+i)
+		paths := jobPathsFor(jobs, id)
+		if err := os.WriteFile(paths.status, []byte("0\n"), 0640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(paths.log, []byte(id), 0640); err != nil {
+			t.Fatal(err)
+		}
+		stamp := base.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(paths.status, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.cleanupCompletedJobArtifacts(jobs, claims); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := os.ReadFile(count)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(calls)), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "ai-job-*.service") || !strings.Contains(lines[1], "ai-job-990000.service") {
+		t.Fatalf("expected one batch and one exact expiry check, got %q", calls)
+	}
+	if _, err := os.Stat(jobPathsFor(jobs, "990000").log); err != nil {
+		t.Fatalf("late active unit lost its log: %v", err)
+	}
+	t.Logf("33 terminal records: old classification required 33 probes, new classification + expiry recheck used %d", len(lines))
+}
+
+func TestJobRetentionBatchFailurePreservesTerminalEvidence(t *testing.T) {
+	s, jobs, claims := verifiedStopFixture(t)
+	bin := strings.Split(os.Getenv("PATH"), ":")[0]
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nexit 2\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	paths := jobPathsFor(jobs, "990001")
+	if err := os.WriteFile(paths.status, []byte("0\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.log, []byte("evidence"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cleanupCompletedJobArtifacts(jobs, claims); err == nil {
+		t.Fatal("unavailable inventory treated as absence")
+	}
+	b, err := os.ReadFile(paths.log)
+	if err != nil || string(b) != "evidence" {
+		t.Fatalf("evidence lost: %q %v", b, err)
+	}
+}
+
+func TestJobRetentionFallsBackToExactInventory(t *testing.T) {
+	s, jobs, claims := verifiedStopFixture(t)
+	bin := strings.Split(os.Getenv("PATH"), ":")[0]
+	script := "#!/bin/sh\ncase \"$*\" in *'ai-job-*.service') exit 2;; *'ai-job-990001.service') exit 0;; *) exit 64;; esac\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	paths := jobPathsFor(jobs, "990001")
+	if err := os.WriteFile(paths.status, []byte("0\n"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.log, []byte("evidence"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cleanupCompletedJobArtifacts(jobs, claims); err != nil {
+		t.Fatalf("failed aggregate introduced a new restriction: %v", err)
+	}
+	if b, err := os.ReadFile(paths.log); err != nil || string(b) != "evidence" {
+		t.Fatalf("evidence lost: %q %v", b, err)
+	}
+}

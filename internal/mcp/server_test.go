@@ -371,8 +371,16 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 				t.Fatal("repository_discover must remain local-only")
 			}
 			in, _ := json.Marshal(tool.InputSchema)
-			if !strings.Contains(string(in), "\"remote_identity\"") {
-				t.Fatalf("repository_discover input schema missing remote_identity: %s", in)
+			for _, field := range []string{"remote_identity", "path", "after", "limit"} {
+				if !strings.Contains(string(in), `"`+field+`"`) {
+					t.Fatalf("repository_discover input schema missing %q: %s", field, in)
+				}
+			}
+			out, _ := json.Marshal(tool.OutputSchema)
+			for _, field := range []string{"repository_scan_root", "repository_after", "repository_next_after", "discovery_truncated", "repository_errors"} {
+				if !strings.Contains(string(out), `"`+field+`"`) {
+					t.Fatalf("repository_discover output schema missing %q: %s", field, out)
+				}
 			}
 		case "repository_inspect":
 			foundRepositoryInspect = true

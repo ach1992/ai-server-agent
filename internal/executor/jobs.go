@@ -141,8 +141,9 @@ type jobLogWriter struct {
 }
 
 type completedJobArtifact struct {
-	id      string
-	modTime time.Time
+	id           string
+	modTime      time.Time
+	retainedData bool
 }
 
 func (s *Server) startJobBounded(req Request) (resp Response) {
@@ -1316,6 +1317,10 @@ func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDi
 		return err
 	}
 	completed := []completedJobArtifact{}
+	// Ordinary terminal jobs have already retired their command handoffs.
+	// Collect those observations before a single PID1 inventory rather than
+	// spawning systemctl once for every retained terminal record.
+	var observedTerminal []completedJobArtifact
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1343,6 +1348,16 @@ func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDi
 		artifact, err := s.hasRetainedArtifact(paths, status)
 		if err != nil {
 			return err
+		}
+		_, numericErr := strconv.Atoi(status)
+		knownTerminal := status == jobStatusUnknown || status == jobStatusStopped || numericErr == nil
+		if !artifact && knownTerminal {
+			if _, err := os.Lstat(paths.command); os.IsNotExist(err) {
+				observedTerminal = append(observedTerminal, completedJobArtifact{id: id, modTime: modTime})
+				continue
+			} else if err != nil {
+				return err
+			}
 		}
 		if !artifact {
 			active, err := jobUnitActiveContext(ctx, id)
@@ -1387,7 +1402,29 @@ func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDi
 		if err := removeTerminalCommandHandoff(paths.command); err != nil {
 			return err
 		}
-		completed = append(completed, completedJobArtifact{id: id, modTime: modTime})
+		completed = append(completed, completedJobArtifact{id: id, modTime: modTime, retainedData: artifact})
+	}
+	if len(observedTerminal) > 0 {
+		ids, inventoryErr := activeAgentUnitIDsContext(ctx)
+		active := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			active[id] = true
+		}
+		for _, job := range observedTerminal {
+			isActive := active[job.id]
+			// An unavailable or malformed aggregate observation cannot impose a
+			// new restriction on an otherwise valid exact-unit recovery.
+			if inventoryErr != nil {
+				var err error
+				isActive, err = jobUnitActiveContext(ctx, job.id)
+				if err != nil {
+					return err
+				}
+			}
+			if !isActive {
+				completed = append(completed, job)
+			}
+		}
 	}
 	sort.Slice(completed, func(i, j int) bool { return completed[i].modTime.After(completed[j].modTime) })
 	if len(completed) > maxCompletedJobArtifacts {
@@ -1396,6 +1433,19 @@ func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDi
 				return err
 			}
 			paths := jobPathsFor(jobsDir, old.id)
+			// The batch is an optimization for classification, never affirmative
+			// stop evidence. Before destructive expiry, recheck this exact unit
+			// (except root-owned non-process artifacts). Preserve a unit that
+			// appeared after the earlier observation.
+			if !old.retainedData {
+				active, err := jobUnitActiveContext(ctx, old.id)
+				if err != nil {
+					return err
+				}
+				if active {
+					continue
+				}
+			}
 			if err := removeJobPaths(paths); err != nil {
 				return err
 			}

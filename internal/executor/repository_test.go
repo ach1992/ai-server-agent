@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -687,5 +688,97 @@ func TestRepositoryMutationAuditIncludesServerDerivedPrincipal(t *testing.T) {
 	}
 	if strings.Contains(string(b), req.WorktreePath) || strings.Contains(string(b), req.Branch) {
 		t.Fatalf("raw repository mutation identity leaked instead of keyed fingerprint: %s", b)
+	}
+}
+
+func TestRepositoryDiscoveryPagedDeepAndScoped(t *testing.T) {
+	s, root := repositoryTestServer(t)
+	repos := []string{"a/x", "a-", "deep/one/two/three/four/five/six/repo", "z"}
+	for _, p := range repos {
+		initFixtureRepo(t, filepath.Join(root, p))
+	}
+	initFixtureRepo(t, filepath.Join(root, ".hidden", "repo"))
+	initFixtureRepo(t, filepath.Join(root, "a/x", "nested"))
+	var paths []string
+	req := Request{Limit: 1}
+	for i := 0; i < 10; i++ {
+		resp := s.repositoryDiscoverContext(context.Background(), req)
+		if !resp.OK || len(resp.RepositoryErrors) != 0 {
+			t.Fatalf("page %d: %+v", i, resp)
+		}
+		for _, r := range resp.Repositories {
+			rel, _ := filepath.Rel(root, r.Root)
+			paths = append(paths, rel)
+		}
+		if resp.RepositoryNextAfter == nil {
+			break
+		}
+		if !resp.DiscoveryTruncated || *resp.RepositoryNextAfter == req.RepositoryAfter {
+			t.Fatalf("no continuation progress: %+v", resp)
+		}
+		req.RepositoryAfter = *resp.RepositoryNextAfter
+	}
+	if strings.Join(paths, ",") != strings.Join(repos, ",") {
+		t.Fatalf("ordered discovery: %v; want %v", paths, repos)
+	}
+	for _, path := range []string{".hidden", "a/x/nested"} {
+		resp := s.repositoryDiscoverContext(context.Background(), Request{RepositoryPath: path})
+		if !resp.OK || len(resp.Repositories) != 1 {
+			t.Fatalf("scope %s: %+v", path, resp)
+		}
+	}
+	for _, req := range []Request{{RepositoryPath: ".."}, {RepositoryAfter: discoveryCursor(root, "", "../outside")}, {RepositoryAfter: "%bad"}, {RepositoryAfter: discoveryCursor(root, "wrong-filter", "a/x")}, {RepositoryPath: "a", RepositoryAfter: discoveryCursor(root, "", "a/x")}, {Limit: -1}} {
+		if resp := s.repositoryDiscoverContext(context.Background(), req); resp.OK {
+			t.Fatalf("accepted invalid scope/cursor: %+v", req)
+		}
+	}
+}
+
+func TestRepositoryDiscoveryContinuesPastOldMarkerLimit(t *testing.T) {
+	s, root := repositoryTestServer(t)
+	for i := 0; i < 130; i++ {
+		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("invalid-%03d", i), ".git"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := filepath.Join(root, "z-valid")
+	initFixtureRepo(t, want)
+	req := Request{}
+	errorsSeen, found := 0, false
+	for i := 0; i < 10; i++ {
+		resp := s.repositoryDiscoverContext(context.Background(), req)
+		if !resp.OK {
+			t.Fatalf("page: %+v", resp)
+		}
+		errorsSeen += len(resp.RepositoryErrors)
+		if len(resp.RepositoryErrors) > 0 && !resp.DiscoveryTruncated {
+			t.Fatal("errors concealed partial coverage")
+		}
+		for _, r := range resp.Repositories {
+			if r.Root == want {
+				found = true
+			}
+		}
+		if resp.RepositoryNextAfter == nil {
+			break
+		}
+		if *resp.RepositoryNextAfter == req.RepositoryAfter {
+			t.Fatal("cursor failed to advance")
+		}
+		req.RepositoryAfter = *resp.RepositoryNextAfter
+	}
+	if errorsSeen != 130 || !found {
+		t.Fatalf("errors=%d found=%t", errorsSeen, found)
+	}
+}
+
+func TestRepositoryDiscoveryCancelledDoesNotClaimComplete(t *testing.T) {
+	s, root := repositoryTestServer(t)
+	initFixtureRepo(t, filepath.Join(root, "repo"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp := s.repositoryDiscoverContext(ctx, Request{})
+	if resp.OK && !resp.DiscoveryTruncated {
+		t.Fatalf("cancelled scan claimed completeness: %+v", resp)
 	}
 }

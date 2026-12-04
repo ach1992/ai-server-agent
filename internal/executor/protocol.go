@@ -59,6 +59,7 @@ type Request struct {
 	Mode               uint32               `json:"mode,omitempty"`
 	FileVersion        string               `json:"file_version,omitempty"`
 	MustNotExist       bool                 `json:"must_not_exist,omitempty"`
+	RepositoryAfter    string               `json:"repository_after,omitempty"`
 	RepositoryPath     string               `json:"repository_path,omitempty"`
 	WorktreePath       string               `json:"worktree_path,omitempty"`
 	Branch             string               `json:"branch,omitempty"`
@@ -201,6 +202,9 @@ type Response struct {
 	Repository          *RepositoryState           `json:"repository,omitempty"`
 	Repositories        []RepositoryState          `json:"repositories,omitempty"`
 	RepositoryErrors    []RepositoryDiscoveryError `json:"repository_errors,omitempty"`
+	RepositoryScanRoot  string                     `json:"repository_scan_root,omitempty"`
+	RepositoryAfter     string                     `json:"repository_after,omitempty"`
+	RepositoryNextAfter *string                    `json:"repository_next_after,omitempty"`
 	DiscoveryTruncated  bool                       `json:"discovery_truncated,omitempty"`
 	GeneratedAt         time.Time                  `json:"generated_at,omitempty"`
 }

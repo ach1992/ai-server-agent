@@ -8,6 +8,9 @@ import (
 )
 
 type RepositoryDiscoverInput struct {
+	Path           string `json:"path,omitempty" jsonschema:"Optional directory inside the workspace to scan explicitly; defaults to workspace root"`
+	After          string `json:"after,omitempty" jsonschema:"Opaque repository_next_after from a consumed page; reuse the same path and remote_identity"`
+	Limit          int    `json:"limit,omitempty" jsonschema:"Requested maximum items per page including scan errors; default 64, response byte budget may yield fewer"`
 	RemoteIdentity string `json:"remote_identity,omitempty" jsonschema:"Optional Git remote URL or canonical host/path identity used only to filter local discovery; no network access is performed"`
 }
 
@@ -38,12 +41,13 @@ type WorktreeRemoveInput struct {
 func (s *Server) registerRepositoryTools() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "repository_discover",
-		Description: "Discover Git repositories and worktrees with state under the workspace. remote_identity filters local results only; no network fetch.",
+		Description: "Discover local Git repositories/worktrees with resumable pages; path scopes the scan, after continues a consumed page, remote_identity filters local results; no network fetch.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RepositoryDiscoverInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{
 			Action:         "repository_discover",
 			RemoteIdentity: input.RemoteIdentity,
+			RepositoryPath: input.Path, RepositoryAfter: input.After, Limit: input.Limit,
 		})
 		if err != nil {
 			return executorTransportErrorResult(err)

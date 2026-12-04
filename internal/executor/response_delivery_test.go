@@ -277,3 +277,15 @@ func TestInspectionReportRetentionReusesBoundedCancelableAdmission(t *testing.T)
 	}
 	t.Log("REPORT_RETENTION_ADMISSION_PASS active=2 waiters=2 excess_refused=true canceled=2 recovered=2 leaked=0")
 }
+
+func TestRepositoryDeliveryFailureKeepsUnconsumedCursor(t *testing.T) {
+	next := "next"
+	resp := Response{OK: true, Status: "partial", RepositoryScanRoot: "/work", RepositoryAfter: "before", RepositoryNextAfter: &next, Repositories: []RepositoryState{{Root: "/work/repo"}}}
+	got := responseDeliveryFailure(resp, "response_too_large", "oversized")
+	if got.OK || got.RepositoryNextAfter == nil || *got.RepositoryNextAfter != "before" || !got.DiscoveryTruncated || !strings.Contains(got.OperatorHint, "Do not advance") {
+		t.Fatalf("lost continuation: %+v", got)
+	}
+	if *resp.RepositoryNextAfter != "next" {
+		t.Fatal("original response mutated")
+	}
+}

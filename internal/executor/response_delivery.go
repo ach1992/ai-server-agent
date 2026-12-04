@@ -69,6 +69,7 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	omit("approval", resp.Approval != nil)
 	outputOmitted := resp.Output != "" || resp.BytesReturned > 0
 	eventsOmitted := len(resp.TerminalEvents) != 0
+	repositoriesOmitted := len(resp.Repositories)+len(resp.RepositoryErrors) > 0
 	if resp.Output != "" {
 		resp.Truncated = true
 	}
@@ -112,6 +113,11 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	}
 	if resp.Stderr != nil && resp.Stderr.JobID != "" {
 		hint += " Retrieve the separately retained stderr using stderr.job_id."
+	}
+	if resp.RepositoryScanRoot != "" && repositoriesOmitted {
+		resp.RepositoryNextAfter = &resp.RepositoryAfter
+		resp.DiscoveryTruncated = true
+		hint += " Repository page omitted; retry the same path, filter and after with a smaller limit. Do not advance over undelivered items."
 	}
 	if resp.RequestedCursor != nil && eventsOmitted {
 		resp.NextCursor = *resp.RequestedCursor
