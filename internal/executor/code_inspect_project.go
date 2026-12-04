@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/systemexec"
@@ -17,7 +16,8 @@ import (
 // source or an ordered multi-source query batch. The project/native
 // toolchain owns Cargo semantics. No project configuration is executed by the passive code tools.
 type ProjectCodeSpec struct {
-	Queries           []ProjectCodeQuery `json:"queries" jsonschema:"Ordered semantic queries in one fresh native project session; each may select another exact source version"`
+	Operation         string             `json:"operation,omitempty" jsonschema:"inspect (default), list, status, close; recovery addresses only the original project session"`
+	Queries           []ProjectCodeQuery `json:"queries,omitempty" jsonschema:"Ordered semantic queries in one fresh native project session; each may select another exact source version"`
 	Analyzer          string             `json:"analyzer,omitempty" jsonschema:"Optional installed rust-analyzer executable name or path; default ordinary worker PATH selection"`
 	Features          []string           `json:"features,omitempty" jsonschema:"Optional native Cargo feature names; omitted preserves analyzer/project defaults"`
 	AllFeatures       bool               `json:"all_features,omitempty" jsonschema:"Analyze all native Cargo features instead of an explicit feature list"`
@@ -100,6 +100,9 @@ func validateProjectCode(spec *ProjectCodeSpec, req Request) error {
 	if spec == nil || req.Root || req.Approval || req.PrincipalID == "" || req.PrincipalClass == "" || req.FileVersion == "" || req.Workspace == "" {
 		return errors.New("authenticated worker, explicit workspace/source version and project queries required")
 	}
+	if (spec.Operation != "" && spec.Operation != "inspect") || req.SessionID != "" {
+		return errors.New("inspect starts a fresh batch; use status/close for recovery")
+	}
 	if len(spec.Queries) == 0 || (spec.AllFeatures && len(spec.Features) != 0) {
 		return errors.New("queries required; select explicit features or all features")
 	}
@@ -155,6 +158,9 @@ func projectRustProfile(spec ProjectCodeSpec, manifest string) lspInspectionProf
 }
 
 func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp Response) {
+	if req.ProjectCode != nil && req.ProjectCode.Operation != "" && req.ProjectCode.Operation != "inspect" {
+		return s.recoverProjectSession(req)
+	}
 	if err := validateProjectCode(req.ProjectCode, req); err != nil {
 		return fileError("invalid_project_code_request", "validation", err)
 	}
@@ -256,27 +262,25 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 	// The trusted env launcher executes the chosen ordinary worker path only
 	// AFTER credential drop by the existing broker. Never use worker PATH for
 	// the privileged process, passive adapters, or root-owned terminal backend.
-	id, err := s.workerStdioSession(req, "lsp", workspace, systemexec.SQLLensEnv,
+	id, err := s.workerStdioSession(req, projectLSPKind, workspace, systemexec.SQLLensEnv,
 		"PATH="+executionPath(home, false), "RUSTUP_AUTO_INSTALL=0", binary)
 	if err != nil {
-		return fileError("rust_project_session_unavailable", "runtime", err)
+		failure := fileError("rust_project_session_unavailable", "runtime", err)
+		if id != "" {
+			// The shared broker can return a real started identity with an
+			// audit failure. Never lose it or claim launch never occurred.
+			if entry, lookupErr := s.sessions.getForCleanup(req, id); lookupErr == nil {
+				return s.finishProjectSession(req, entry, failure)
+			}
+			return projectSessionRecoveryError(id, "project startup outcome unverified", err)
+		}
+		return failure
 	}
 	entry, err := s.sessions.getForCleanup(req, id)
 	if err != nil {
-		_ = s.workerStdioClose(req, id)
-		return fileError("rust_project_session_unavailable", "state", err)
+		return projectSessionRecoveryError(id, "project session identity unavailable", err)
 	}
-	defer func() {
-		closeErr := s.workerStdioClose(req, id)
-		if !resp.OK || closeErr != nil {
-			resp.Stderr = sessionNativeDiagnostics(entry)
-		}
-		if err := closeErr; err != nil {
-			resp.OK, resp.Status, resp.SessionID = false, "cleanup_unverified", id
-			resp.ErrorCode, resp.ReasonCode, resp.ErrorClass = "code_project_cleanup_unverified", "code_project_cleanup_unverified", "state"
-			resp.Error = strings.TrimSpace(resp.Error + "; " + err.Error())
-		}
-	}()
+	defer func() { resp = s.finishProjectSession(req, entry, resp) }()
 	wire := newLSPWire(s, req, id)
 	wire.projectMode = true
 	profile := projectRustProfile(spec, filepath.Join(workspace, "Cargo.toml"))

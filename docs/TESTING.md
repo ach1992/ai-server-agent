@@ -772,7 +772,7 @@ multi-source switch/reopen with monotonic document generations, stale secondary
 source and target version conflicts, versioned cross-crate rename planning,
 rejection of stale plans before writes, preservation of external edits, native
 compilation, cancellation, session cleanup and actual
-authenticated MCP transport. Require the named PASS results, not SKIP;
+authenticated MCP transport. The recovery regression exercises original principal/class/workspace, passive-session exclusion, observation without idle renewal, startup and close audit failure, native exit diagnostics and close after the source directory disappears. The actual bearer MCP test reconnects a second client to list, inspect and close an intentionally stalled worker analyzer, verifies the original request fails and the live broker record disappears. This is recovery of the same running Executor, not durable reattachment to an analyzer across Executor restart. Require the named PASS results, not SKIP;
 this is not proof of installed Stable behavior. The existing real passive
 Rust test independently verifies source-only Edition 2024, declaration
 version invalidation, and that project build scripts and wrapper configuration

@@ -392,6 +392,103 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 		if stale.OK || stale.ErrorCode != "file_changed" {
 			t.Fatalf("stale native source accepted: %+v", stale)
 		}
+		// A lost/in-flight project request must be discoverable and stoppable
+		// through the same authenticated project API, not raw LSP access.
+		// Use a deliberate non-responding worker adapter to make the
+		// interleaving deterministic without racing native initialization.
+		stalledAnalyzer := filepath.Join(cfg.WorkspaceDir, "stalled-analyzer")
+		if err := os.WriteFile(stalledAnalyzer, []byte("#!/bin/sh\nprintf 'fixture analyzer waiting\\n' >&2\nexec sleep 60\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		current, _ := call("workspace_stat", map[string]any{"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs"})
+		if !current.OK {
+			t.Fatalf("current source: %+v", current)
+		}
+		activeCtx, stopActive := context.WithCancel(ctx)
+		defer stopActive()
+		type activeResult struct {
+			result *mcpsdk.CallToolResult
+			err    error
+		}
+		active := make(chan activeResult, 1)
+		go func() {
+			r, err := session.CallTool(activeCtx, &mcpsdk.CallToolParams{Name: "code_project_inspect", Arguments: map[string]any{
+				"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs", "file_version": current.FileVersion,
+				"analyzer": stalledAnalyzer, "queries": []map[string]any{{"method": "symbols"}},
+			}})
+			active <- activeResult{r, err}
+		}()
+		// Reconnect the SDK client under the same principal. Recovery does
+		// not rely on the original MCP connection or native RPC cursor.
+		recovery := connect()
+		defer recovery.Close()
+		recoverCall := func(op, id string) executor.Response {
+			t.Helper()
+			args := map[string]any{"workspace": cfg.WorkspaceDir, "operation": op}
+			if id != "" {
+				args["session_id"] = id
+			}
+			result, err := recovery.CallTool(ctx, &mcpsdk.CallToolParams{Name: "code_project_inspect", Arguments: args})
+			if err != nil {
+				t.Fatalf("recovery %s: %v", op, err)
+			}
+			data, err := json.Marshal(result.StructuredContent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reply executor.Response
+			if json.Unmarshal(data, &reply) != nil || result.IsError == reply.OK {
+				t.Fatalf("recovery %s: %+v", op, result)
+			}
+			return reply
+		}
+		id := ""
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+			list := recoverCall("list", "")
+			// Explicit tags for the snake_case transport identity.
+			var listed []struct {
+				ID     string `json:"session_id"`
+				Status string `json:"status"`
+			}
+			if !list.OK || json.Unmarshal([]byte(list.Output), &listed) != nil {
+				t.Fatalf("recovery list: %+v", list)
+			}
+			if len(listed) > 1 {
+				t.Fatalf("unexpected leaked sessions: %s", list.Output)
+			}
+			if len(listed) == 1 && listed[0].Status == "running" {
+				status := recoverCall("status", listed[0].ID)
+				if status.OK && status.Stderr != nil && strings.Contains(status.Stderr.Output, "fixture analyzer waiting") {
+					id = listed[0].ID
+					break
+				}
+			}
+			select {
+			case unexpected := <-active:
+				t.Fatalf("stalled request completed before recovery: %+v", unexpected)
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		if id == "" {
+			t.Fatal("active project session not discoverable")
+		}
+		closed := recoverCall("close", id)
+		if !closed.OK || closed.Status != "closed" {
+			t.Fatalf("reconnected close: %+v", closed)
+		}
+		select {
+		case interrupted := <-active:
+			if interrupted.err != nil || interrupted.result == nil || !interrupted.result.IsError {
+				t.Fatalf("interrupted project call reported success or lost response: %+v", interrupted)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("original project operation did not terminate")
+		}
+		list := recoverCall("list", "")
+		if !list.OK || list.Output != "[]" {
+			t.Fatalf("project session leaked after close: %+v", list)
+		}
+		t.Log("REAL_PROJECT_SESSION_RECOVERY_MCP_PASS")
 		t.Logf("REAL_AUTHENTICATED_RUST_PROJECT_MCP_PASS duration=%dms", result.DurationMS)
 		return
 	}

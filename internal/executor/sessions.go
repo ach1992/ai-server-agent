@@ -427,7 +427,7 @@ func (s *Server) startProcessSessionWithOptions(req Request, kind, workspace, bi
 	if s.sessions == nil || req.PrincipalID == "" || req.PrincipalClass == "" || req.Root != (terminal != nil && terminal.root) || (req.Approval != req.Root && !recoveredRoot) {
 		return "", errors.New("session requires authenticated worker authority")
 	}
-	if kind != "lsp" && kind != "dap" && kind != "browser" && kind != "local_mcp" && (kind != "terminal" || terminal == nil) {
+	if kind != "lsp" && kind != projectLSPKind && kind != "dap" && kind != "browser" && kind != "local_mcp" && (kind != "terminal" || terminal == nil) {
 		return "", errors.New("unsupported session kind")
 	}
 	if !filepath.IsAbs(binary) || len(binary) > 4096 || len(args) > 64 {
@@ -963,7 +963,7 @@ func sessionNativeDiagnostics(e *stdioSession) *ProgramStream {
 }
 
 func stdioOutputCapacity(kind string) (bytes, events int) {
-	if kind == "browser" || kind == "lsp" {
+	if kind == "browser" || kind == "lsp" || kind == projectLSPKind {
 		return largeStdioOutputBytes, largeStdioOutputEvents
 	}
 	return maxStdioOutputBytes, maxStdioOutputEvents
