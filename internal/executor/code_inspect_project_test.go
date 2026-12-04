@@ -47,7 +47,7 @@ func TestProjectCodeRequiresExplicitWorkerAndValidQueries(t *testing.T) {
 			t.Fatalf("invalid query accepted: %+v", invalid)
 		}
 	}
-	profile := projectRustProfile(ProjectCodeSpec{Features: []string{"fast"}, NoDefaultFeatures: true, Target: "native-target"}, "/workspace/Cargo.toml")
+	profile := projectRustProfile(ProjectCodeSpec{Features: []string{"fast"}, NoDefaultFeatures: true, Target: "native-target"}, "/workspace/Cargo.toml", projectArtifactScanHint{})
 	raw, _ := json.Marshal(profile.initOptions)
 	for _, want := range []string{`"linkedProjects":["/workspace/Cargo.toml"]`, `"buildScripts":{"enable":true}`, `"procMacro":{"enable":true}`, `"features":["fast"]`, `"noDefaultFeatures":true`, `"target":"native-target"`, `"cachePriming":{"enable":false}`} {
 		if !strings.Contains(string(raw), want) {
@@ -55,7 +55,7 @@ func TestProjectCodeRequiresExplicitWorkerAndValidQueries(t *testing.T) {
 		}
 	}
 	eager := true
-	explicit := projectRustProfile(ProjectCodeSpec{CachePriming: &eager}, "/workspace/Cargo.toml")
+	explicit := projectRustProfile(ProjectCodeSpec{CachePriming: &eager}, "/workspace/Cargo.toml", projectArtifactScanHint{})
 	raw, _ = json.Marshal(explicit.initOptions)
 	if !strings.Contains(string(raw), `"cachePriming":{"enable":true}`) {
 		t.Fatalf("explicit eager priming lost: %s", raw)
@@ -216,6 +216,9 @@ func TestCodeInspectRealRustProjectBatch(t *testing.T) {
 	}
 	// The caller may select eager native priming for a broad batch. Compare
 	// actual semantic outputs on identical source versions and context.
+	if report.ArtifactScanHint.Status != "requested" || report.ArtifactScanHint.ExcludeDirectory != filepath.Join(workspace, "target") {
+		t.Fatalf("native default target hint missing: %+v", report.ArtifactScanHint)
+	}
 	lazy := report
 	eagerPriming := true
 	req.ProjectCode.CachePriming = &eagerPriming
@@ -255,6 +258,30 @@ func TestCodeInspectRealRustProjectBatch(t *testing.T) {
 	if err := os.WriteFile(externalInput, []byte("u32"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	// Exercise native project-owned target-dir (including spaces), without
+	// deleting the original warm artifacts or changing Cargo's selection.
+	configDir := filepath.Join(workspace, ".cargo")
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(configDir, "config.toml")
+	if err := os.WriteFile(configPath, []byte("[build]\ntarget-dir = \"build output\"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req.ProjectCode.Queries = []ProjectCodeQuery{{Method: "hover", Character: strings.Index(source, "GENERATED") + 1}}
+	for _, eager := range []bool{false, true} {
+		req.ProjectCode.CachePriming = &eager
+		actual := call()
+		if actual.ArtifactScanHint.Status != "requested" || actual.ArtifactScanHint.ExcludeDirectory != filepath.Join(workspace, "build output") ||
+			!strings.Contains(string(actual.Results[0].Result), "GENERATED") || !strings.Contains(string(actual.Results[0].Result), "u32") {
+			t.Fatalf("custom native target semantic failure: hint=%+v result=%s", actual.ArtifactScanHint, actual.Results[0].Result)
+		}
+	}
+	t.Log("REAL_RUST_CUSTOM_TARGET_WARM_PASS")
+	if err := os.Remove(configPath); err != nil {
+		t.Fatal(err)
+	}
+	req.ProjectCode.CachePriming = nil
 	req.ProjectCode.Queries = originalQueries
 	// Multi-source reuse: two actual crates and a return to the original
 	// source in one native session. Every selected source is version-pinned.

@@ -322,6 +322,13 @@ func provisionPrivateHostFD(secret string) (*os.File, error) {
 }
 
 func (s *Server) runContext(parent context.Context, req Request) Response {
+	return s.runContextWithCommand(parent, req, s.commandContext)
+}
+
+// Internal native probes may select the same already-worker execution
+// identity as the stdio broker. Admission, auditing, output retention,
+// cancellation and process-group cleanup remain the single run pipeline.
+func (s *Server) runContextWithCommand(parent context.Context, req Request, command func(context.Context, Request) (*exec.Cmd, policy.Decision)) Response {
 	started := time.Now()
 	if bad := executionInputError(req); bad != nil {
 		bad.DurationMS = time.Since(started).Milliseconds()
@@ -345,7 +352,7 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		}
 		req.Workspace = cwd
 	}
-	cmd, dec := s.commandContext(ctx, req)
+	cmd, dec := command(ctx, req)
 	var secretValue string
 	if req.CredentialRef != "" {
 		if !req.Root || req.PrincipalID == "" || req.PrincipalClass == "" {

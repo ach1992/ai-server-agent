@@ -44,23 +44,24 @@ type projectCodeResult struct {
 }
 
 type projectCodeReport struct {
-	Mode                  string              `json:"mode"`
-	GraphStatus           string              `json:"graph_status"`
-	RequestedCargo        map[string]any      `json:"requested_cargo"`
-	RootInputVersions     map[string]string   `json:"root_input_versions"`
-	UnverifiedRootInputs  []string            `json:"unverified_root_inputs,omitempty"`
-	DiagnosticsScope      string              `json:"diagnostics_scope"`
-	ContextConsistency    string              `json:"context_consistency"`
-	Analyzer              string              `json:"analyzer"`
-	ServerInfo            json.RawMessage     `json:"server_info,omitempty"`
-	ManifestVersion       string              `json:"manifest_version"`
-	FileVersion           string              `json:"file_version"`
-	SourceVersions        map[string]string   `json:"source_versions"`
-	RequestedQueries      int                 `json:"requested_queries"`
-	Results               []projectCodeResult `json:"results"`
-	Complete              bool                `json:"complete"`
-	RequestedCachePriming bool                `json:"requested_cache_priming"`
-	InitializationMS      int64               `json:"initialization_ms"`
+	Mode                  string                  `json:"mode"`
+	GraphStatus           string                  `json:"graph_status"`
+	RequestedCargo        map[string]any          `json:"requested_cargo"`
+	RootInputVersions     map[string]string       `json:"root_input_versions"`
+	UnverifiedRootInputs  []string                `json:"unverified_root_inputs,omitempty"`
+	DiagnosticsScope      string                  `json:"diagnostics_scope"`
+	ContextConsistency    string                  `json:"context_consistency"`
+	Analyzer              string                  `json:"analyzer"`
+	ServerInfo            json.RawMessage         `json:"server_info,omitempty"`
+	ManifestVersion       string                  `json:"manifest_version"`
+	FileVersion           string                  `json:"file_version"`
+	SourceVersions        map[string]string       `json:"source_versions"`
+	RequestedQueries      int                     `json:"requested_queries"`
+	Results               []projectCodeResult     `json:"results"`
+	Complete              bool                    `json:"complete"`
+	RequestedCachePriming bool                    `json:"requested_cache_priming"`
+	ArtifactScanHint      projectArtifactScanHint `json:"artifact_scan_hint"`
+	InitializationMS      int64                   `json:"initialization_ms"`
 }
 
 type rustProjectStatus struct {
@@ -137,7 +138,7 @@ func (spec ProjectCodeSpec) eagerCachePriming() bool {
 	return spec.CachePriming != nil && *spec.CachePriming
 }
 
-func projectRustProfile(spec ProjectCodeSpec, manifest string) lspInspectionProfile {
+func projectRustProfile(spec ProjectCodeSpec, manifest string, hint projectArtifactScanHint) lspInspectionProfile {
 	cargo := map[string]any{"buildScripts": map[string]any{"enable": true}}
 	if spec.AllFeatures {
 		cargo["features"] = "all"
@@ -159,6 +160,12 @@ func projectRustProfile(spec ProjectCodeSpec, manifest string) lspInspectionProf
 		// an editor index for hours. Preserve native semantic computation,
 		// but avoid speculative eager cache warming unless requested.
 		"cachePriming": map[string]any{"enable": spec.eagerCachePriming()},
+	}
+	if hint.ExcludeDirectory != "" {
+		// Native OUT_DIR roots are still loaded explicitly by rust-analyzer.
+		// Avoid assigning existing build artifacts to the encompassing source
+		// root during the first scan of a virtual Cargo workspace.
+		settings["files"] = map[string]any{"excludeDirs": []string{hint.ExcludeDirectory}}
 	}
 	return lspInspectionProfile{
 		extensions:  rustLSPSelectionProfile.extensions,
@@ -269,6 +276,15 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 		resp.DurationMS = time.Since(started).Milliseconds()
 		resp = s.finishActionAudit(req, "code_project_inspect", "worker", workspace+"\x00"+path+"\x00"+string(intent), "developer_session", started, resp)
 	}()
+	hint, blocked := s.projectCargoArtifactHint(ctx, req, home, sourceVersions)
+	if blocked != nil {
+		return *blocked
+	}
+	if err := ctx.Err(); err != nil {
+		r := fileError("rust_project_initialization_canceled", "context", err)
+		r.TimedOut = errors.Is(err, context.DeadlineExceeded)
+		return r
+	}
 	// The trusted env launcher executes the chosen ordinary worker path only
 	// AFTER credential drop by the existing broker. Never use worker PATH for
 	// the privileged process, passive adapters, or root-owned terminal backend.
@@ -293,7 +309,7 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 	defer func() { resp = s.finishProjectSession(req, entry, resp) }()
 	wire := newLSPWire(s, req, id)
 	wire.projectMode = true
-	profile := projectRustProfile(spec, filepath.Join(workspace, "Cargo.toml"))
+	profile := projectRustProfile(spec, filepath.Join(workspace, "Cargo.toml"), hint)
 	wire.staticConfiguration = profile.staticConfiguration
 	caps, err := initializeInspection(ctx, wire, profile, workspace)
 	if err != nil {
@@ -366,8 +382,8 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 		FileVersion: req.FileVersion, SourceVersions: sourceVersions, RequestedQueries: len(spec.Queries),
 		Results: make([]projectCodeResult, 0), InitializationMS: time.Since(started).Milliseconds(),
 		RequestedCargo:        map[string]any{"features": spec.Features, "all_features": spec.AllFeatures, "no_default_features": spec.NoDefaultFeatures, "target": spec.Target},
-		RequestedCachePriming: spec.eagerCachePriming(),
-		RootInputVersions:     map[string]string{}, DiagnosticsScope: "native_lsp_only; not a Cargo check or test result"}
+		RequestedCachePriming: spec.eagerCachePriming(), ArtifactScanHint: hint,
+		RootInputVersions: map[string]string{}, DiagnosticsScope: "native_lsp_only; not a Cargo check or test result"}
 	observed := make(map[string]string, len(sourceVersions))
 	for name, version := range sourceVersions {
 		observed[name] = version
