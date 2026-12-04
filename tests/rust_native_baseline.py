@@ -6,6 +6,7 @@ native stdout/stderr stream beside the summary in the requested output parent.
 Python is only a benchmark driver, not an Agent runtime dependency.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -154,11 +155,119 @@ def run(args, cwd, output, name, env, expect_success=True, target=None):
     return result
 
 
+def worktree_cache(cargo, env, output, repetitions, toolchain):
+    """Test native target reuse and artifact identity in disposable Git worktrees.
+
+    This is an offline local fixture, not a proposal to share arbitrary project
+    artifacts. In particular, a common target/debug executable is not owned by
+    the caller's worktree merely because a previous Cargo command succeeded.
+    """
+    measurements = []
+    with tempfile.TemporaryDirectory(prefix="rust-worktree-fixture-", dir=Path.cwd()) as tmp:
+        root = Path(tmp)
+        a, b = root / "a", root / "b"
+        a.mkdir()
+        for name, source in FILES.items():
+            path = a / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source, encoding="utf-8")
+        if toolchain:
+            (a / "rust-toolchain.toml").write_text(
+                "[toolchain]\nchannel = " + json.dumps(toolchain) + "\n",
+                encoding="utf-8")
+        subprocess.run([cargo, "generate-lockfile", "--offline"], cwd=a, env=env,
+                       check=True, capture_output=True)
+
+        def git(cwd, *args):
+            subprocess.run(["git", "-c", "core.hooksPath=/dev/null",
+                            "-c", "commit.gpgsign=false", *args],
+                           cwd=cwd, env=env, check=True, capture_output=True)
+
+        git(a, "init", "-q")
+        git(a, "add", "--", ".")
+        git(a, "-c", "user.name=Rust fixture", "-c",
+            "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
+        git(a, "worktree", "add", "--detach", str(b), "HEAD")
+
+        def build(name, cwd, target):
+            result = run([cargo, "build", "--workspace", "--locked", "--offline",
+                          "--message-format=json", "--target-dir", str(target)],
+                         cwd, output, name, env, target=target)
+            return result
+
+        def executable_value(target):
+            return subprocess.check_output([str(target / "debug/fixture_cli")],
+                                           env=env, text=True).strip()
+
+        for i in range(repetitions):
+            common = root / f"shared-{i}"
+            a_target = root / f"separate-a-{i}"
+            b_target = root / f"separate-b-{i}"
+            native = b / "core/native.c"
+            original = FILES["core/native.c"]
+            native.write_text(original, encoding="utf-8")
+            # Alternate ordering to reduce a systematic warm OS cache bias.
+            for mode in (("shared", "separate") if i % 2 == 0
+                         else ("separate", "shared")):
+                first, second = (common, common) if mode == "shared" else (a_target, b_target)
+                ra = build(f"{mode}-a-cold-{i}", a, first)
+                assert executable_value(first) == "16"
+                rb = build(f"{mode}-b-identical-{i}", b, second)
+                assert executable_value(second) == "16"
+                # Same commit with a changed native dependency in another
+                # worktree. Verify actual executable output, not just exit 0.
+                native.write_text(original.replace("return 7", "return 9"), encoding="utf-8")
+                rc = build(f"{mode}-b-dependency-edit-{i}", b, second)
+                assert executable_value(second) == "18"
+                a_before_rebuild = executable_value(first)
+                assert a_before_rebuild == ("18" if mode == "shared" else "16")
+                rd = build(f"{mode}-a-revisit-{i}", a, first)
+                assert executable_value(first) == "16"
+                native.write_text(original, encoding="utf-8")
+                measurements.append({"mode": mode, "repeat": i, "a_cold": ra,
+                                     "b_identical": rb, "b_dependency_edit": rc,
+                                     "a_revisit": rd,
+                                     "a_artifact_before_rebuild": a_before_rebuild,
+                                     "distinct_artifact_identity": first != second,
+                                     "target_bytes": (tree_bytes(first) +
+                                         (tree_bytes(second) if first != second else 0))})
+            # Actual overlapping worktree builds with different native
+            # dependency content. Only distinct target trees can own both
+            # outputs independently; verify both before removing fixtures.
+            native.write_text(original.replace("return 7", "return 9"), encoding="utf-8")
+            parallel_a, parallel_b = root / f"parallel-a-{i}", root / f"parallel-b-{i}"
+            started = time.monotonic_ns()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                pa = pool.submit(build, f"parallel-a-{i}", a, parallel_a)
+                pb = pool.submit(build, f"parallel-b-{i}", b, parallel_b)
+                a_result, b_result = pa.result(), pb.result()
+            elapsed = (time.monotonic_ns() - started) / 1e6
+            assert executable_value(parallel_a) == "16" and executable_value(parallel_b) == "18"
+            measurements.append({"mode": "parallel_separate", "repeat": i,
+                                 "a": a_result, "b": b_result,
+                                 "elapsed_ms": round(elapsed, 2),
+                                 "distinct_artifact_identity": True,
+                                 "outputs": ["16", "18"]})
+            for target in (common, a_target, b_target, parallel_a, parallel_b):
+                shutil.rmtree(target)
+        versions = {
+            "cargo": subprocess.check_output([cargo, "-V"], cwd=a, env=env, text=True).strip(),
+            "rustc": subprocess.check_output(["rustc", "-vV"], cwd=a, env=env, text=True).strip(),
+            "cpu_count": os.cpu_count(), "platform": platform.platform(),
+            "toolchain_request": toolchain,
+        }
+        shutil.copyfile(a / "Cargo.lock", output / "Cargo.lock")
+    return {"workload": "two native Git worktrees with identical and changed native dependency",
+            "versions": versions, "measurements": measurements}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-parent", type=Path, required=True)
     parser.add_argument("--toolchain", help="Rustup toolchain name; no implicit installation")
     parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--worktree-cache-only", action="store_true",
+                        help="measure native target reuse, dependency invalidation and parallel worktrees")
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("repetitions must be positive")
@@ -172,6 +281,11 @@ def main():
     env.pop("CARGO_TARGET_DIR", None)
     output = Path(tempfile.mkdtemp(prefix="rust-native-evidence-", dir=args.output_parent.resolve()))
     print(f"Rust native evidence: {output}", file=sys.stderr, flush=True)
+    if args.worktree_cache_only:
+        summary = worktree_cache(cargo, env, output, args.repetitions, args.toolchain)
+        (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        print(json.dumps({"output": str(output), **summary}, indent=2))
+        return
     measurements = []
     with tempfile.TemporaryDirectory(prefix="rust-native-fixture-", dir=Path.cwd()) as tmp:
         root = Path(tmp)
