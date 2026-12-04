@@ -583,6 +583,18 @@ The complete consumer scenario covers a real 53,153-byte Go document; `code_defi
 
 `internal/executor/environment_test.go` validates the lightweight #64 discovery/reuse boundary against real temporary Git repositories. Coverage includes fresh-repository recovery from tracked manifests, compatible/incompatible worker-cache toolchain reuse, native language and package-manager declarations, package scripts without execution, mise/devenv/Dev Container/Dagger detection without automatic provisioning, explicit multi-mechanism/package-manager selection state, conflicting exact pins, untracked declaration durability warnings, workspace path-escape/symlink rejection, and bounded tool-version output. `internal/mcp/server_test.go` also keeps the public tool read-only, idempotent, local-only and bound to an explicit repository path with a typed output schema.
 
+The shared declaration-durability regression exercises real temporary Git
+repositories with configured clean/process filters (including a driver named
+`unspecified`), changed Cargo declarations/build.rs, ordinary explicit Git
+filter behavior, conversion-dependent unknown state, autocrlf including
+valueless boolean config, staged changes, executable-bit policy, large raw
+lockfile hashing and native SHA-1/SHA-256 repositories. Rust declaration tests
+cover incorrect field types, mixed arrays, explicit empty arrays, valid
+scalar/array Cargo build targets, conflicting or unavailable higher-priority
+Rustup files, and invocation-vs-resolved proxy identity across worker and
+unverified system candidates. The passive path does not execute the fixture
+filters, fetch missing objects, or change ordinary Git behavior.
+
 These tests deliberately do not install environment managers or run repository tasks. Managed provisioning for a concrete mechanism requires its own scope/evidence; this slice proves discovery/reuse and clear failure/unknown states only. Repository-owned dependencies/toolchains remain distinct from Agent-managed capability tooling.
 ### Repository/worktree lifecycle
 

@@ -311,7 +311,12 @@ Agent-managed capability tooling and repository-owned dependencies remain separa
 For ordinary Rust development, let native Rustup and Cargo resolve the selected
 project toolchain, feature graph, targets and build configuration. Worker
 `repository_environment` reports declarations and unverified executable
-candidates, not native resolution; use intentional `run_program` calls in the
+candidates, not native resolution. Preserve native invocation paths (including
+Rustup proxy aliases), recognized declaration diagnostics and higher-priority
+unavailable pins. Passive durability uses index/tree metadata and raw-byte
+identity; conversion-dependent state stays unknown rather than executing
+Git content filters. Large parse inputs can still be raw-hashed natively.
+Use intentional `run_program` calls in the
 actual worktree for Rustup selection, Cargo metadata and compiler identity.
 Keep default Cargo target output local to each worktree. Sharing an identical
 target path can overwrite another worktree's executable and produce misleading
