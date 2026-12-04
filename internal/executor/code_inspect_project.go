@@ -26,9 +26,10 @@ type ProjectCodeSpec struct {
 }
 
 type ProjectCodeQuery struct {
+	NewName     string `json:"new_name,omitempty" jsonschema:"Required for rename; returns a versioned text edit plan, not an applied edit"`
 	Path        string `json:"path,omitempty" jsonschema:"Optional workspace-relative Rust source; requires its exact file_version"`
 	FileVersion string `json:"file_version,omitempty" jsonschema:"Exact version of the optional query source"`
-	Method      string `json:"method" jsonschema:"definition, references, symbols, hover, implementation, signature_help, diagnostics"`
+	Method      string `json:"method" jsonschema:"definition, references, symbols, hover, implementation, signature_help, diagnostics, rename"`
 	Line        int    `json:"line,omitempty" jsonschema:"Zero-based source line"`
 	Character   int    `json:"character,omitempty" jsonschema:"Zero-based UTF-16 character index"`
 }
@@ -113,9 +114,12 @@ func validateProjectCode(spec *ProjectCodeSpec, req Request) error {
 			}
 		}
 		switch q.Method {
-		case "definition", "references", "symbols", "hover", "implementation", "signature_help", "diagnostics":
+		case "definition", "references", "symbols", "hover", "implementation", "signature_help", "diagnostics", "rename":
 		default:
 			return fmt.Errorf("unsupported semantic query %q", q.Method)
+		}
+		if (q.Method == "rename") != (q.NewName != "") {
+			return errors.New("new_name is required for rename and not used by other queries")
 		}
 		if q.Line < 0 || q.Character < 0 || q.Line > 1<<20 || q.Character > 1<<20 {
 			return errors.New("invalid zero-based semantic position")
@@ -391,7 +395,13 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 			}
 			queryReq := req
 			queryReq.Path, queryReq.FileVersion = selected.Path, selected.FileVersion
-			data, err := s.queryInspection(ctx, queryReq, profile, wire, caps, workspace, currentURI, q.Method, q.Line, q.Character, observed)
+			var data json.RawMessage
+			var err error
+			if q.Method == "rename" {
+				data, err = s.planLSPRename(ctx, queryReq, profile, wire, workspace, currentURI, q, observed)
+			} else {
+				data, err = s.queryInspection(ctx, queryReq, profile, wire, caps, workspace, currentURI, q.Method, q.Line, q.Character, observed)
+			}
 			if err != nil {
 				r := codeInspectionFailure(err)
 				item.ErrorCode, item.Error = r.ErrorCode, r.Error

@@ -120,7 +120,8 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
                     {"method": "hover", "character": column},
                     {"method": "symbols", "path": "core/src/lib.rs",
                      "file_version": target_stat["file_version"]},
-                    {"method": "signature_help", "character": column + len("calculate")}]})
+                    {"method": "signature_help", "character": column + len("calculate")},
+                    {"method": "rename", "character": column, "new_name": "renamed_calculate"}]})
     semantic_report = json.loads(semantic["output"])
     require(semantic_report["complete"] and semantic_report["graph_status"] == "native_ready",
             "real project-aware graph not ready")
@@ -138,6 +139,30 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
         "workspace": str(project), "path": "core/MCP-RUST-PROJECT-UID"})
     require(uid_marker["output"].strip() == str(worker_uid),
             "native project execution did not retain worker UID")
+
+    rename = semantic_report["results"][4]["result"]
+    expected_versions = {source_path: stat["file_version"],
+                         "core/src/lib.rs": target_stat["file_version"]}
+    require(rename["status"] == "versioned_plan" and
+            {e["path"]: e["file_version"] for e in rename["edits"]} == expected_versions,
+            "cross-crate rename did not produce exact source/target versions")
+    for item in rename["edits"]:
+        require("renamed_calculate" in item["content"], "native rename content missing")
+    applied, _, _ = invoke("workspace_apply_edits", {
+        "workspace": str(project), "edits": rename["edits"]})
+    require(json.loads(applied["output"])["complete"], "native rename plan failed to apply")
+    renamed_build, _, _ = program("cargo", ["check", "--workspace", "--locked", "--offline"],
+                                  cwd=project)
+    # Restore with fresh exact versions, not the obsolete plan. Do not claim
+    # that rename has updated every configuration or prose/doctest reference.
+    restore = []
+    for name in expected_versions:
+        current, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": name})
+        restore.append({"path": name, "file_version": current["file_version"],
+                        "content": sources[name]})
+    restored, _, _ = invoke("workspace_apply_edits", {"workspace": str(project), "edits": restore})
+    require(json.loads(restored["output"])["complete"], "rename fixture restore failed")
+    program("git", ["diff", "--exit-code", "HEAD", "--"], cwd=project)
 
     # The semantic session may already have populated Cargo default target/.
     # Keep the native cold/warm measurements on a fresh independent target.
@@ -322,11 +347,13 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
                 else result["output"].encode("utf-8"))
         return {name.decode("utf-8") for name in data.split(b"\0") if name}
 
-    def affected():
+    def affected(*, same_native_context=True, external_inputs_proven=True):
         # HEAD includes the exact lockfile used for metadata. Any change
         # outside the explicitly proven fixture inputs widens validation.
         changed = paths_from_git(["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"])
         changed |= paths_from_git(["ls-files", "--others", "--exclude-standard", "-z"])
+        if not same_native_context or not external_inputs_proven:
+            return changed, members, "whole_workspace_unverified_context"
         if not changed.issubset(owner_by_path):
             return changed, members, "whole_workspace_unclassified_input"
         selected = {owner_by_path[name] for name in changed}
@@ -364,17 +391,57 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
             "native C input consumer closure incorrect")
     native_stat, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": native_source})
     edit_fixture_file(native_source, native_stat["file_version"], sources[native_source])
-    root_manifest, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": "Cargo.toml"})
-    edit_fixture_file("Cargo.toml", root_manifest["file_version"], sources["Cargo.toml"] + "# context change\n")
+    # Context/configuration/build inputs outside the classified source set
+    # cannot inherit a narrowed plan, even when the selected graph is unchanged.
+    conservative = {}
+    for name in ("Cargo.toml", "rust-toolchain.toml", "core/build.rs"):
+        before, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": name})
+        suffix = "// context change\n" if name.endswith(".rs") else "# context change\n"
+        edit_fixture_file(name, before["file_version"], sources[name] + suffix)
+        changed, selected, policy = affected()
+        require(changed == {name} and selected == members and
+                policy == "whole_workspace_unclassified_input",
+                "unknown build/graph context failed to widen: " + name)
+        conservative[name] = policy
+        after, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": name})
+        edit_fixture_file(name, after["file_version"], sources[name])
+    # Include untracked local Cargo config in change evidence.
+    program("mkdir", ["-p", ".cargo"], cwd=project)
+    config_path = ".cargo/config.toml"
+    invoke("workspace_apply_edits", {"workspace": str(project), "edits": [
+        {"path": config_path, "must_not_exist": True, "content": "[build]\n"}]})
     changed, selected, policy = affected()
-    require(changed == {"Cargo.toml"} and selected == members and
-            policy == "whole_workspace_unclassified_input", "unknown graph context failed to widen")
-    root_manifest, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": "Cargo.toml"})
-    edit_fixture_file("Cargo.toml", root_manifest["file_version"], sources["Cargo.toml"])
+    require(changed == {config_path} and selected == members and
+            policy == "whole_workspace_unclassified_input",
+            "untracked Cargo config incorrectly narrowed validation")
+    conservative[config_path] = policy
+    program("rm", ["--", config_path], cwd=project)
+    program("rmdir", [".cargo"], cwd=project)
     require(not affected()[0], "fixture Git source state not restored")
+    # The fixture's selected graph is not evidence for other native contexts
+    # or a project with unproven external build inputs. Widen explicitly.
+    for context, options in (("different_native_context", {"same_native_context": False}),
+                             ("unproven_external_inputs", {"external_inputs_proven": False})):
+        changed, selected, policy = affected(**options)
+        require(not changed and selected == members and
+                policy == "whole_workspace_unverified_context",
+                "unverified context accepted a narrowed/no-op plan")
+        conservative[context] = policy
+    # Exercise the wider native commands, including target kinds and doctests.
+    # This fixture owns the expected feature matrix, not all Rust projects.
+    all_targets, _, _ = program("cargo", ["check", "--workspace", "--all-targets",
+                                         "--all-features", "--locked", "--offline",
+                                         "--target-dir", str(native_target)], cwd=project)
+    all_docs, _, _ = program("cargo", ["test", "--workspace", "--doc", "--all-features",
+                                      "--locked", "--offline", "--target-dir", str(native_target)],
+                             cwd=project)
+    require("test result: ok" in all_docs["output"], "wide native doctest failed")
     affected_evidence = {"result": "PASS", "cli_edit": ["fixture_cli"],
                          "native_c_edit": ["fixture_cli", "fixture_core"],
                          "manifest_edit": "whole_workspace",
+                         "conservative_contexts": conservative,
+                         "all_targets_all_features_ms": all_targets["duration_ms"],
+                         "all_features_doctest_ms": all_docs["duration_ms"],
                          "targeted_test_ms": targeted["duration_ms"],
                          "prior_full_workspace_test_ms": tested["duration_ms"],
                          "scope": "fixture-known inputs, selected native graph; not a universal planner"}
@@ -394,6 +461,8 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
             "affected_validation": affected_evidence,
             "alternate_features": "PASS", "warning_severity": "PASS",
             "project_semantics": {"result": "PASS", "worker_uid": worker_uid,
+                                  "versioned_rename_files": sorted(expected_versions),
+                                  "renamed_cargo_check_ms": renamed_build["duration_ms"],
                                   "duration_ms": semantic["duration_ms"],
                                   "native_initialization_ms": semantic_report["initialization_ms"],
                                   "wire_bytes": semantic_wire,

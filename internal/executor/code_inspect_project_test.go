@@ -35,6 +35,8 @@ func TestProjectCodeRequiresExplicitWorkerAndValidQueries(t *testing.T) {
 	for _, invalid := range []ProjectCodeSpec{
 		{},
 		{Queries: []ProjectCodeQuery{{Method: "execute_command"}}},
+		{Queries: []ProjectCodeQuery{{Method: "rename"}}},
+		{Queries: []ProjectCodeQuery{{Method: "hover", NewName: "ignored"}}},
 		{Queries: []ProjectCodeQuery{{Method: "hover", Line: -1}}},
 		{Queries: []ProjectCodeQuery{{Method: "hover", Path: "src/lib.rs"}}},
 		{Queries: []ProjectCodeQuery{{Method: "hover", FileVersion: "v1:fixture"}}},

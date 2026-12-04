@@ -657,6 +657,7 @@ func initializeInspection(ctx context.Context, wire *lspWire, profile lspInspect
 		"textDocument": textDocumentCapabilities,
 	}
 	if wire.projectMode {
+		capabilities["workspace"] = map[string]any{"configuration": true, "workspaceEdit": map[string]any{"documentChanges": true}}
 		capabilities["experimental"] = map[string]any{"serverStatusNotification": true}
 		capabilities["window"] = map[string]any{"workDoneProgress": true}
 	}

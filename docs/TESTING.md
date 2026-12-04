@@ -727,7 +727,10 @@ It does not modify or download the selected installed toolchain. It creates
 the multi-crate fixture through versioned workspace operations, compares passive
 declarations with actual Cargo metadata and compiler identity, exercises bare
 Cargo commands, native project semantic queries with cross-crate source versions,
-and a real build-script UID marker proving worker execution. Cold/warm Cargo
+and a real build-script UID marker proving worker execution. A native cross-crate
+rename produces exact-version edits, applies through workspace_apply_edits,
+compiles via authenticated run_program, and restores the original fixture using
+fresh versions. Cold/warm Cargo
 checks use a separate fresh target from the analyzer. The proof also exercises
 warm artifact freshness, an E0308 failure and versioned recovery,
 alternate features, successful compiler warnings, an intentional failing test,
@@ -755,15 +758,20 @@ original JSONL diagnostic via the existing byte-offset output reader, rather
 than trusting a truncated preview. The fixture-owned affected-validation
 example derives reverse dependencies from actual selected Cargo metadata and
 Git changes, checks a CLI-only test, native C input consumer closure, and
-whole-workspace escalation for an unclassified manifest change. It does not
-claim a universal Rust change classifier or cover arbitrary build-script
-inputs, target/feature matrices or external dependencies. Each consumer must
-prove those inputs or widen validation.
+whole-workspace escalation for unclassified manifest, toolchain, build-script
+and untracked Cargo config changes. It also widens when the selected native
+context or external inputs are not proven, and executes the fixture-wide
+all-targets/all-features check and doctest. These are fixture-specific proofs,
+not a universal Rust change classifier, arbitrary external-input detector or
+complete target/feature matrix. Each consumer must prove its own context and
+inputs or widen validation.
 
 The project fixture covers cross-crate navigation, selected feature types,
 trait implementation, generated source, proc macros, native diagnostics,
 multi-source switch/reopen with monotonic document generations, stale secondary
-source and target version conflicts, cancellation, session cleanup and actual
+source and target version conflicts, versioned cross-crate rename planning,
+rejection of stale plans before writes, preservation of external edits, native
+compilation, cancellation, session cleanup and actual
 authenticated MCP transport. Require the named PASS results, not SKIP;
 this is not proof of installed Stable behavior. The existing real passive
 Rust test independently verifies source-only Edition 2024, declaration

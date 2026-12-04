@@ -303,6 +303,7 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 				{"method": "definition", "character": strings.Index(source, "answer") + 1},
 				{"method": "symbols", "path": "core/src/lib.rs", "file_version": target.FileVersion},
 				{"method": "hover", "character": strings.Index(source, "answer") + 1},
+				{"method": "rename", "character": strings.Index(source, "answer") + 1, "new_name": "renamed_answer"},
 			}}
 		result, fallback := call("code_project_inspect", args)
 		if !result.OK || result.FileVersion != stat.FileVersion || !strings.Contains(result.Output, "core/src/lib.rs") ||
@@ -317,6 +318,72 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 		if marker, err := os.ReadFile(filepath.Join(cfg.WorkspaceDir, "core", "MCP-BUILD-RAN")); err != nil || string(marker) != "ok" {
 			t.Fatalf("worker build script not observed: %v %q", err, marker)
 		}
+		var report struct {
+			Results []struct {
+				Result json.RawMessage
+			}
+		}
+		var plan struct {
+			Status string
+			Edits  []executor.WorkspaceFileEdit
+		}
+		if err := json.Unmarshal([]byte(result.Output), &report); err != nil || len(report.Results) != 4 {
+			t.Fatalf("native rename report: %v %s", err, result.Output)
+		}
+		if err := json.Unmarshal(report.Results[3].Result, &plan); err != nil ||
+			plan.Status != "versioned_plan" || len(plan.Edits) != 2 {
+			t.Fatalf("cross-crate native edit plan missing: %v %s", err, report.Results[3].Result)
+		}
+		for _, edit := range plan.Edits {
+			current, _ := call("workspace_stat", map[string]any{"workspace": cfg.WorkspaceDir, "path": edit.Path})
+			if !current.OK || current.FileVersion != edit.FileVersion || edit.Content == nil ||
+				!strings.Contains(*edit.Content, "renamed_answer") {
+				t.Fatalf("plan mutated source or omitted exact version/content: %+v", edit)
+			}
+		}
+		// Real concurrent source change after plan generation. The shared
+		// mutation path preflights every target before writing the first.
+		corePath := filepath.Join(cfg.WorkspaceDir, "core/src/lib.rs")
+		coreOriginal := "pub fn answer()->u32{7}\n"
+		if err := os.WriteFile(corePath, []byte(coreOriginal+"// external change\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		apply := func() executor.Response {
+			value, _ := call("workspace_apply_edits", map[string]any{"workspace": cfg.WorkspaceDir, "edits": plan.Edits})
+			return value
+		}
+		rejected := apply()
+		if rejected.OK || rejected.Status != "not_started" {
+			t.Fatalf("stale semantic plan not rejected before first write: %+v", rejected)
+		}
+		if got, err := os.ReadFile(filepath.Join(cfg.WorkspaceDir, "cli/src/main.rs")); err != nil || string(got) != source {
+			t.Fatalf("stale semantic edit modified another file: %v %q", err, got)
+		}
+		// Re-plan against the current graph, preserving the external edit.
+		args["queries"] = []map[string]any{{"method": "rename", "character": strings.Index(source, "answer") + 1, "new_name": "renamed_answer"}}
+		fresh, _ := call("code_project_inspect", args)
+		if !fresh.OK || json.Unmarshal([]byte(fresh.Output), &report) != nil || len(report.Results) != 1 ||
+			json.Unmarshal(report.Results[0].Result, &plan) != nil || plan.Status != "versioned_plan" || len(plan.Edits) != 2 {
+			t.Fatalf("fresh native rename plan: %+v", fresh)
+		}
+		if applied := apply(); !applied.OK || applied.Status != "complete" {
+			t.Fatalf("shared versioned mutation failed: %+v", applied)
+		}
+		if got, err := os.ReadFile(corePath); err != nil || !strings.Contains(string(got), "pub fn renamed_answer()") ||
+			!strings.Contains(string(got), "// external change") {
+			t.Fatalf("native rename failed to preserve external edit: %v %q", err, got)
+		}
+		// The same-UID fixture cannot set supplementary process groups.
+		// Verify native compilation as its owner; the root-Executor acceptance
+		// separately exercises the authenticated run_program path.
+		bin := filepath.Dir(rustAnalyzer)
+		build := exec.CommandContext(ctx, filepath.Join(bin, "cargo"), "check", "--workspace", "--offline", "--locked")
+		build.Dir = cfg.WorkspaceDir
+		build.Env = []string{"HOME=" + filepath.Join(cfg.StateDir, "worker-home"), "PATH=" + bin + ":/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "RUSTUP_AUTO_INSTALL=0"}
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("renamed native project does not build: %v %s", err, out)
+		}
+		t.Log("REAL_VERSIONED_RUST_RENAME_MCP_PASS")
 		// Old source version must be rejected before dispatch of another native session.
 		if err := os.WriteFile(filepath.Join(cfg.WorkspaceDir, "cli/src/main.rs"), []byte(source+"// changed\n"), 0600); err != nil {
 			t.Fatal(err)

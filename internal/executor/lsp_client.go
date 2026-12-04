@@ -390,6 +390,7 @@ type lspServerCapabilities struct {
 	HoverProvider          json.RawMessage `json:"hoverProvider"`
 	ImplementationProvider json.RawMessage `json:"implementationProvider"`
 	SignatureHelpProvider  json.RawMessage `json:"signatureHelpProvider"`
+	RenameProvider         json.RawMessage `json:"renameProvider"`
 }
 
 func lspProviderEnabled(provider json.RawMessage) bool {
@@ -416,6 +417,8 @@ func (c lspServerCapabilities) supports(method string) bool {
 		return lspProviderEnabled(c.ImplementationProvider)
 	case "signature_help":
 		return lspProviderEnabled(c.SignatureHelpProvider)
+	case "rename":
+		return lspProviderEnabled(c.RenameProvider)
 	case "diagnostics":
 		return true // push-only servers do not declare diagnosticProvider.
 	default:
@@ -436,7 +439,7 @@ func parseLSPServerCapabilities(raw json.RawMessage) (lspServerCapabilities, err
 	for _, provider := range []json.RawMessage{
 		reply.Capabilities.DiagnosticProvider, reply.Capabilities.DefinitionProvider,
 		reply.Capabilities.ReferencesProvider, reply.Capabilities.DocumentSymbolProvider,
-		reply.Capabilities.HoverProvider, reply.Capabilities.ImplementationProvider, reply.Capabilities.SignatureHelpProvider,
+		reply.Capabilities.HoverProvider, reply.Capabilities.ImplementationProvider, reply.Capabilities.SignatureHelpProvider, reply.Capabilities.RenameProvider,
 	} {
 		if !lspProviderValid(provider) {
 			return lspServerCapabilities{}, errors.New("lsp_invalid_capability_provider")
