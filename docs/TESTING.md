@@ -721,3 +721,15 @@ structured spans, suggestions or severity; exact stdout/stderr remain in the
 fixture until cleanup. This is an optional source/candidate acceptance check,
 not installed Agent, full-context LSP, multiple-version, persistent-job or
 cross-worktree performance proof.
+
+For cross-worktree cache evaluation, add `--worktree-cache-only` to the native
+baseline command. It creates two disposable Git worktrees, compares independent
+and shared target directories with an identical checkout and a changed native C
+dependency, rechecks the first worktree's executable value after the second
+build, and verifies concurrent builds in separate target directories. Raw
+compiler-artifact freshness, elapsed/CPU/RSS, logical target size and actual
+program output are measured. A wrong result from a shared target is reported
+as a negative optimization result, never treated as a speedup. Shared
+`target/debug` paths do not provide independent output ownership even when
+Cargo's latest fingerprint happens to be correct. This experiment does not
+change Cargo defaults, impose a project policy, or clean existing caches.

@@ -222,12 +222,20 @@ def worktree_cache(cargo, env, output, repetitions, toolchain):
                 a_before_rebuild = executable_value(first)
                 assert a_before_rebuild == ("18" if mode == "shared" else "16")
                 rd = build(f"{mode}-a-revisit-{i}", a, first)
-                assert executable_value(first) == "16"
+                a_after_rebuild = executable_value(first)
+                # Do not conceal a native shared-target false freshness
+                # observation by forcing a clean/rebuild. It is a negative
+                # performance-policy result, not a failure of this experiment.
+                if mode == "separate":
+                    assert a_after_rebuild == "16", "isolated worktree returned stale executable"
                 native.write_text(original, encoding="utf-8")
                 measurements.append({"mode": mode, "repeat": i, "a_cold": ra,
                                      "b_identical": rb, "b_dependency_edit": rc,
                                      "a_revisit": rd,
                                      "a_artifact_before_rebuild": a_before_rebuild,
+                                     "a_artifact_after_rebuild": a_after_rebuild,
+                                     "a_expected_artifact": "16",
+                                     "a_revisit_correct": a_after_rebuild == "16",
                                      "distinct_artifact_identity": first != second,
                                      "target_bytes": (tree_bytes(first) +
                                          (tree_bytes(second) if first != second else 0))})
@@ -257,8 +265,16 @@ def worktree_cache(cargo, env, output, repetitions, toolchain):
             "toolchain_request": toolchain,
         }
         shutil.copyfile(a / "Cargo.lock", output / "Cargo.lock")
+    shared = [m for m in measurements if m["mode"] == "shared"]
     return {"workload": "two native Git worktrees with identical and changed native dependency",
-            "versions": versions, "measurements": measurements}
+            "versions": versions, "measurements": measurements,
+            "shared_target_observation": {
+                "distinct_output_identity": False,
+                "wrong_revisit_results": sum(not m["a_revisit_correct"] for m in shared),
+                "repetitions": len(shared),
+                "eligible_for_default_cross_worktree_sharing": False,
+                "reason": "shared executable paths do not preserve independent worktree artifacts",
+            }}
 
 
 def main():
