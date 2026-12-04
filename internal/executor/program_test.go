@@ -396,7 +396,16 @@ func TestWorkerCargoPathThroughExecutor(t *testing.T) {
 		t.Fatal(err)
 	}
 	const name = "asa-cargo-worker-fixture"
-	if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nid -u\n"), 0755); err != nil {
+	executable := filepath.Join(bin, "rustup-fixture")
+	if err := os.WriteFile(executable, []byte("#!/bin/sh\nprintf '%s:%s' \"${0##*/}\" \"$(id -u)\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Dir(bin), bin, executable} {
+		if err := os.Chown(path, int(s.workerUID), int(s.workerGID)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Base(executable), filepath.Join(bin, name)); err != nil {
 		t.Fatal(err)
 	}
 	for _, req := range []Request{
@@ -404,7 +413,7 @@ func TestWorkerCargoPathThroughExecutor(t *testing.T) {
 		{Action: "run_program", Program: &ProgramSpec{Executable: name}},
 	} {
 		r := s.runContext(context.Background(), req)
-		if !r.OK || strings.TrimSpace(r.Output) != "65534" {
+		if !r.OK || strings.TrimSpace(r.Output) != name+":65534" {
 			t.Fatalf("ordinary worker execution failed: %+v", r)
 		}
 	}
