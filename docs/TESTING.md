@@ -699,3 +699,25 @@ python3 tests/rust_native_baseline.py --toolchain <installed-toolchain> --output
 ```
 
 Use the selected worker PATH (or explicitly expose the existing native Rustup directory on older Agents). The script creates a unique local multi-crate fixture with no network dependencies, mixed editions, procedural macro, generated Rust, native C build/link, feature selection and deliberate compiler error/recovery. It records native streams, Cargo.lock, compiler identity, wall/CPU time, child maximum RSS from wait4 (not aggregate process-tree peak memory), logical target-tree bytes and compiler-message/artifact evidence. Cold means a fresh target directory, not flushed OS caches; warm means a repeated operation with that target directory. Retain only task-owned evidence; the temporary workspace and targets are removed. Compare equivalent toolchains, workloads, configuration and host conditions; this baseline alone proves neither end-to-end Agent acceleration nor cross-worktree cache safety. The isolated integrated data-path acceptance separately exercises Rustup-style worker executable aliases through the actual candidate command, argv, job and terminal paths and checks privileged PATH separation without installing Rust.
+
+For an actual authenticated Rust development workflow on the isolated candidate,
+use an existing installed worker toolchain (the example path is a selection,
+not an installation requirement):
+
+```bash
+sudo python3 -B tests/integrated_data_path.py /absolute/task/path/candidate \
+  --terminal-only --rust-native-toolchain /absolute/worker/toolchain/directory
+```
+
+The optional proof copies the existing native Rustup proxy as the worker and
+uses native Rustup's local toolchain link in the disposable worker HOME.
+It does not modify or download the selected installed toolchain. It creates
+the multi-crate fixture through versioned workspace operations, compares passive
+declarations with actual Cargo metadata and compiler identity, exercises bare
+Cargo commands, warm artifact freshness, an E0308 failure and versioned recovery,
+alternate features, native tests and doctests. Where jq is available, it
+demonstrates compact native compiler-message selection without losing
+structured spans, suggestions or severity; exact stdout/stderr remain in the
+fixture until cleanup. This is an optional source/candidate acceptance check,
+not installed Agent, full-context LSP, multiple-version, persistent-job or
+cross-worktree performance proof.

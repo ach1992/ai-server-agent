@@ -18,6 +18,7 @@ This proves the isolated wire/process path, not installed-service acceptance,
 native ChatGPT rendering.
 """
 
+import argparse
 import base64
 import hashlib
 import json
@@ -65,7 +66,7 @@ def running(response):
     return response.get("ok") and "ActiveState=active" in response.get("status", "").splitlines()
 
 
-def main(candidate, *, terminal_only=False):
+def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
     require(os.geteuid() == 0, "requires root on a dedicated non-production test host")
     candidate = Path(candidate).resolve(strict=True)
     require(candidate.is_file() and os.access(candidate, os.X_OK), "candidate must be executable")
@@ -260,6 +261,13 @@ def main(candidate, *, terminal_only=False):
             require(not root_result["ok"] and root_result["exit_code"] == 1,
                     "worker executable entered privileged PATH")
             evidence.append({"sample": "worker_native_proxy_and_root_path_separation", "result": "PASS"})
+            if rust_native_toolchain is not None:
+                from rust_native_acceptance import exercise
+                evidence.append(exercise(
+                    call, workspace, worker_home,
+                    Path(worker.pw_dir) / ".cargo" / "bin" / "rustup",
+                    rust_native_toolchain))
+
             for size in (1024, 32768, 65536, 1048576, 2097152):
                 command = f"printf 'BEGIN'; head -c {size} /dev/zero | tr '\\000' x; printf 'END'"
                 response, wire_bytes, text_bytes = call("run_command", {"command": command})
@@ -668,7 +676,14 @@ def main(candidate, *, terminal_only=False):
 
 
 if __name__ == "__main__":
-    require(len(sys.argv) in (2, 3) and
-            (len(sys.argv) == 2 or sys.argv[2] == "--terminal-only"),
-            "usage: integrated_data_path.py /absolute/path/to/candidate [--terminal-only]")
-    main(sys.argv[1], terminal_only=len(sys.argv) == 3)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("--terminal-only", action="store_true")
+    parser.add_argument("--rust-native-toolchain", type=Path,
+                        help="existing native worker Rust toolchain directory; fixture-only Rustup link")
+    args = parser.parse_args()
+    if args.rust_native_toolchain is not None:
+        if not args.terminal_only or not args.rust_native_toolchain.is_absolute():
+            parser.error("--rust-native-toolchain requires --terminal-only and an absolute directory")
+    main(args.candidate, terminal_only=args.terminal_only,
+         rust_native_toolchain=args.rust_native_toolchain)
