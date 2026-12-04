@@ -71,32 +71,38 @@ func auditWorkspaceTargetPaths(req Request, action string) ([]string, int) {
 	if req.Root || req.Action != action {
 		return nil, 0
 	}
-	var candidates []string
+	// Audit is a bounded diagnostic projection, independent of the number
+	// of files a legitimate versioned edit can apply.
+	const maxAuditTargetPaths = 12
+	const maxAuditTargetPathBytes = 256
+	paths := make([]string, 0, min(len(req.WorkspaceEdits)+1, maxAuditTargetPaths))
+	omitted := 0
+	add := func(candidate string) {
+		if len(paths) >= maxAuditTargetPaths {
+			omitted++
+			return
+		}
+		clean, err := safeWorkspaceRelativeFile(candidate)
+		if err != nil || !utf8.ValidString(clean) || len(clean) > maxAuditTargetPathBytes || strings.IndexFunc(clean, unicode.IsControl) >= 0 {
+			omitted++
+			return
+		}
+		paths = append(paths, clean)
+	}
 	switch action {
 	case "workspace_write":
-		candidates = []string{req.Path}
+		add(req.Path)
 	case "workspace_apply_edits":
 		for _, edit := range req.WorkspaceEdits {
-			candidates = append(candidates, edit.Path)
+			add(edit.Path)
 		}
 	case "workspace_transfer":
 		if req.TransferOp != "commit" {
 			return nil, 0
 		}
-		candidates = []string{req.Path}
+		add(req.Path)
 	default:
 		return nil, 0
-	}
-	const maxAuditTargetPathBytes = 256
-	paths := make([]string, 0, min(len(candidates), maxWorkspaceBatchFiles))
-	omitted := 0
-	for _, candidate := range candidates {
-		clean, err := safeWorkspaceRelativeFile(candidate)
-		if err != nil || !utf8.ValidString(clean) || len(clean) > maxAuditTargetPathBytes || strings.IndexFunc(clean, unicode.IsControl) >= 0 || len(paths) >= maxWorkspaceBatchFiles {
-			omitted++
-			continue
-		}
-		paths = append(paths, clean)
 	}
 	if len(paths) == 0 {
 		return nil, omitted
@@ -257,4 +263,14 @@ func ensureRequestCorrelation(req *Request) error {
 		req.ApprovalID = id
 	}
 	return validateCorrelationID("approval_id", req.ApprovalID)
+}
+
+// Diagnostic read logging never changes the observed successful read.
+func markReadAuditFailure(resp *Response, err error) {
+	resp.AuditDegraded = true
+	detail, omitted := secretoutput.BoundedDiagnosticText(err.Error(), 256)
+	if omitted != 0 {
+		detail += " [audit diagnostic truncated]"
+	}
+	resp.AuditError = "read succeeded, but diagnostic audit record could not be written: " + detail
 }

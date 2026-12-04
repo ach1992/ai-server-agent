@@ -65,6 +65,8 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	omit("repositories", len(resp.Repositories) != 0)
 	omit("repository_errors", len(resp.RepositoryErrors) != 0)
 	omit("approval", resp.Approval != nil)
+	outputOmitted := resp.Output != "" || resp.BytesReturned > 0
+	eventsOmitted := len(resp.TerminalEvents) != 0
 	if resp.Output != "" {
 		resp.Truncated = true
 	}
@@ -109,11 +111,20 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	if resp.Stderr != nil && resp.Stderr.JobID != "" {
 		hint += " Retrieve the separately retained stderr using stderr.job_id."
 	}
-	if resp.RequestedCursor != nil {
+	if resp.RequestedCursor != nil && eventsOmitted {
+		resp.NextCursor = *resp.RequestedCursor
 		hint += " Re-read from requested_cursor with the same session_epoch; do not advance over omitted events."
 	}
-	if resp.NextOffset != nil && resp.FileVersion != "" && resp.JobID == "" {
-		hint += " Re-read the requested_offset with the same file_version; do not advance over omitted bytes."
+	if resp.NextOffset != nil && outputOmitted {
+		// No output bytes were delivered by the frame failure. Preserve
+		// the requested position; a consumer must not skip the window.
+		resp.NextOffset = int64Ptr(resp.RequestedOffset)
+		if resp.EOF != nil {
+			resp.EOF = boolPtr(false)
+		}
+		if resp.FileVersion != "" && resp.JobID == "" {
+			hint += " Re-read the requested_offset with the same file_version; do not advance over omitted bytes."
+		}
 	}
 	if resp.OperatorHint != "" {
 		safe, omitted := secretoutput.BoundedDiagnosticText(resp.OperatorHint, 2048)
@@ -130,12 +141,12 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	return resp
 }
 
-// retainSemanticReport uses the existing retained output mechanism for
-// completed worker-authority inspection reports. It does not record arbitrary
+// retainWorkerReport uses the existing retained output mechanism for
+// verified worker-authority inspection reports and edit receipts. It does not record arbitrary
 // response objects or extend this path to protected Browser/credential data.
 // Retention failure must not replace the verified semantic report or outcome.
-func (s *Server) retainSemanticReport(resp Response) Response {
-	if resp.OutputEncoding != "json" || resp.Output == "" || resp.JobID != "" {
+func (s *Server) retainWorkerReport(resp Response) Response {
+	if (resp.OutputEncoding != "json" && resp.OutputEncoding != "utf-8") || resp.Output == "" || resp.JobID != "" {
 		return resp
 	}
 	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
@@ -158,7 +169,7 @@ func (s *Server) retainSemanticReport(resp Response) Response {
 	}
 	if finishErr != nil {
 		safe, omitted := secretoutput.BoundedDiagnosticText(finishErr.Error(), 512)
-		resp.OutputRecoveryError = "could not retain semantic report: " + safe
+		resp.OutputRecoveryError = "could not retain worker report: " + safe
 		if omitted != 0 {
 			resp.OutputRecoveryError += " [diagnostic truncated]"
 		}

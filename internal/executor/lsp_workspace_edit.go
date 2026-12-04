@@ -246,18 +246,17 @@ func (s *Server) planLSPRename(ctx context.Context, req Request, profile lspInsp
 	if err != nil {
 		return nil, err
 	}
-	// Reuse the existing application capacity, not a new rename-specific
-	// limit. A plan that cannot be applied by that contract is not returned
-	// as complete. Native CLI/editor alternatives remain available.
-	if len(first) > maxWorkspaceBatchFiles {
-		return nil, fmt.Errorf("%w: native edit exceeds workspace_apply_edits batch capacity", errCodeResultTooLarge)
-	}
 	paths := make([]string, 0, len(first))
 	for path := range first {
 		paths = append(paths, path)
 	}
 	sort.Strings(paths)
-	snapshots := make(map[string]Response, len(paths))
+	versions := make(map[string]string, len(paths))
+	plan := semanticEditPlan{Status: "no_edit", Edits: make([]WorkspaceFileEdit, 0, len(paths))}
+	// Account the actual encoded plan incrementally, before collecting more
+	// full-file replacement content than the existing inline budget permits.
+	planHeader, _ := json.Marshal(semanticEditPlan{Status: "versioned_plan", Edits: []WorkspaceFileEdit{}})
+	planBytes := len(planHeader)
 	for _, path := range paths {
 		readReq := req
 		readReq.Action, readReq.Path, readReq.FileVersion, readReq.Limit, readReq.Offset = "workspace_read", path, observed[path], codeMaxDocumentBytes, 0
@@ -266,49 +265,20 @@ func (s *Server) planLSPRename(ctx context.Context, req Request, profile lspInsp
 			(readReq.FileVersion != "" && read.FileVersion != readReq.FileVersion) {
 			return nil, fmt.Errorf("%w: native edit target snapshot unavailable or changed", errCodeTargetUnstable)
 		}
-		snapshots[path] = read
+		versions[path] = read.FileVersion
 		targetURI := fileURI(filepath.Join(workspace, path))
 		if _, exists := wire.opened[targetURI]; !exists {
 			if err := wire.openInspectionDocument(targetURI, profile.languageForPath(path), read.Output); err != nil {
 				return nil, err
 			}
 		}
-	}
-	if s.codeTargetSnapshotHook != nil {
-		s.codeTargetSnapshotHook()
-	}
-	second, err := query()
-	if err != nil {
-		return nil, err
-	}
-	// Versions were validated on each native response; only compare the
-	// canonical text ranges and edits, not optional LSP wire generations.
-	a, _ := json.Marshal(first)
-	b, _ := json.Marshal(second)
-	if string(a) != string(b) {
-		return nil, fmt.Errorf("%w: native rename changed across snapshot validation", errCodeTargetUnstable)
-	}
-	plan := semanticEditPlan{Status: "no_edit", Edits: make([]WorkspaceFileEdit, 0, len(paths))}
-	// Account the actual encoded plan incrementally, before collecting more
-	// full-file replacement content than the existing inline budget permits.
-	planHeader, _ := json.Marshal(semanticEditPlan{Status: "versioned_plan", Edits: []WorkspaceFileEdit{}})
-	planBytes := len(planHeader)
-	for _, path := range paths {
-		read := snapshots[path]
-		statReq := req
-		statReq.Action, statReq.Path, statReq.FileVersion, statReq.Limit, statReq.Offset = "workspace_stat", path, read.FileVersion, 0, 0
-		stable := s.workerWorkspaceFile(ctx, statReq)
-		if !stable.OK || stable.FileVersion != read.FileVersion {
-			return nil, fmt.Errorf("%w: native edit target changed", errCodeTargetUnstable)
-		}
-		content, err := lspTextEditContent(read.Output, second[path])
+		content, err := lspTextEditContent(read.Output, first[path])
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errLSPInvalidResult, err)
 		}
 		if len(content) > maxFileWriteBytes {
 			return nil, fmt.Errorf("%w: native edit exceeds workspace write capacity", errCodeResultTooLarge)
 		}
-		observed[path] = read.FileVersion
 		if content != read.Output {
 			plan.Status = "versioned_plan"
 			edit := WorkspaceFileEdit{Path: path, FileVersion: read.FileVersion, Content: &content}
@@ -325,6 +295,29 @@ func (s *Server) planLSPRename(ctx context.Context, req Request, profile lspInsp
 			}
 			plan.Edits = append(plan.Edits, edit)
 		}
+	}
+	if s.codeTargetSnapshotHook != nil {
+		s.codeTargetSnapshotHook()
+	}
+	second, err := query()
+	if err != nil {
+		return nil, err
+	}
+	// Versions were validated on each native response; only compare the
+	// canonical text ranges and edits, not optional LSP wire generations.
+	a, _ := json.Marshal(first)
+	b, _ := json.Marshal(second)
+	if string(a) != string(b) {
+		return nil, fmt.Errorf("%w: native rename changed across snapshot validation", errCodeTargetUnstable)
+	}
+	for _, path := range paths {
+		statReq := req
+		statReq.Action, statReq.Path, statReq.FileVersion, statReq.Limit, statReq.Offset = "workspace_stat", path, versions[path], 0, 0
+		stable := s.workerWorkspaceFile(ctx, statReq)
+		if !stable.OK || stable.FileVersion != versions[path] {
+			return nil, fmt.Errorf("%w: native edit target changed", errCodeTargetUnstable)
+		}
+		observed[path] = versions[path]
 	}
 	out, err := json.Marshal(plan)
 	if err != nil {

@@ -123,7 +123,7 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 			return fileError("invalid_transfer", "validation", err)
 		}
 	} else if req.Action == "workspace_apply_edits" {
-		if len(req.WorkspaceEdits) == 0 || len(req.WorkspaceEdits) > maxWorkspaceBatchFiles {
+		if len(req.WorkspaceEdits) == 0 {
 			return fileError("invalid_edit_count", "validation", errors.New("invalid multi-file edit count"))
 		}
 	} else if write {
@@ -299,6 +299,11 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
 		return helperFailure("returned invalid JSON response", err, write)
 	}
+	if req.Action == "workspace_apply_edits" && resp.Output != "" && resp.OutputEncoding == "utf-8" {
+		// The helper's exact per-file receipt is authoritative even if
+		// retaining a text-client recovery artifact is not possible.
+		resp = s.retainWorkerReport(resp)
+	}
 	if !write && resp.OK && s.audit != nil {
 		// Read-only audit is diagnostic, never an authorization gate.
 		// The pathname is fingerprinted; source content is not recorded.
@@ -311,12 +316,7 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 			// Read-only logging is diagnostic, not an authorization gate.
 			// The successful read stays successful, but hiding the failed
 			// audit would mislead callers and hinder later diagnosis.
-			resp.AuditDegraded = true
-			detail := secretoutput.RedactDiagnosticText(auditErr.Error())
-			if len(detail) > 256 {
-				detail = detail[:256] + " [audit diagnostic truncated]"
-			}
-			resp.AuditError = "workspace read succeeded, but diagnostic audit record could not be written: " + detail
+			markReadAuditFailure(&resp, auditErr)
 		}
 	}
 	return resp

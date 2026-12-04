@@ -220,6 +220,15 @@ console.log('same live page'); return await page.locator('#state').textContent()
 	if four["ok"] != false || get(four)[0].(map[string]any)["error"] != "invalid_ref" {
 		t.Fatalf("stale ref improperly worked: %v", four)
 	}
+	// A legitimate long-running workflow does not need a fresh profile
+	// after the previous arbitrary 128-action ceiling.
+	for i := 0; i < 140; i++ {
+		got := scriptCall(fmt.Sprintf("%032x", 1000+i), "return 42;")
+		if got["ok"] != true || got["value"] != float64(42) {
+			t.Fatalf("action %d lost live session: %v", i, got)
+		}
+	}
+	t.Log("REAL_BROWSER_ACTION_COUNT_PASS 140 additional actions in same session")
 	if _, err := stdin.Write([]byte("{\"type\":\"close\"}\n")); err != nil {
 		t.Fatal(err)
 	}

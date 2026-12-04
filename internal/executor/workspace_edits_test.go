@@ -1,6 +1,8 @@
 package executor
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -206,4 +208,64 @@ func TestWorkspaceEditBatchConcurrentCreateReconciliation(t *testing.T) {
 			t.Fatalf("stale retry clobbered %s: %v %q", path, err, got)
 		}
 	}
+}
+
+func TestWorkspaceEditBatchRemovesArtificialCountCeilings(t *testing.T) {
+	root, repo, _ := workspaceFixture(t)
+	const files = 40
+	const replacements = 48
+	batch := workspaceFileOperation{Action: "workspace_apply_edits", WorkspaceRoot: root, Workspace: repo}
+	for i := 0; i < files; i++ {
+		content := fmt.Sprintf("content-%d", i)
+		batch.Edits = append(batch.Edits, WorkspaceFileEdit{Path: fmt.Sprintf("src/many-%02d.txt", i), MustNotExist: true, Content: &content})
+	}
+	var original, expected strings.Builder
+	var edits []WorkspaceReplace
+	for i := 0; i < replacements; i++ {
+		old, newValue := fmt.Sprintf("old-%03d;", i), fmt.Sprintf("new-%03d;", i)
+		original.WriteString(old)
+		expected.WriteString(newValue)
+		edits = append(edits, WorkspaceReplace{Old: old, New: newValue})
+	}
+	path := "src/replacements.txt"
+	if err := os.WriteFile(filepath.Join(repo, path), []byte(original.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v := readWorkerWorkspaceFile(workspaceFileOperation{WorkspaceRoot: root, Workspace: repo, Path: path})
+	batch.Edits = append(batch.Edits, WorkspaceFileEdit{Path: path, FileVersion: v.FileVersion, Replacements: edits})
+	got := applyWorkerWorkspaceEdits(batch)
+	outcome, err := decodeWorkspaceEditResult(got)
+	if err != nil || !got.OK || !outcome.Complete || outcome.Applied != files+1 || len(outcome.Files) != files+1 {
+		t.Fatalf("valid larger batch failed: %v code=%s applied=%d", err, got.ErrorCode, outcome.Applied)
+	}
+	for i, e := range outcome.Files {
+		if e.Status != "applied" || e.FileVersion == "" {
+			t.Fatalf("missing receipt %d: %+v", i, e)
+		}
+	}
+	if actual, err := os.ReadFile(filepath.Join(repo, path)); err != nil || string(actual) != expected.String() {
+		t.Fatalf("replacements: %v %q", err, actual)
+	}
+	t.Logf("verified %d applied files, %d exact replacements; prepared content well below byte budget", files+1, replacements)
+}
+
+func TestWorkspaceEditReceiptWireBoundPrecedesMutation(t *testing.T) {
+	root, repo, _ := workspaceFixture(t)
+	content := ""
+	op := workspaceFileOperation{Action: "workspace_apply_edits", WorkspaceRoot: root, Workspace: repo}
+	for i := 0; i < 70000; i++ {
+		op.Edits = append(op.Edits, WorkspaceFileEdit{Path: fmt.Sprintf("src/f-%05d", i), MustNotExist: true, Content: &content})
+	}
+	wire, err := json.Marshal(op)
+	if err != nil || len(wire) >= maxWorkspaceHelperRequestBytes {
+		t.Fatalf("fixture input should fit: %d %v", len(wire), err)
+	}
+	got := applyWorkerWorkspaceEdits(op)
+	if got.OK || got.ErrorCode != "batch_receipt_too_large" {
+		t.Fatalf("receipt oversize was not rejected before work: %+v", got)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "src/f-00000")); !os.IsNotExist(err) {
+		t.Fatalf("first file mutated: %v", err)
+	}
+	t.Logf("wire=%d, receipt exceeds existing frame; no file effects", len(wire))
 }

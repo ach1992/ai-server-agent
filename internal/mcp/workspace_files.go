@@ -79,7 +79,7 @@ func (s *Server) registerWorkspaceFileTools() {
 		return s.responseResult(resp)
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
-		Name: "workspace_apply_edits", Description: "Apply up to 12 aiworker file edits with expected file_version and exact context. Each file is atomic; batch is NOT an all-or-nothing transaction. Inspect applied/failed/unattempted paths and unknown outcomes. No Git commit or automatic rollback.",
+		Name: "workspace_apply_edits", Description: "Versioned aiworker file edits; preflight all, atomic per file, NOT transactional. Inspect partial/unknown outcomes and large receipts via job_output. No Git commit or rollback.",
 		Annotations: annotations(false, true, false, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input WorkspaceApplyEditsInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "workspace_apply_edits", Workspace: input.Workspace, WorkspaceEdits: input.Edits})
@@ -96,7 +96,7 @@ func (s *Server) registerWorkspaceFileTools() {
 		if err != nil {
 			return executorTransportErrorResult(err)
 		}
-		return s.responseResult(resp)
+		return s.responseWindowResult(resp)
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name: "workspace_write", Description: "Create or replace one regular aiworker source file with must_not_exist or exact file_version. No symlinks, implicit Git commit or silent overwrite.",

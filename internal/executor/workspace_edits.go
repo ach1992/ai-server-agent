@@ -3,16 +3,14 @@ package executor
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"unicode/utf8"
 )
 
-const (
-	maxWorkspaceBatchFiles       = 12
-	maxWorkspaceBatchBytes       = 3 << 20
-	maxWorkspaceEditReplacements = 24
-)
+// Bound prepared content, not the count of files or replacement operations.
+// The helper's existing serialized request/response frame and deadline also
+// bound metadata and work. Larger workloads can use additional versioned batches.
+const maxWorkspaceBatchBytes = 3 << 20
 
 // WorkspaceReplace is an exact, unambiguous text replacement (not a custom
 // diff language). Each expected substring must appear exactly once when its
@@ -80,6 +78,54 @@ func workspaceEditResponse(outcome WorkspaceEditResult, failure string) Response
 	return resp
 }
 
+// A successful receipt contains a fixed-length version per applied file.
+// A partial receipt contains a prefix of applied rows, at most one failed
+// or unknown row and a suffix of unattempted rows. Account for the actual
+// nested JSON encoding, not the number of entries. Use the larger partial
+// envelope and the longest possible one-row failure as the wire bound.
+func workspaceEditReceiptFits(entries []WorkspaceFileEdit) bool {
+	header, err := json.Marshal(workspaceEditResponse(WorkspaceEditResult{
+		Partial: true, Applied: len(entries), Files: []WorkspaceEditFileOutcome{},
+	}, ""))
+	if err != nil {
+		return false
+	}
+	// Two byte-count fields can each grow to the decimal width of int64.
+	size := len(header) + 2*20 + 1
+	rowSize := func(row WorkspaceEditFileOutcome) int {
+		b, err := json.Marshal(row)
+		if err != nil {
+			return maxExecutorResponseBytes + 1
+		}
+		escaped, err := json.Marshal(string(b))
+		if err != nil {
+			return maxExecutorResponseBytes + 1
+		}
+		return len(escaped) - 2
+	}
+	version := "v1:" + strings.Repeat("0", 64)
+	// File version strings and these outcome labels are ASCII; their
+	// contribution relative to the applied row is path-independent.
+	appliedSize := rowSize(WorkspaceEditFileOutcome{Status: "applied", FileVersion: version})
+	notAttemptedSize := rowSize(WorkspaceEditFileOutcome{Status: "not_attempted"})
+	// Existing stable file/validation error codes are shorter than the
+	// 67-byte version. This explicit envelope allows a longer error code
+	// in the single failure row without assuming that every row fails.
+	failedSize := rowSize(WorkspaceEditFileOutcome{Status: "unknown_completion", ErrorCode: strings.Repeat("x", 64)})
+	extra := max(0, failedSize-max(appliedSize, notAttemptedSize))
+	for i, edit := range entries {
+		size += rowSize(WorkspaceEditFileOutcome{Path: edit.Path, Status: "applied", FileVersion: version})
+		size += max(0, notAttemptedSize-appliedSize)
+		if i > 0 {
+			size++
+		}
+		if size+extra > maxExecutorResponseBytes {
+			return false
+		}
+	}
+	return size+extra <= maxExecutorResponseBytes
+}
+
 // Preflight ALL targets and file versions before the first mutation. After
 // preflight, each per-file write repeats the optimistic check at the atomic
 // commit boundary. Concurrent changes may still cause a truthful partial
@@ -92,8 +138,17 @@ func applyWorkerWorkspaceEdits(op workspaceFileOperation) Response {
 // worker helper never supplies one.
 func applyWorkerWorkspaceEditsWithHook(op workspaceFileOperation, beforeCommit func(int)) Response {
 	entries := op.Edits
-	if len(entries) == 0 || len(entries) > maxWorkspaceBatchFiles {
-		return fileError("invalid_edit_count", "validation", fmt.Errorf("edit batch must contain between 1 and %d files", maxWorkspaceBatchFiles))
+	if len(entries) == 0 {
+		return fileError("invalid_edit_count", "validation", errors.New("edit batch must contain at least one file"))
+	}
+	// Prove that the exact per-file outcome can fit the existing helper
+	// response frame before any changes. Count encoded bytes, including the
+	// nested JSON string escaping; a batch of tiny/empty files can otherwise
+	// fit the input frame but lose its receipt after applying changes.
+	if !workspaceEditReceiptFits(entries) {
+		resp := fileError("batch_receipt_too_large", "resource", errors.New("per-file outcomes exceed the existing workspace helper response frame; split into versioned batches before applying"))
+		resp.Status = "not_started"
+		return resp
 	}
 	seen := make(map[string]bool, len(entries))
 	planned := make([]plannedWorkspaceEdit, 0, len(entries))
@@ -127,9 +182,6 @@ func applyWorkerWorkspaceEditsWithHook(op workspaceFileOperation, beforeCommit f
 		}
 		if (edit.Content == nil) == (len(edit.Replacements) == 0) {
 			return failAt(i, "invalid_edit")
-		}
-		if len(edit.Replacements) > maxWorkspaceEditReplacements {
-			return failAt(i, "too_many_replacements")
 		}
 		content := ""
 		if edit.MustNotExist {
@@ -175,13 +227,15 @@ func applyWorkerWorkspaceEditsWithHook(op workspaceFileOperation, beforeCommit f
 					if replace.Old == "" || !utf8.ValidString(replace.Old) || !utf8.ValidString(replace.New) {
 						return failAt(i, "invalid_replacement")
 					}
-					if strings.Count(content, replace.Old) != 1 {
+					at := strings.Index(content, replace.Old)
+					if at < 0 || strings.Contains(content[at+len(replace.Old):], replace.Old) {
 						return failAt(i, "patch_context_mismatch")
 					}
-					content = strings.Replace(content, replace.Old, replace.New, 1)
-					if len(content) > maxFileWriteBytes {
+					end := at + len(replace.Old)
+					if len(replace.New) > maxFileWriteBytes-(len(content)-len(replace.Old)) {
 						return failAt(i, "input_too_large")
 					}
+					content = content[:at] + replace.New + content[end:]
 				}
 			}
 		}

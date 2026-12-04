@@ -1712,8 +1712,13 @@ func jobStateError(code string, err error) Response {
 
 func (s *Server) jobOutputBounded(req Request) (resp Response) {
 	defer func() {
-		if resp.OK && req.JobStream == "stderr" {
-			resp.JobStream = "stderr"
+		if resp.OK {
+			// Legacy flat transcripts also need a recovery identity in
+			// every returned window, not just the original launch result.
+			resp.JobID = req.JobID
+			if req.JobStream == "stderr" {
+				resp.JobStream = "stderr"
+			}
 		}
 	}()
 	id, err := safeID(req.JobID)

@@ -274,6 +274,16 @@ func (s *Server) responseResult(resp executor.Response) (*mcpsdk.CallToolResult,
 }
 
 func responseResultWithLimit(resp executor.Response, maxTextFallbackBytes int) (*mcpsdk.CallToolResult, executor.Response, error) {
+	return responseResultWithProjection(resp, maxTextFallbackBytes, false)
+}
+
+func (s *Server) responseWindowResult(resp executor.Response) (*mcpsdk.CallToolResult, executor.Response, error) {
+	return responseResultWithProjection(resp, s.cfg.EffectiveRuntime().TextFallbackBytes, true)
+}
+
+// Byte projection is enabled only by the three plain raw-byte read tools.
+// Do not project arbitrary Browser frames or responses with per-window hashes.
+func responseResultWithProjection(resp executor.Response, maxTextFallbackBytes int, byteWindow bool) (*mcpsdk.CallToolResult, executor.Response, error) {
 	resp = annotatePrerequisiteFailure(resp)
 	if len(resp.Output) <= maxTextFallbackBytes {
 		b, err := json.Marshal(resp)
@@ -292,6 +302,11 @@ func responseResultWithLimit(resp executor.Response, maxTextFallbackBytes int) (
 	// The typed response always retains the original complete bounded window.
 	if projection, ok := terminalTextProjection(resp, maxTextFallbackBytes); ok {
 		return executorTextResult(projection, resp), resp, nil
+	}
+	if byteWindow {
+		if projection, ok := byteWindowTextProjection(resp, maxTextFallbackBytes); ok {
+			return executorTextResult(projection, resp), resp, nil
+		}
 	}
 	// Keep critical failure, audit and recovery metadata for text-only clients.
 	// The complete structuredContent remains unchanged.
@@ -419,7 +434,7 @@ func (s *Server) registerTools() {
 			if input.Stream == "stderr" && resp.OK && resp.JobStream != "stderr" {
 				return s.responseResult(executor.Response{Error: "executor did not confirm the separate stderr stream", ErrorCode: "job_stream_unavailable", ReasonCode: "job_stream_unavailable", ErrorClass: "compatibility"})
 			}
-			return s.responseResult(resp)
+			return s.responseWindowResult(resp)
 		})
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_stop", Description: "Stop an exact persistent job; verify its unit is inactive and retain root-owned stop evidence in its protected recovery claim (when present), without fabricating a command exit code.", Annotations: annotations(false, true, true, false)},
@@ -437,7 +452,7 @@ func (s *Server) registerTools() {
 			if err != nil {
 				return executorTransportErrorResult(err)
 			}
-			return s.responseResult(resp)
+			return s.responseWindowResult(resp)
 		})
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "write_file", Description: "Atomically write a host regular file with root-capable authority. Parent must exist; optional file_version/must_not_exist guards lost updates; protected paths require approval.", Annotations: annotations(false, true, false, false)},

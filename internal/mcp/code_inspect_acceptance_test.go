@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
@@ -113,6 +114,11 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// Retained worker-report receipts use the same private jobs store as
+	// installed execution. Model the installed directory in this fixture.
+	if err := os.Mkdir(filepath.Join(cfg.StateDir, "jobs"), 0711); err != nil {
+		t.Fatal(err)
 	}
 	rustAnalyzer := ""
 	if rustup != "" {
@@ -276,7 +282,11 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 
 	if rustAnalyzer != "" {
 		source := "fn main(){ let _ = fixture_core::answer(); }\n"
-		for path, body := range map[string]string{
+		const extraModules = 14
+		for i := 0; i < extraModules; i++ {
+			source += fmt.Sprintf("mod extra_%02d;\n", i)
+		}
+		files := map[string]string{
 			"Cargo.toml":          "[workspace]\nmembers=[\"core\",\"cli\"]\nresolver=\"3\"\n",
 			"rust-toolchain.toml": "[toolchain]\nchannel=\"asa-mcp-project\"\n",
 			"core/Cargo.toml":     "[package]\nname=\"fixture_core\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
@@ -284,7 +294,11 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 			"core/build.rs":       "fn main(){std::fs::write(\"MCP-BUILD-RAN\",\"ok\").unwrap();}\n",
 			"cli/Cargo.toml":      "[package]\nname=\"fixture_cli\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nfixture_core={path=\"../core\"}\n",
 			"cli/src/main.rs":     source,
-		} {
+		}
+		for i := 0; i < extraModules; i++ {
+			files[fmt.Sprintf("cli/src/extra_%02d.rs", i)] = fmt.Sprintf("pub fn ref_%02d(){ let _=fixture_core::answer(); }\n", i)
+		}
+		for path, body := range files {
 			file := filepath.Join(cfg.WorkspaceDir, path)
 			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 				t.Fatal(err)
@@ -331,7 +345,7 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 			t.Fatalf("native rename report: %v %s", err, result.Output)
 		}
 		if err := json.Unmarshal(report.Results[3].Result, &plan); err != nil ||
-			plan.Status != "versioned_plan" || len(plan.Edits) != 2 {
+			plan.Status != "versioned_plan" || len(plan.Edits) != 2+extraModules {
 			t.Fatalf("cross-crate native edit plan missing: %v %s", err, report.Results[3].Result)
 		}
 		for _, edit := range plan.Edits {
@@ -363,7 +377,7 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 		args["queries"] = []map[string]any{{"method": "rename", "character": strings.Index(source, "answer") + 1, "new_name": "renamed_answer"}}
 		fresh, _ := call("code_project_inspect", args)
 		if !fresh.OK || json.Unmarshal([]byte(fresh.Output), &report) != nil || len(report.Results) != 1 ||
-			json.Unmarshal(report.Results[0].Result, &plan) != nil || plan.Status != "versioned_plan" || len(plan.Edits) != 2 {
+			json.Unmarshal(report.Results[0].Result, &plan) != nil || plan.Status != "versioned_plan" || len(plan.Edits) != 2+extraModules {
 			t.Fatalf("fresh native rename plan: %+v", fresh)
 		}
 		if applied := apply(); !applied.OK || applied.Status != "complete" {
@@ -383,7 +397,61 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 		if out, err := build.CombinedOutput(); err != nil {
 			t.Fatalf("renamed native project does not build: %v %s", err, out)
 		}
-		t.Log("REAL_VERSIONED_RUST_RENAME_MCP_PASS")
+		t.Logf("REAL_VERSIONED_RUST_RENAME_MCP_PASS files=%d", len(plan.Edits))
+		// More than 12 files and a receipt larger than the text budget.
+		// The same authenticated direct client must recover the exact report
+		// without re-executing the mutation or depending on structured output.
+		if err := os.Mkdir(filepath.Join(cfg.WorkspaceDir, "bulk"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		const count = 320
+		bulk := make([]executor.WorkspaceFileEdit, 0, count)
+		for i := 0; i < count; i++ {
+			content := fmt.Sprintf("fixture-%03d", i)
+			bulk = append(bulk, executor.WorkspaceFileEdit{Path: fmt.Sprintf("bulk/%03d.txt", i), MustNotExist: true, Content: &content})
+		}
+		bulkResult, bulkText := call("workspace_apply_edits", map[string]any{"workspace": cfg.WorkspaceDir, "edits": bulk})
+		if !bulkResult.OK || bulkResult.JobID == "" || len(bulkResult.Output) <= cfg.EffectiveRuntime().TextFallbackBytes ||
+			!strings.Contains(bulkText, bulkResult.JobID) {
+			t.Fatalf("large receipt not recoverable: ok=%t job=%s bytes=%d recovery=%q", bulkResult.OK, bulkResult.JobID, len(bulkResult.Output), bulkResult.OutputRecoveryError)
+		}
+		var recovered strings.Builder
+		offset := int64(0)
+		reads := 0
+		for {
+			full, text := call("job_output", map[string]any{"job_id": bulkResult.JobID, "offset": offset})
+			var window executor.Response
+			if err := json.Unmarshal([]byte(text), &window); err != nil || !window.OK || window.JobID != bulkResult.JobID ||
+				window.NextOffset == nil || window.EOF == nil || *window.NextOffset <= offset || !full.OK {
+				t.Fatalf("text-only receipt window unavailable: %v %.200s", err, text)
+			}
+			if window.OutputEncoding != "utf-8" {
+				t.Fatal("receipt not UTF-8")
+			}
+			recovered.WriteString(window.Output)
+			offset = *window.NextOffset
+			reads++
+			if *window.EOF {
+				break
+			}
+		}
+		if recovered.String() != bulkResult.Output {
+			t.Fatal("recovered edit receipt changed")
+		}
+		var outcome executor.WorkspaceEditResult
+		if err := json.Unmarshal([]byte(recovered.String()), &outcome); err != nil || !outcome.Complete || outcome.Applied != count || len(outcome.Files) != count {
+			t.Fatalf("receipt outcomes incomplete: %v applied=%d", err, outcome.Applied)
+		}
+		for i, entry := range outcome.Files {
+			if entry.Status != "applied" || entry.FileVersion == "" || entry.Path != bulk[i].Path {
+				t.Fatalf("wrong applied outcome: %+v", entry)
+			}
+			actual, err := os.ReadFile(filepath.Join(cfg.WorkspaceDir, entry.Path))
+			if err != nil || string(actual) != *bulk[i].Content {
+				t.Fatalf("actual file mismatch %s: %v", entry.Path, err)
+			}
+		}
+		t.Logf("REAL_LARGE_EDIT_RECEIPT_TEXT_ONLY_PASS files=%d bytes=%d reads=%d", count, len(bulkResult.Output), reads)
 		// Old source version must be rejected before dispatch of another native session.
 		if err := os.WriteFile(filepath.Join(cfg.WorkspaceDir, "cli/src/main.rs"), []byte(source+"// changed\n"), 0600); err != nil {
 			t.Fatal(err)
