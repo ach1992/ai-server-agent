@@ -23,7 +23,8 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
                 f"{name}: expected success={success}, observed "
                 f"{result.get('error_code')}/{result.get('exit_code')}: "
                 f"{str(result.get('error', ''))[:300]} "
-                f"{str((result.get('stderr') or {}).get('output', ''))[:500]}")
+                f"stdout_tail={str(result.get('output', ''))[-1200:]} "
+                f"stderr_tail={str((result.get('stderr') or {}).get('output', ''))[-2000:]}")
         return result, wire, text
 
     project = workspace / "rust-project"
