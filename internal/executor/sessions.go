@@ -391,7 +391,11 @@ func (s *Server) workerSessionHome() (string, error) {
 }
 
 func sanitizedSessionEnv(home string) []string {
-	return append(sanitizedCommandEnv(home),
+	return sessionEnv(home, safeCommandPath)
+}
+
+func sessionEnv(home, path string) []string {
+	return append(commandEnv(home, path),
 		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
 		"XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
 		"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"),

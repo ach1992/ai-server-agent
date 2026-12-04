@@ -43,6 +43,9 @@ type environmentBuilder struct {
 	entrypoints      []EnvironmentEntrypoint
 	warnings         []string
 	selectionReasons []string
+	rust             *RustEnvironment
+	autoCRLFChecked  bool
+	autoCRLFSafe     bool
 }
 
 func environmentError(code, class, message string, retryable bool) Response {
@@ -160,6 +163,10 @@ func pathWithin(root, path string) bool {
 }
 
 func (s *Server) environmentGit(ctx context.Context, dir string, args ...string) (string, int, error) {
+	return s.environmentGitInput(ctx, dir, nil, args...)
+}
+
+func (s *Server) environmentGitInput(ctx context.Context, dir string, input []byte, args ...string) (string, int, error) {
 	gitPath := ""
 	for _, candidate := range []string{"/usr/bin/git", "/usr/local/bin/git", "/bin/git"} {
 		resolved, err := filepath.EvalSymlinks(candidate)
@@ -175,6 +182,9 @@ func (s *Server) environmentGit(ctx context.Context, dir string, args ...string)
 	safeArgs = append(safeArgs, args...)
 	cmd := exec.CommandContext(ctx, gitPath, safeArgs...)
 	cmd.Dir = dir
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
+	}
 	cmd.Env = []string{
 		"HOME=/nonexistent",
 		"XDG_CONFIG_HOME=/nonexistent",
@@ -186,6 +196,14 @@ func (s *Server) environmentGit(ctx context.Context, dir string, args ...string)
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_CONFIG_NOSYSTEM=1",
+		// Passive metadata must not refresh the index or fetch missing objects
+		// through a repository-selected remote/helper. Explicit worker Git is
+		// unaffected. The protocol override also protects older Git versions.
+		"GIT_OPTIONAL_LOCKS=0",
+		"GIT_LITERAL_PATHSPECS=1",
+		"GIT_NO_LAZY_FETCH=1",
+		"GIT_ALLOW_PROTOCOL=",
+		"GIT_NO_REPLACE_OBJECTS=1",
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
@@ -227,41 +245,53 @@ func (s *Server) environmentGit(ctx context.Context, dir string, args ...string)
 	return "", -1, fmt.Errorf("git %s could not start or complete: %w", args[0], err)
 }
 
+// Keep the legacy presence contract for non-Rust callers. Rust also needs
+// to distinguish absent from observed-but-unavailable higher-priority files.
 func (b *environmentBuilder) readDeclaration(ctx context.Context, rel, kind string) ([]byte, bool) {
+	data, status := b.readDeclarationEvidence(ctx, rel, kind)
+	return data, status == "read" || status == "too_large"
+}
+
+func (b *environmentBuilder) readDeclarationEvidence(ctx context.Context, rel, kind string) ([]byte, string) {
 	full := filepath.Join(b.root, filepath.FromSlash(rel))
 	info, err := os.Lstat(full)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, false
+		return nil, "absent"
 	}
 	if err != nil {
 		b.warnings = append(b.warnings, fmt.Sprintf("%s could not be inspected: %v", rel, err))
-		return nil, false
+		return nil, "unreadable"
 	}
 	resolved, resolveErr := filepath.EvalSymlinks(full)
 	if resolveErr != nil || !pathWithin(b.root, resolved) || filepath.Clean(resolved) != filepath.Clean(full) {
 		b.warnings = append(b.warnings, fmt.Sprintf("%s uses symlink/path indirection and was ignored", rel))
-		return nil, false
+		return nil, "ignored"
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		b.warnings = append(b.warnings, fmt.Sprintf("%s is not a regular non-symlink declaration file and was ignored", rel))
-		return nil, false
+		return nil, "ignored"
 	}
-	tracked, matchesHead, durability := b.declarationDurability(ctx, rel)
+	var data []byte
+	status := "read"
 	if info.Size() > maxEnvironmentFileBytes {
-		b.declarations = append(b.declarations, EnvironmentDeclaration{Path: rel, Kind: kind, Tracked: tracked, MatchesHead: matchesHead, DurabilityStatus: durability})
-		b.appendDeclarationDurabilityWarning(rel, durability)
+		status = "too_large"
 		b.warnings = append(b.warnings, fmt.Sprintf("%s exceeds the bounded parse size; presence was recorded but content was not parsed", rel))
-		return nil, true
+	} else {
+		data, err = b.server.readEnvironmentFileAsWorker(ctx, full)
+		if err != nil {
+			b.warnings = append(b.warnings, fmt.Sprintf("%s could not be read with worker authority: %v", rel, err))
+			status = "unreadable"
+		}
 	}
-	data, err := b.server.readEnvironmentFileAsWorker(ctx, full)
-	if err != nil {
-		b.warnings = append(b.warnings, fmt.Sprintf("%s could not be read with worker authority: %v", rel, err))
-		return nil, false
+	tracked, matchesHead, durability := b.declarationDurability(ctx, rel, data, status, info.Mode())
+	declaration := EnvironmentDeclaration{Path: rel, Kind: kind, Tracked: tracked, MatchesHead: matchesHead, DurabilityStatus: durability}
+	if status == "read" {
+		hash := sha256.Sum256(data)
+		declaration.SHA256 = hex.EncodeToString(hash[:])
 	}
-	hash := sha256.Sum256(data)
-	b.declarations = append(b.declarations, EnvironmentDeclaration{Path: rel, Kind: kind, Tracked: tracked, MatchesHead: matchesHead, DurabilityStatus: durability, SHA256: hex.EncodeToString(hash[:])})
+	b.declarations = append(b.declarations, declaration)
 	b.appendDeclarationDurabilityWarning(rel, durability)
-	return data, true
+	return data, status
 }
 
 func (s *Server) readEnvironmentFileAsWorker(ctx context.Context, path string) ([]byte, error) {
@@ -306,25 +336,135 @@ func (s *Server) readEnvironmentFileAsWorker(ctx context.Context, path string) (
 // durabilityStatus makes a failed comparison distinct from a verified
 // difference. The legacy tracked/matches_head booleans remain additive
 // compatibility fields; false alone is not proof of a difference.
-func (b *environmentBuilder) declarationDurability(ctx context.Context, rel string) (tracked, matchesHead bool, durabilityStatus string) {
-	_, code, err := b.server.environmentGit(ctx, b.root, "ls-files", "--error-unmatch", "--", rel)
+func (b *environmentBuilder) declarationDurability(ctx context.Context, rel string, data []byte, readStatus string, mode os.FileMode) (tracked, matchesHead bool, durabilityStatus string) {
+	// ls-files and ls-tree enumerate object metadata, not working-tree
+	// content conversion. Never use diff/status/hash-object with filters.
+	index, code, err := b.server.environmentGit(ctx, b.root, "ls-files", "--stage", "-z", "--", rel)
 	if code != 0 || err != nil {
-		if code == 1 {
-			return false, false, "untracked"
-		}
 		b.warnings = append(b.warnings, fmt.Sprintf("%s Git tracking probe failed: %v", rel, err))
 		return false, false, "unknown"
 	}
-	_, code, err = b.server.environmentGit(ctx, b.root, "diff", "--quiet", "HEAD", "--", rel)
-	switch {
-	case err == nil && code == 0:
-		return true, true, "matches_head"
-	case code == 1:
-		return true, false, "differs_from_head"
-	default:
+	if index == "" {
+		return false, false, "untracked"
+	}
+	indexFields, ok := environmentGitEntry(index, rel)
+	if !ok || len(indexFields) != 3 || indexFields[2] != "0" || !fullEnvironmentSHA(indexFields[1]) {
+		b.warnings = append(b.warnings, rel+" has ambiguous Git index entries; declaration comparison is unknown")
+		return true, false, "unknown"
+	}
+	head := b.head
+	if head == "" {
+		head = "HEAD" // fixture builders without captured repository identity
+	}
+	tree, code, err := b.server.environmentGit(ctx, b.root, "ls-tree", "-z", head, "--", rel)
+	if code != 0 || err != nil {
 		b.warnings = append(b.warnings, fmt.Sprintf("%s Git HEAD comparison failed: %v", rel, err))
 		return true, false, "unknown"
 	}
+	if tree == "" {
+		return true, false, "differs_from_head"
+	}
+	treeFields, ok := environmentGitEntry(tree, rel)
+	if !ok || len(treeFields) != 3 || treeFields[1] != "blob" || !fullEnvironmentSHA(treeFields[2]) {
+		b.warnings = append(b.warnings, rel+" has ambiguous Git HEAD entry; declaration comparison is unknown")
+		return true, false, "unknown"
+	}
+	if indexFields[0] != treeFields[0] || indexFields[1] != treeFields[2] {
+		return true, false, "differs_from_head"
+	}
+	if readStatus != "read" && readStatus != "too_large" {
+		b.warnings = append(b.warnings, rel+" has no complete readable declaration snapshot; Git content comparison is unknown")
+		return true, false, "unknown"
+	}
+	// A regular working declaration cannot match a committed symlink.
+	if treeFields[0] != "100644" && treeFields[0] != "100755" {
+		return true, false, "differs_from_head"
+	}
+	// Preserve native executable-bit semantics without inspecting worktree
+	// contents through diff. Only consult filemode when the observed bit
+	// actually differs from the committed regular file.
+	if (mode&0100 != 0) != (treeFields[0] == "100755") {
+		value, code, err := b.server.environmentGit(ctx, b.root, "config", "--type=bool", "--get", "core.filemode")
+		switch {
+		case (code == 1 && value == "") || (code == 0 && err == nil && value == "true"):
+			return true, false, "differs_from_head"
+		case code == 0 && err == nil && value == "false":
+			// Native Git ignores executable-bit changes here.
+		default:
+			b.warnings = append(b.warnings, fmt.Sprintf("%s Git filemode probe failed: %v", rel, err))
+			return true, false, "unknown"
+		}
+	}
+	// Git conversion can change even identical raw bytes. Check effective
+	// attributes and autocrlf without executing or simulating any filter.
+	// With a conversion-dependent comparison, return honest uncertainty.
+	if !b.declarationRawComparisonSafe(ctx, rel) {
+		return true, false, "unknown"
+	}
+	// Use Git's native object format/collision checks without filters or
+	// writes. Hash the already-read snapshot for parsed declarations, and
+	// stream large declarations directly through the worker Git process.
+	var oid string
+	if readStatus == "read" {
+		oid, code, err = b.server.environmentGitInput(ctx, b.root, data, "hash-object", "--no-filters", "--stdin")
+	} else {
+		oid, code, err = b.server.environmentGit(ctx, b.root, "hash-object", "--no-filters", "--", rel)
+	}
+	if code != 0 || err != nil || !fullEnvironmentSHA(oid) || len(oid) != len(treeFields[2]) {
+		b.warnings = append(b.warnings, fmt.Sprintf("%s Git raw content hash failed: %v", rel, err))
+		return true, false, "unknown"
+	}
+	if oid == treeFields[2] {
+		return true, true, "matches_head"
+	}
+	return true, false, "differs_from_head"
+}
+
+func environmentGitEntry(raw, rel string) ([]string, bool) {
+	if !strings.HasSuffix(raw, "\x00") || strings.Count(raw, "\x00") != 1 {
+		return nil, false
+	}
+	metadata, name, ok := strings.Cut(strings.TrimSuffix(raw, "\x00"), "\t")
+	return strings.Fields(metadata), ok && name == rel
+}
+
+func (b *environmentBuilder) declarationRawComparisonSafe(ctx context.Context, rel string) bool {
+	raw, code, err := b.server.environmentGit(ctx, b.root, "check-attr", "-z", "--all", "--", rel)
+	if code != 0 || err != nil {
+		b.warnings = append(b.warnings, fmt.Sprintf("%s Git conversion attribute probe failed: %v", rel, err))
+		return false
+	}
+	fields := strings.Split(raw, "\x00")
+	if (len(fields)-1)%3 != 0 || fields[len(fields)-1] != "" {
+		b.warnings = append(b.warnings, rel+" Git conversion attributes are ambiguous; declaration comparison is unknown")
+		return false
+	}
+	for i := 0; i < len(fields)-1; i += 3 {
+		if fields[i] != rel {
+			b.warnings = append(b.warnings, rel+" Git conversion attribute path mismatch; declaration comparison is unknown")
+			return false
+		}
+		switch fields[i+1] {
+		case "filter", "text", "crlf", "eol", "ident", "working-tree-encoding":
+			b.warnings = append(b.warnings, fmt.Sprintf("%s has Git conversion attributes (%s); declaration comparison is unknown without native conversion", rel, fields[i+1]))
+			return false
+		}
+	}
+	if !b.autoCRLFChecked {
+		b.autoCRLFChecked = true
+		value, code, err := b.server.environmentGit(ctx, b.root, "config", "--type=bool-or-str", "--get", "core.autocrlf")
+		if code == 1 && value == "" {
+			b.autoCRLFSafe = true // setting absent; native default is false
+		} else if code == 0 && err == nil {
+			b.autoCRLFSafe = value == "false"
+		} else {
+			b.warnings = append(b.warnings, fmt.Sprintf("Git autocrlf probe failed: %v", err))
+		}
+	}
+	if !b.autoCRLFSafe {
+		b.warnings = append(b.warnings, rel+" Git autocrlf conversion is enabled or unresolved; declaration comparison is unknown")
+	}
+	return b.autoCRLFSafe
 }
 
 func (b *environmentBuilder) appendDeclarationDurabilityWarning(rel, durabilityStatus string) {
@@ -425,6 +565,7 @@ func (b *environmentBuilder) addEntrypoint(name, kind, file, command string) {
 
 type environmentExecutableCandidate struct {
 	path        string
+	resolved    string
 	source      string
 	versionHint string
 }
@@ -465,7 +606,7 @@ func (b *environmentBuilder) probeTools(ctx context.Context) {
 				compatibility = "unknown"
 				reason = "system_executable_not_trusted_for_read_only_probe"
 			} else if candidate.source == "system_path" {
-				probed, err := b.server.environmentToolVersion(ctx, candidate.path, tool.Executable)
+				probed, err := b.server.environmentToolVersion(ctx, candidate.resolved, tool.Executable)
 				if err != nil {
 					compatibility = "unknown"
 					reason = environmentVersionProbeReason(err)
@@ -474,10 +615,14 @@ func (b *environmentBuilder) probeTools(ctx context.Context) {
 				}
 			}
 			if compatibility == "compatible" {
-				if candidate.source == "worker_cache" {
+				switch candidate.source {
+				case "worker_cache":
 					compatibility = "unknown"
 					reason = "worker_cache_version_hint_not_verified"
-				} else {
+				case "worker_home":
+					compatibility = "unknown"
+					reason = "worker_home_executable_not_verified"
+				default:
 					compatibility, reason = evaluateEnvironmentRequirements(version, tool.Requirements)
 				}
 			}
@@ -517,7 +662,7 @@ func environmentCandidateEvidenceRank(candidate environmentExecutableCandidate, 
 	switch candidate.source {
 	case "system_path":
 		return 3
-	case "worker_cache":
+	case "worker_cache", "worker_home":
 		if version != "" {
 			return 2
 		}
@@ -547,15 +692,21 @@ func (s *Server) environmentExecutableCandidates(repositoryRoot, name string) []
 	var candidates []environmentExecutableCandidate
 	seen := map[string]bool{}
 	add := func(path, source, hint string) {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil || pathWithin(repositoryRoot, resolved) || !executableFile(resolved) || seen[resolved] {
+		candidate, ok := makeEnvironmentExecutableCandidate(repositoryRoot, path, source, hint)
+		if !ok {
 			return
 		}
-		if source == "system_path" && !trustedSystemExecutable(resolved) {
-			source = "system_path_unverified"
+		key := candidate.path
+		if candidate.source == "system_path" {
+			// Same verified target and same invocation basename: preserve
+			// the first system PATH spelling, without repeating its probe.
+			key = candidate.resolved + "\x00" + filepath.Base(candidate.path)
 		}
-		seen[resolved] = true
-		candidates = append(candidates, environmentExecutableCandidate{path: resolved, source: source, versionHint: hint})
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		candidates = append(candidates, candidate)
 	}
 	systemPath := safeCommandPath
 	if name == "go" && s.environmentGoSystemPath != "" {
@@ -563,6 +714,9 @@ func (s *Server) environmentExecutableCandidates(repositoryRoot, name string) []
 	}
 	for _, dir := range strings.Split(systemPath, ":") {
 		add(filepath.Join(dir, name), "system_path", "")
+	}
+	if home, err := s.workerSessionHome(); err == nil {
+		add(filepath.Join(home, ".cargo", "bin", name), "worker_home", "")
 	}
 	workspace, err := filepath.EvalSymlinks(s.cfg.WorkspaceDir)
 	if err != nil {
@@ -577,6 +731,22 @@ func (s *Server) environmentExecutableCandidates(repositoryRoot, name string) []
 		add(match, "worker_cache", environmentCacheVersionHint(workspace, match))
 	}
 	return candidates
+}
+
+// Invocation and filesystem identity serve different purposes. Preserve the
+// former for every candidate (including aliases to multicall executables),
+// and use the latter for trust and explicitly permitted version probes.
+func makeEnvironmentExecutableCandidate(repositoryRoot, path, source, hint string) (environmentExecutableCandidate, bool) {
+	invocation := filepath.Clean(path)
+	resolved, err := filepath.EvalSymlinks(invocation)
+	if err != nil || pathWithin(repositoryRoot, invocation) || pathWithin(repositoryRoot, resolved) || !executableFile(resolved) {
+		return environmentExecutableCandidate{}, false
+	}
+	if source == "system_path" && (!trustedSystemExecutable(resolved) ||
+		(filepath.Base(resolved) == "rustup" && filepath.Base(invocation) != "rustup")) {
+		source = "system_path_unverified"
+	}
+	return environmentExecutableCandidate{path: invocation, resolved: resolved, source: source, versionHint: hint}, true
 }
 
 func environmentCacheVersionHint(workspace, candidate string) string {
@@ -740,6 +910,7 @@ func (s *Server) environmentToolVersion(parent context.Context, path, executable
 	cmd.Dir = probeHome
 	cmd.Env = []string{
 		"HOME=" + probeHome,
+		"RUSTUP_AUTO_INSTALL=0",
 		"XDG_CACHE_HOME=" + cacheDir,
 		"XDG_CONFIG_HOME=" + configDir,
 		"PATH=" + safeCommandPath,
@@ -781,7 +952,7 @@ func environmentVersionArgs(executable string) []string {
 	switch executable {
 	case "go":
 		return []string{"version"}
-	case "node", "npm", "pnpm", "yarn", "bun", "python3", "python", "ruby", "bundle", "cargo", "rustc", "php", "composer", "dotnet", "java", "mvn", "gradle", "cmake", "make", "mise", "devenv", "devcontainer", "task", "just":
+	case "node", "npm", "pnpm", "yarn", "bun", "python3", "python", "ruby", "bundle", "cargo", "rustc", "rustup", "rustfmt", "cargo-clippy", "rust-analyzer", "php", "composer", "dotnet", "java", "mvn", "gradle", "cmake", "make", "mise", "devenv", "devcontainer", "task", "just":
 		return []string{"--version"}
 	case "dagger":
 		return []string{"version"}
@@ -856,6 +1027,11 @@ func (b *environmentBuilder) summary() RepositoryEnvironmentSummary {
 	if selectionRequired && hostStatus == "ready" {
 		hostStatus = "unknown"
 	}
+	if b.rust != nil && hostStatus == "ready" {
+		// Static declarations and executable candidates are not a verified
+		// Rustup/Cargo resolution in this repository's execution context.
+		hostStatus = "unknown"
+	}
 	if len(b.declarations) == 0 {
 		hostStatus = "unknown"
 		b.warnings = append(b.warnings, "no recognized repository environment/toolchain declarations were found")
@@ -889,5 +1065,6 @@ func (b *environmentBuilder) summary() RepositoryEnvironmentSummary {
 		IsolationRequirement: isolationRequirement,
 		IsolationMechanisms:  isolation,
 		Warnings:             b.warnings,
+		Rust:                 b.rust,
 	}
 }

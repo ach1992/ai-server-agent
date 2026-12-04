@@ -1253,17 +1253,24 @@ jobs:
       - name: Selected fresh installed acceptance
         if: needs.change-scope.outputs.installed_acceptance == 'true'
         run: |
-          command -v script >/dev/null
-          # First choose Validation, then defer public connection setup.
-          printf '2\n0\n' | script -qefc "sudo env AI_SERVER_AGENT_BINARY=/run/asa-trusted-source-bin/ai-server-agent bash install.sh" /tmp/first-run.out
+          python3 -B -m unittest discover -s tests -p 'test_installed_first_run.py' -v
+          # Answer each real prompt after prerequisite setup; never pre-feed a PTY.
+          first_run_log="$(mktemp)"
+          chmod 0600 "$first_run_log"
+          trap 'rm -f -- "$first_run_log"' EXIT
+          python3 -B tests/installed_first_run.py --timeout 900 "$first_run_log" \
+            sudo env AI_SERVER_AGENT_BINARY=/run/asa-trusted-source-bin/ai-server-agent bash install.sh
           sudo jq -e '.environment_profile=="validation"' /etc/ai-server-agent/config.json >/dev/null
-          grep -qF 'Setup deferred. The Agent remains installed and healthy in local mode.' /tmp/first-run.out
-          grep -qF 'AI Server Agent core installed successfully; connection setup is incomplete.' /tmp/first-run.out
-          grep -qF 'sudo ai-server-agent-manage' /tmp/first-run.out
-          if grep -qF '[ERROR] Installation failed' /tmp/first-run.out; then
+          grep -qF 'Setup deferred. The Agent remains installed and healthy in local mode.' "$first_run_log"
+          grep -qF 'AI Server Agent core installed successfully; connection setup is incomplete.' "$first_run_log"
+          grep -qF 'sudo ai-server-agent-manage' "$first_run_log"
+          if grep -qF '[ERROR] Installation failed' "$first_run_log"; then
             echo 'safe first-run deferral must not be reported as installation failure' >&2
             exit 1
           fi
+          grep -qF 'Not shown. If needed later, rotate direct/default locally to issue a replacement.' "$first_run_log"
+          rm -f -- "$first_run_log"
+          trap - EXIT
           sudo systemctl is-active --quiet ai-server-agent.service
           sudo systemctl is-active --quiet ai-server-agent-executor.service
           sudo -u aiworker touch /srv/ai-workspace/lifecycle-workspace-sentinel

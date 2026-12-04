@@ -405,7 +405,7 @@ classify_paths(){
         runtime_changed=true; shell_changed=true; operator_presentation_changed=true ;;
       tests/installed_runtime_settings.sh)
         runtime_changed=true; shell_changed=true; installed_runtime_changed=true ;;
-      tests/installed_environment_profiles.sh)
+      tests/installed_environment_profiles.sh|tests/installed_first_run.py|tests/test_installed_first_run.py)
         runtime_changed=true; shell_changed=true; installed_profile_changed=true ;;
       tests/installed_operator_console.sh)
         runtime_changed=true; shell_changed=true; installed_console_changed=true ;;
@@ -433,7 +433,7 @@ classify_paths(){
         operator_runtime_changed=true
         operator_profile_changed=true
         installed_console_changed=true ;;
-      tests/browser_cli_acceptance.sh|scripts/optional-adapter-smoke.py|tests/integrated_data_path.py)
+      tests/browser_cli_acceptance.sh|scripts/optional-adapter-smoke.py|tests/integrated_data_path.py|tests/rust_native_acceptance.py|tests/rust_native_baseline.py)
         runtime_changed=true; fixture_changed=true ;;
       *) set_all_runtime ;;
     esac

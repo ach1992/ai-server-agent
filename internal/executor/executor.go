@@ -309,10 +309,24 @@ func (s *Server) dispatch(req Request) Response {
 
 const safeCommandPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
+// executionPath is for explicitly authorized command execution, not passive
+// discovery, trusted adapters, or the root-owned tmux server. Preserve existing
+// system-tool precedence; Rustup/Cargo's ordinary per-user install is a fallback.
+func executionPath(home string, root bool) string {
+	if root || !filepath.IsAbs(home) || strings.ContainsRune(home, os.PathListSeparator) {
+		return safeCommandPath
+	}
+	return safeCommandPath + string(os.PathListSeparator) + filepath.Join(home, ".cargo", "bin")
+}
+
 func sanitizedCommandEnv(home string) []string {
+	return commandEnv(home, safeCommandPath)
+}
+
+func commandEnv(home, path string) []string {
 	return []string{
 		"HOME=" + home,
-		"PATH=" + safeCommandPath,
+		"PATH=" + path,
 		"LANG=C.UTF-8",
 		"LC_ALL=C.UTF-8",
 		"AI_SERVER_AGENT=1",
@@ -320,7 +334,7 @@ func sanitizedCommandEnv(home string) []string {
 }
 
 func newShellCommand(command, home, dir string) *exec.Cmd {
-	return newShellCommandContext(context.Background(), command, home, dir)
+	return newShellCommandContext(context.Background(), command, home, dir, safeCommandPath)
 }
 
 func (s *Server) command(req Request) (*exec.Cmd, policy.Decision) {

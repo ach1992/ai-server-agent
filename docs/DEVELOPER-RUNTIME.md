@@ -227,7 +227,7 @@ v1 backend: **tmux Control Mode**.
 - Zellij remains the first reconsider candidate only under the explicit evidence/soak-test triggers recorded in Issue #60;
 - native PTY is an evidence-triggered fallback if tmux cannot satisfy a concrete acceptance requirement.
 
-Worker terminal HOME/config/cache is Agent-managed state separate from project worktrees; cwd identifies the selected project/worktree. The integrated implementation provisions `worker-home` under the Agent root-controlled state directory, owned by `aiworker` with mode `0700`, and sets HOME plus XDG config/cache/data paths for stateful worker sessions. New installs use it as the aiworker account home; known legacy account-home values are updated without moving or deleting workspace data, preserving existing one-shot/job execution contracts. Missing/untrusted worker HOME fails session startup closed.
+Worker terminal HOME/config/cache is Agent-managed state separate from project worktrees; cwd identifies the selected project/worktree. The integrated implementation provisions `worker-home` under the Agent root-controlled state directory, owned by `aiworker` with mode `0700`, and sets HOME plus XDG config/cache/data paths for stateful worker sessions. New installs use it as the aiworker account home; known legacy account-home values are updated without moving or deleting workspace data, preserving existing one-shot/job execution contracts. Missing/untrusted worker HOME fails session startup closed. Ordinary worker execution also discovers native Rustup/Cargo binaries in this private HOME's `.cargo/bin`, after the existing system PATH, across shell, direct argv, persistent jobs and worker terminal panes. Root and trusted Agent adapter launch paths remain separate. Native project toolchain selection is delegated to Rustup and Cargo, not inferred from Agent-owned language-server versions.
 
 The first-class terminal surface opens an explicit worker/root tmux session and returns an opaque `session_id` plus a per-attachment `session_epoch`. All subsequent reads/inputs/resize/interrupt/close calls must preserve the authenticated principal, original workspace, authority mode and epoch. Text input is encoded as literal tmux hex key events; output is binary-safe base64, with ordered cursors, retention gaps and per-pane event identities, never an unbounded terminal transcript. The optional `terminal_read(wait_ms=1..2000)` performs one finite, cursor-bound wait for *new* output; default `wait_ms=0` preserves immediate reads. At most one waiter is admitted per session and its sleep releases the session mutex, so another authenticated caller can still write, read immediately, interrupt or close. Already-available output, overwritten-cursor gaps, disconnected state, invalid cursors and stale epochs are not artificially delayed; the reconnect response and all recovered-session reads continue to disclose the lost previous epoch while new-epoch output can still be awaited. A quiet timeout is a normal empty result at the same cursor. A new Executor marks supported waits with `terminal_read_wait_supported`, and a new Agent refuses to claim success from a legacy Executor's unmarked immediate reply. `terminal_reconnect` attaches to a verified surviving tmux pane after executor restart without creating a new shell; an epoch change explicitly invalidates previous output cursors. This runtime record is protected Agent state, not Git/project truth. The **tmux Control Mode socket and server are executor-root-owned for BOTH ordinary worker and privileged root terminals**, in distinct `worker-terminals` and `root-terminals` state namespaces with private permissions. An ordinary terminal's **pane shell** drops to `aiworker` before any user command through a trusted, explicit `setpriv`/environment/worker-shell vector; tmux itself never grants direct socket authority to the shared worker UID. This prevents another principal with normal aiworker process access from bypassing Agent principal, epoch and audit checks by connecting to a shared-UID socket. Only user-approved privileged use may request the real root pane; the root terminal socket remains executor-owned and root-only. Explicit approval is checked when **opening** a new root shell; after that, the same authenticated principal/workspace/authority/session-epoch binding governs reads, writes, interrupts, resizes, reconnect and close without requiring a redundant approval boolean on every packet. Existing callers that send approval=true on follow-up calls remain compatible.
 
@@ -307,6 +307,24 @@ Core v1 may use direct host execution as the only implemented execution context.
 Preserve an internal extension seam so a future **real** second execution context can be added without rewriting command/terminal/LSP/DAP semantics, but do not expose a generic public provider framework or execution-context parameter before a second concrete context exists.
 
 Agent-managed capability tooling and repository-owned dependencies remain separate ownership classes.
+
+For ordinary Rust development, let native Rustup and Cargo resolve the selected
+project toolchain, feature graph, targets and build configuration. Worker
+`repository_environment` reports declarations and unverified executable
+candidates, not native resolution. Preserve native invocation paths (including
+Rustup proxy aliases), recognized declaration diagnostics and higher-priority
+unavailable pins. Passive durability uses index/tree metadata and raw-byte
+identity; conversion-dependent state stays unknown rather than executing
+Git content filters. Large parse inputs can still be raw-hashed natively.
+Use intentional `run_program` calls in the
+actual worktree for Rustup selection, Cargo metadata and compiler identity.
+Keep default Cargo target output local to each worktree. Sharing an identical
+target path can overwrite another worktree's executable and produce misleading
+freshness even after a successful rebuild. Use independent artifact paths for
+parallel/differing worktrees; evaluate compiler-cache reuse separately against
+correctness and measured benefit. The Agent does not enforce a Cargo target
+policy or silently clean user caches.
+
 
 ### Managed external tooling
 
@@ -416,6 +434,21 @@ Source-byte limits, encoded MCP response limits, and the AI client's usable cont
 | Large files or generated evidence | Keep data at the source; return bounded metadata/preview and use safe, authorized ranged access or an expiring artifact handle only where a concrete consumer justifies one. |
 | Binary, images, PDF, archives, audio or other formats | Represent the type accurately; use protocol-native typed content or a resource/optional extraction mechanism only when supported and authorized. Transporting base64 bytes is not equivalent to AI understanding a document or image. |
 | Streaming logs, PTY/LSP/DAP and browser events | Bounded incremental output with explicit cursor/sequence, retention gaps, truncation and reconnection semantics; never imply dropped bytes can be replayed. |
+
+For Cargo feedback, use native `cargo metadata --format-version 1` with
+`run_program(parse_json=true)` when its complete stdout fits inline; a truncated
+result is not a resolved graph. Cargo compiler output from
+`cargo check --message-format=json` is a stream of records, not one JSON value.
+For larger runs retain native stdout/stderr in a worker-owned evidence location
+or use existing job-output continuation. Where `jq` is installed, select
+compiler-message records with
+`jq -c 'select(.reason == "compiler-message") | .message | del(.rendered)'`.
+This leaves structured severity, code, spans, children and suggestions intact
+while original rendered messages remain in the native stream. Check the Cargo
+exit code, build-finished record and completeness before interpreting success;
+the selector's exit status is not the build/test status. Native test/doctest
+results must be checked independently of compilation. See the repeatable
+[isolated Rust acceptance](TESTING.md#native-rust-performance-baseline).
 
 Keep existing worker/root authority, bounded resource admission, per-principal authorization, workspace confinement, object-version checks, audit/retention and separate generated-artifact lifecycle. Current inline/file/JPEG/trace budgets describe implemented reference slices, **not permanent size restrictions on authorized useful work**. Prefer configurable or capability-appropriate bounded windows, continuation, version/integrity checks and evidence-driven ceilings when larger practical transfers are justified; do not turn resource governance into denial of an otherwise authorized capability. Prefer extending existing data/file paths, not adding a universal parser, object store, public download endpoint, alternative file writer or speculative upload framework. The Issue #99 worker-side staged upload has a real binary-safe consumer with explicit whole-object/chunk integrity, bounded admission, atomic publication and partial-completion handling. This does not imply native client attachment handling.
 

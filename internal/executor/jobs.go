@@ -504,16 +504,9 @@ func (s *Server) launchPreparedJobWithTimeout(req Request, paths jobPaths, id st
 	if !req.Root {
 		args = append(args, "--uid="+s.cfg.WorkerUser)
 	}
+	args = append(args, "/usr/bin/env", "-i")
+	args = append(args, sessionEnv(home, executionPath(home, req.Root))...)
 	args = append(args,
-		"/usr/bin/env", "-i",
-		"HOME="+home,
-		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
-		"XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
-		"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"),
-		"PATH="+safeCommandPath,
-		"LANG=C.UTF-8",
-		"LC_ALL=C.UTF-8",
-		"AI_SERVER_AGENT=1",
 		runnerPath, "job-runner",
 		"--command-file", paths.command,
 		"--log-file", paths.log,
@@ -2160,7 +2153,9 @@ func runJobProgram(command []byte, stdout *jobLogWriter, stderrPath string, resu
 		_, _ = fmt.Fprintf(stderr, "[job working directory unavailable: %v]\n", err)
 		return jobRunnerFailureExit
 	}
-	cmd := newProgramCommand(context.Background(), spec, cwd)
+	// The authenticated launch sets a sanitized environment after selecting the
+	// job UID. Reuse exactly the same path as the job's Bash execution.
+	cmd := newProgramCommand(context.Background(), spec, cwd, executionPath(os.Getenv("HOME"), os.Geteuid() == 0))
 	cmd.Env = os.Environ()
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err = cmd.Run()

@@ -222,9 +222,9 @@ func terminateProcessGroup(pgid int) (bool, error) {
 	return true, nil
 }
 
-func configureProcessCommand(cmd *exec.Cmd, home, dir string) *exec.Cmd {
+func configureProcessCommand(cmd *exec.Cmd, home, dir, path string) *exec.Cmd {
 	cmd.Dir = dir
-	cmd.Env = sanitizedSessionEnv(home)
+	cmd.Env = sessionEnv(home, path)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
@@ -240,10 +240,10 @@ func configureProcessCommand(cmd *exec.Cmd, home, dir string) *exec.Cmd {
 	return cmd
 }
 
-func newShellCommandContext(ctx context.Context, command, home, dir string) *exec.Cmd {
+func newShellCommandContext(ctx context.Context, command, home, dir, path string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "/bin/bash", "--noprofile", "--norc", "-s")
 	cmd.Stdin = strings.NewReader(command)
-	return configureProcessCommand(cmd, home, dir)
+	return configureProcessCommand(cmd, home, dir, path)
 }
 
 func (s *Server) commandContext(ctx context.Context, req Request) (*exec.Cmd, policy.Decision) {
@@ -257,11 +257,12 @@ func (s *Server) commandContext(ctx context.Context, req Request) (*exec.Cmd, po
 		dir = "/root"
 	}
 	dec := s.executionPolicy(req, dir)
+	path := executionPath(home, req.Root)
 	var cmd *exec.Cmd
 	if req.Program != nil {
-		cmd = configureProcessCommand(newProgramCommand(ctx, *req.Program, dir), home, dir)
+		cmd = configureProcessCommand(newProgramCommand(ctx, *req.Program, dir, path), home, dir, path)
 	} else {
-		cmd = newShellCommandContext(ctx, req.Command, home, dir)
+		cmd = newShellCommandContext(ctx, req.Command, home, dir, path)
 	}
 	if req.Root {
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: 0, Gid: 0, Groups: []uint32{0}}

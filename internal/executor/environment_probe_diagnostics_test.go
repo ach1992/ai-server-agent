@@ -95,7 +95,7 @@ func TestEnvironmentDeclarationDurabilityStatesAndNativeGitFailure(t *testing.T)
 		!strings.Contains(strings.Join(b.warnings, " "), "not Git-tracked") {
 		t.Fatalf("untracked declaration misclassified: %+v %+v", d, b.warnings)
 	}
-	// The index can still enumerate tracked paths, but diff HEAD must fail
+	// The index can still enumerate tracked paths, but ls-tree HEAD must fail
 	// with a genuine native Git error once the fixture HEAD object is absent.
 	// This changes only the disposable fixture repository, never a live worktree.
 	object := filepath.Join(repo, ".git", "objects", head[:2], head[2:])
@@ -106,15 +106,15 @@ func TestEnvironmentDeclarationDurabilityStatesAndNativeGitFailure(t *testing.T)
 	warnings := strings.Join(b.warnings, " ")
 	if !d.Tracked || d.MatchesHead || d.DurabilityStatus != "unknown" ||
 		!strings.Contains(warnings, "Git HEAD comparison failed") ||
-		!strings.Contains(warnings, "git diff exited") ||
+		!strings.Contains(warnings, "git ls-tree exited") ||
 		!strings.Contains(warnings, "stderr=") ||
 		strings.Contains(warnings, "differs from HEAD") {
-		t.Fatalf("failed diff claimed a verified content change: %+v %v", d, b.warnings)
+		t.Fatalf("failed tree lookup claimed a verified content change: %+v %v", d, b.warnings)
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	b = &environmentBuilder{server: s, root: repo}
-	tracked, matched, state := b.declarationDurability(canceled, "go.mod")
+	tracked, matched, state := b.declarationDurability(canceled, "go.mod", nil, "unreadable", 0)
 	if tracked || matched || state != "unknown" ||
 		!strings.Contains(strings.Join(b.warnings, " "), "Git tracking probe failed") ||
 		strings.Contains(strings.Join(b.warnings, " "), "not Git-tracked") {

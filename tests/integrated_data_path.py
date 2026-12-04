@@ -12,12 +12,14 @@ Opt-in fault probes use ASA_TEST_MCP_TERMINAL_FAULT=after_open or
 ASA_TEST_MCP_TERMINAL_FAULT=cleanup_unverified with --terminal-only; both
 MUST fail, and the second intentionally preserves an inspectable private
 fixture for verified task-only cleanup. The default mode additionally
-requires spare global ai-job capacity and never stops unrelated jobs.
+requires an independent PID1 job inventory without unrelated active jobs. It
+uses the effective fixture task capacity and never stops unrelated jobs.
 Only task-owned temporary resources change.
 This proves the isolated wire/process path, not installed-service acceptance,
 native ChatGPT rendering.
 """
 
+import argparse
 import base64
 import hashlib
 import json
@@ -65,7 +67,7 @@ def running(response):
     return response.get("ok") and "ActiveState=active" in response.get("status", "").splitlines()
 
 
-def main(candidate, *, terminal_only=False):
+def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
     require(os.geteuid() == 0, "requires root on a dedicated non-production test host")
     candidate = Path(candidate).resolve(strict=True)
     require(candidate.is_file() and os.access(candidate, os.X_OK), "candidate must be executable")
@@ -162,6 +164,20 @@ def main(candidate, *, terminal_only=False):
         worker_home = state / "worker-home"
         worker_home.mkdir(mode=0o700)
         os.chown(worker_home, worker.pw_uid, worker.pw_gid)
+        # A disposable worker-owned Rustup-style executable alias. No Rust
+        # installation or live worker HOME mutation is needed to prove PATH/UID
+        # handling through the actual candidate Executor, job and PTY paths.
+        cargo_bin = worker_home / ".cargo" / "bin"
+        cargo_bin.mkdir(parents=True, mode=0o700)
+        for directory in (cargo_bin.parent, cargo_bin):
+            os.chown(directory, worker.pw_uid, worker.pw_gid)
+        proxy = cargo_bin / "rustup-fixture"
+        proxy.write_text('#!/bin/sh\nprintf "%s:%s\\n" "${0##*/}" "$(id -u)"\n')
+        proxy.chmod(0o700)
+        os.chown(proxy, worker.pw_uid, worker.pw_gid)
+        alias = "asa-rustup-proxy-fixture"
+        (cargo_bin / alias).symlink_to(proxy.name)
+        expected_proxy_output = alias + ":" + str(worker.pw_uid)
         # The state containers retain the same root-owned trust boundary as a
         # real installation; only the existing manifest is worker-writable.
         (state / "jobs").mkdir(mode=0o711)
@@ -235,6 +251,24 @@ def main(candidate, *, terminal_only=False):
             require(init.get("serverInfo", {}).get("name") == "ai-server-agent", "wrong endpoint")
             tools, _ = rpc("tools/list")
             require(any(tool["name"] == "browser_status" for tool in tools["tools"]), "candidate tools missing")
+            for name, args in (
+                ("run_command", {"command": alias}),
+                ("run_program", {"program": {"executable": alias}}),
+            ):
+                result, _, _ = call(name, args)
+                require(result["ok"] and result["output"].strip() == expected_proxy_output,
+                        name + ": worker executable alias or identity lost")
+            root_result, _, _ = call("run_root_command", {"command": "command -v " + alias})
+            require(not root_result["ok"] and root_result["exit_code"] == 1,
+                    "worker executable entered privileged PATH")
+            evidence.append({"sample": "worker_native_proxy_and_root_path_separation", "result": "PASS"})
+            if rust_native_toolchain is not None:
+                from rust_native_acceptance import exercise
+                evidence.append(exercise(
+                    call, workspace, worker_home,
+                    Path(worker.pw_dir) / ".cargo" / "bin" / "rustup",
+                    rust_native_toolchain))
+
             for size in (1024, 32768, 65536, 1048576, 2097152):
                 command = f"printf 'BEGIN'; head -c {size} /dev/zero | tr '\\000' x; printf 'END'"
                 response, wire_bytes, text_bytes = call("run_command", {"command": command})
@@ -433,6 +467,8 @@ def main(candidate, *, terminal_only=False):
                     await_output("UID:" + str(worker.pw_uid), epoch)
                     send("printf 'HOME:%s\\n' \"$HOME\"\n", epoch)
                     await_output("HOME:" + str(worker_home), epoch)
+                    send(alias + "\n", epoch)
+                    await_output(expected_proxy_output, epoch)
                     must("terminal_resize", dict(
                         owner, session_epoch=epoch, columns=93, rows=31))
                     send("printf 'SLEEP_%s\\n' 'STARTED'; sleep 15\n", epoch)
@@ -530,10 +566,34 @@ def main(candidate, *, terminal_only=False):
             release = workspace / "release"
             command = f"head -c 9437184 /dev/zero | tr '\\000' J; while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done; printf END"
             arguments = {"command": command, "operation_id": "acceptance-primary"}
-            existing = subprocess.check_output(["systemctl", "list-units", "--state=active,activating",
-                                                "--plain", "--no-legend", "ai-job-*.service"], text=True)
-            existing_count = len(existing.splitlines())
-            require(existing_count < 4, "host job capacity is already occupied; preserve unrelated jobs")
+            # The candidate uses global PID1 unit identity plus the protected
+            # claims in this fixture's own state directory. An unrelated active
+            # unit cannot be classified here, even when the installed Agent
+            # knows its claim; do not increase quotas or borrow its records.
+            inventory, _, _ = call("runtime_list", {})
+            capacity = inventory.get("runtime_capacity") or {}
+            require(inventory.get("ok") and not inventory.get("truncated") and
+                    capacity.get("state_reliable") and
+                    not capacity.get("tasks_active") and not capacity.get("services_active") and
+                    not capacity.get("unclassified_active"),
+                    "fixture requires an independent PID1 inventory without unrelated active Agent jobs")
+            task_limit = capacity["task_limit"]
+            require(isinstance(task_limit, int) and task_limit > 0,
+                    "candidate task capacity unavailable")
+            for job_args in (
+                {"command": alias, "operation_id": "acceptance-worker-proxy-shell"},
+                {"program": {"executable": alias}, "operation_id": "acceptance-worker-proxy-program"},
+            ):
+                launched, _, _ = call("start_job", job_args)
+                require(launched["ok"], "worker proxy job launch failed")
+                proxy_job = launched["job_id"]
+                wait_for(lambda: call("job_status", {"job_id": proxy_job})[0].get("status") == "completed")
+                status, _, _ = call("job_status", {"job_id": proxy_job})
+                output, _, _ = call("job_output", {"job_id": proxy_job})
+                require(status["ok"] and status["exit_code"] == 0 and
+                        output["output"].strip() == expected_proxy_output,
+                        "job executable alias or worker identity lost")
+            evidence.append({"sample": "worker_native_proxy_jobs", "result": "PASS"})
             primary, _, _ = call("start_job", arguments)
             require(primary["ok"], "real systemd job launch failed: " + primary.get("error_code", ""))
             job_id = primary["job_id"]
@@ -542,7 +602,7 @@ def main(candidate, *, terminal_only=False):
             conflict, _, _ = call("start_job", {"command": "printf DIFFERENT", "operation_id": "acceptance-primary"})
             require(conflict["error_code"] == "idempotency_conflict", "material replay conflict missing")
             wait_for(lambda: call("job_output", {"job_id": job_id, "limit": 16})[0].get("current_end", 0) >= 9437184)
-            for index in range(3 - existing_count):
+            for index in range(task_limit - 1):
                 held, _, _ = call("start_job", {"command": f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done",
                                                 "operation_id": f"acceptance-held-{index}", "root": index == 0})
                 require(held["ok"], "held systemd job failed: " + held.get("error_code", ""))
@@ -580,9 +640,9 @@ def main(candidate, *, terminal_only=False):
             require(terminal["ok"] and terminal["exit_code"] == 0, "job did not complete")
             tail, _, _ = call("job_output", {"job_id": job_id, "offset": retained["next_offset"], "limit": 1048576})
             require(tail["ok"] and tail["next_offset"] > retained["next_offset"], "retained continuation did not progress")
-            evidence.append({"sample": "real_systemd_jobs", "active_limit": 4,
+            evidence.append({"sample": "real_systemd_jobs", "active_limit": task_limit,
                              "physical_log_limit": 8388640, "available_from_offset": retained["available_from_offset"],
-                             "unrelated_active_jobs_preserved": existing_count,
+                             "independent_pid1_inventory": True,
                              "restart_replay": "PASS", "capacity_refusal": "PASS"})
         except Exception:
             # Bounded, fixture-only diagnostics; no command bodies or credentials.
@@ -627,7 +687,14 @@ def main(candidate, *, terminal_only=False):
 
 
 if __name__ == "__main__":
-    require(len(sys.argv) in (2, 3) and
-            (len(sys.argv) == 2 or sys.argv[2] == "--terminal-only"),
-            "usage: integrated_data_path.py /absolute/path/to/candidate [--terminal-only]")
-    main(sys.argv[1], terminal_only=len(sys.argv) == 3)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("candidate", type=Path)
+    parser.add_argument("--terminal-only", action="store_true")
+    parser.add_argument("--rust-native-toolchain", type=Path,
+                        help="existing native worker Rust toolchain directory; fixture-only Rustup link")
+    args = parser.parse_args()
+    if args.rust_native_toolchain is not None:
+        if not args.terminal_only or not args.rust_native_toolchain.is_absolute():
+            parser.error("--rust-native-toolchain requires --terminal-only and an absolute directory")
+    main(args.candidate, terminal_only=args.terminal_only,
+         rust_native_toolchain=args.rust_native_toolchain)

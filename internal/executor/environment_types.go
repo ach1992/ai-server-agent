@@ -67,4 +67,5 @@ type RepositoryEnvironmentSummary struct {
 	IsolationRequirement string                   `json:"isolation_requirement,omitempty"`
 	IsolationMechanisms  []string                 `json:"isolation_mechanisms,omitempty"`
 	Warnings             []string                 `json:"warnings,omitempty"`
+	Rust                 *RustEnvironment         `json:"rust,omitempty"`
 }

@@ -277,6 +277,8 @@ func TestPersistentJobIdempotencyAndCommandPrivacy(t *testing.T) {
 		t.Fatal(err)
 	} else if strings.Contains(string(b), secretCommand) || strings.Contains(string(b), "super-sensitive-command") {
 		t.Fatalf("raw command leaked into systemd-run argv: %q", b)
+	} else if !strings.Contains(string(b), "PATH="+executionPath(filepath.Join(state, "worker-home"), false)+" ") {
+		t.Fatalf("job did not receive ordinary worker execution PATH: %q", b)
 	}
 	if b, err := os.ReadFile(auditPath); err != nil {
 		t.Fatal(err)

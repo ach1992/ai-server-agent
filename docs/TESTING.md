@@ -8,7 +8,7 @@ This is the durable testing/acceptance model, **not** a historical release log. 
 
 The original Development/Validation purpose profiles (original source/installed acceptance: completed [#143](https://github.com/ach1992/ai-server-agent/issues/143)) and the later version-gated Production advisory profile have a focused verification contract:
 
-- Fresh interactive installation clearly explains and records the chosen purpose; noninteractive install uses an explicit safe default or configured purpose.
+- Fresh interactive installation clearly explains and records the chosen purpose; noninteractive install uses an explicit safe default or configured purpose. The selected fresh-installed CI acceptance uses `tests/installed_first_run.py` to answer the actual Validation, connection-deferral and credential-decline PTY prompts only when observed, after prerequisite setup. The private transcript retains existing health/deferral assertions; the bounded fixture timeout identifies the missing stage and never replaces interaction with noninteractive installation. `test_installed_first_run.py` exercises lost pre-fed input, fragmented prompts, early exit, timeout and credential redaction without host mutation.
 - A post-install operator can inspect and switch the non-secret purpose/label without reinstalling; invalid or contradictory values fail clearly and preserve the previous effective configuration.
 - Reinstall/update/repair of the **new baseline** preserve the selected profile, with no speculative migration promise from legacy Agents.
 - All three profiles advertise an unchanged MCP tool/capability inventory and Root/worker authorization model. Production must explicitly advise passive inspection and fresh consent before every change while acknowledging the Agent cannot verify approval; profile selection must not provision/revoke credentials or silently restrict tools.
@@ -583,6 +583,18 @@ The complete consumer scenario covers a real 53,153-byte Go document; `code_defi
 
 `internal/executor/environment_test.go` validates the lightweight #64 discovery/reuse boundary against real temporary Git repositories. Coverage includes fresh-repository recovery from tracked manifests, compatible/incompatible worker-cache toolchain reuse, native language and package-manager declarations, package scripts without execution, mise/devenv/Dev Container/Dagger detection without automatic provisioning, explicit multi-mechanism/package-manager selection state, conflicting exact pins, untracked declaration durability warnings, workspace path-escape/symlink rejection, and bounded tool-version output. `internal/mcp/server_test.go` also keeps the public tool read-only, idempotent, local-only and bound to an explicit repository path with a typed output schema.
 
+The shared declaration-durability regression exercises real temporary Git
+repositories with configured clean/process filters (including a driver named
+`unspecified`), changed Cargo declarations/build.rs, ordinary explicit Git
+filter behavior, conversion-dependent unknown state, autocrlf including
+valueless boolean config, staged changes, executable-bit policy, large raw
+lockfile hashing and native SHA-1/SHA-256 repositories. Rust declaration tests
+cover incorrect field types, mixed arrays, explicit empty arrays, valid
+scalar/array Cargo build targets, conflicting or unavailable higher-priority
+Rustup files, and invocation-vs-resolved proxy identity across worker and
+unverified system candidates. The passive path does not execute the fixture
+filters, fetch missing objects, or change ordinary Git behavior.
+
 These tests deliberately do not install environment managers or run repository tasks. Managed provisioning for a concrete mechanism requires its own scope/evidence; this slice proves discovery/reuse and clear failure/unknown states only. Repository-owned dependencies/toolchains remain distinct from Agent-managed capability tooling.
 ### Repository/worktree lifecycle
 
@@ -689,3 +701,48 @@ The runner reports only `status=authenticated`, number of completed admin assert
 - **Native identity and recovery:** `TestDurableUncertainCreateReconnectAndNameCollision`, `TestMutationsRejectIdentityReplacementAtFinalCheck`, `TestNativeInvalidUUIDRefusesCreate`, `TestNativePoolCapacityAndEffectiveDisk`, `TestApprovedAbandonRequiresProvenNativeAbsenceAndRetainsTombstone`, `TestConfirmedCreateUUIDSurvivesReconnectAndRejectsTagClonedReplacement`, `TestAbandonRejectsIncompleteSuccessfulNativeAllProjectInventory`, `TestJournalBoundNativeIdentityRefusesReplacedGuestWithChangedTags`, `TestFreshConfirmedNameReuseAfterVerifiedDeletion`, `TestMutationDetectsNativeTagChangeAfterCLI` and `TestNativeIdentityConflictHasTypedManagedError` cover the originally reviewed failure clusters. Exact UUID, all-project inventory completeness, tombstones and native-operation lifecycle remain enforced; success is not inferred from a timeout, tag or process exit.
 - **Native asynchronous operations:** `managed_environment(operation="operation_list"|"operation_status")` must recover exact native operation identity across interrupted calls and Executor restarts. Snapshot/restore must report `outcome_uncertain` rather than success without authoritative evidence; approved `resolve_uncertain` closes such records **unverified**, not as a successful restore. Verify restored application content independently when required.
 - **Evidence boundaries:** source/fake Incus and pinned Chromium CI are required for affected candidates but do not by themselves prove an installed host, a fresh ChatGPT client catalog, real aaPanel/WordPress, native KVM or universal ARM64 behavior. The historical independent review findings, tests and exact acceptance receipts remain in [Issue #65](https://github.com/ach1992/ai-server-agent/issues/65) and [Issue #221](https://github.com/ach1992/ai-server-agent/issues/221), not in a duplicated dated reviewer log here.
+
+### Native Rust performance baseline
+
+With an installed worker Rust toolchain supporting the fixture's declared editions, Python 3, C compiler and archiver, run from a disposable development worktree:
+
+```bash
+python3 tests/rust_native_baseline.py --toolchain <installed-toolchain> --output-parent <existing-evidence-directory> --repetitions 3
+```
+
+Use the selected worker PATH (or explicitly expose the existing native Rustup directory on older Agents). The script creates a unique local multi-crate fixture with no network dependencies, mixed editions, procedural macro, generated Rust, native C build/link, feature selection and deliberate compiler error/recovery. It records native streams, Cargo.lock, compiler identity, wall/CPU time, child maximum RSS from wait4 (not aggregate process-tree peak memory), logical target-tree bytes and compiler-message/artifact evidence. Cold means a fresh target directory, not flushed OS caches; warm means a repeated operation with that target directory. Retain only task-owned evidence; the temporary workspace and targets are removed. Compare equivalent toolchains, workloads, configuration and host conditions; this baseline alone proves neither end-to-end Agent acceleration nor cross-worktree cache safety. The isolated integrated data-path acceptance separately exercises Rustup-style worker executable aliases through the actual candidate command, argv, job and terminal paths and checks privileged PATH separation without installing Rust.
+
+For an actual authenticated Rust development workflow on the isolated candidate,
+use an existing installed worker toolchain (the example path is a selection,
+not an installation requirement):
+
+```bash
+sudo python3 -B tests/integrated_data_path.py /absolute/task/path/candidate \
+  --terminal-only --rust-native-toolchain /absolute/worker/toolchain/directory
+```
+
+The optional proof copies the existing native Rustup proxy as the worker and
+uses native Rustup's local toolchain link in the disposable worker HOME.
+It does not modify or download the selected installed toolchain. It creates
+the multi-crate fixture through versioned workspace operations, compares passive
+declarations with actual Cargo metadata and compiler identity, exercises bare
+Cargo commands, warm artifact freshness, an E0308 failure and versioned recovery,
+alternate features, successful compiler warnings, an intentional failing test,
+then repaired native tests and doctests. Where jq is available, it
+demonstrates compact native compiler-message selection without losing
+structured spans, suggestions or severity; exact stdout/stderr remain in the
+fixture until cleanup. This is an optional source/candidate acceptance check,
+not installed Agent, full-context LSP, multiple-version, persistent-job or
+cross-worktree performance proof.
+
+For cross-worktree cache evaluation, add `--worktree-cache-only` to the native
+baseline command. It creates two disposable Git worktrees, compares independent
+and shared target directories with an identical checkout and a changed native C
+dependency, rechecks the first worktree's executable value after the second
+build, and verifies concurrent builds in separate target directories. Raw
+compiler-artifact freshness, elapsed/CPU/RSS, logical target size and actual
+program output are measured. A wrong result from a shared target is reported
+as a negative optimization result, never treated as a speedup. Shared
+`target/debug` paths do not provide independent output ownership even when
+Cargo's latest fingerprint happens to be correct. This experiment does not
+change Cargo defaults, impose a project policy, or clean existing caches.
