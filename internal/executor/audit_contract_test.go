@@ -198,3 +198,25 @@ func TestAuditCorrelationAcrossDirectAndSecondaryPrincipals(t *testing.T) {
 		t.Fatalf("principal correlation counts=%v", seenPrincipals)
 	}
 }
+
+func TestCompletionAuditFailurePreservesFirstCause(t *testing.T) {
+	s, _, path := newAuditContractServer(t)
+	req := Request{RequestID: "req-audit-cause"}
+	if blocked := s.beginActionAudit(req, "fixture", "worker", "", ""); blocked != nil {
+		t.Fatalf("start: %+v", blocked)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(path+".missing", path); err != nil {
+		t.Fatal(err)
+	}
+	resp := s.finishActionAudit(req, "fixture", "worker", "", "", time.Now(), Response{OK: true})
+	if !resp.OK || !resp.AuditDegraded || !strings.Contains(resp.AuditError, "audit path is not a regular file") || resp.RequestID != req.RequestID {
+		t.Fatalf("completion cause not retained: %+v", resp)
+	}
+	next := s.beginActionAudit(Request{RequestID: "req-next"}, "fixture", "worker", "", "")
+	if next == nil || next.ErrorCode != "audit_unavailable" || !strings.Contains(next.Error, "audit path is not a regular file") {
+		t.Fatalf("first failure cause missing from degraded admission: %+v", next)
+	}
+}

@@ -276,7 +276,7 @@ func (s *Server) responseResult(resp executor.Response) (*mcpsdk.CallToolResult,
 func responseResultWithLimit(resp executor.Response, maxTextFallbackBytes int) (*mcpsdk.CallToolResult, executor.Response, error) {
 	resp = annotatePrerequisiteFailure(resp)
 	if len(resp.Output) <= maxTextFallbackBytes {
-		b, err := json.MarshalIndent(resp, "", "  ")
+		b, err := json.Marshal(resp)
 		if err != nil {
 			return nil, executor.Response{}, err
 		}
@@ -286,6 +286,12 @@ func responseResultWithLimit(resp executor.Response, maxTextFallbackBytes int) (
 		if len(b) <= maxTextFallbackBytes {
 			return executorTextResult(string(b), resp), resp, nil
 		}
+	}
+	// Terminal output is already a versioned event stream. A text-only
+	// projection may deliver a complete prefix, with its OWN consumed cursor.
+	// The typed response always retains the original complete bounded window.
+	if projection, ok := terminalTextProjection(resp, maxTextFallbackBytes); ok {
+		return executorTextResult(projection, resp), resp, nil
 	}
 	// Keep critical failure, audit and recovery metadata for text-only clients.
 	// The complete structuredContent remains unchanged.
@@ -305,7 +311,7 @@ func executorTransportErrorResult(err error) (*mcpsdk.CallToolResult, executor.R
 	var transport *executor.CallTransportError
 	var correlation string
 	if errors.As(err, &transport) {
-		resp.RequestID, resp.OperationID = transport.RequestID, transport.OperationID
+		resp.RequestID, resp.OperationID, resp.Stage = transport.RequestID, transport.OperationID, transport.Stage
 		correlation = " stage=" + transport.Stage
 		if resp.RequestID != "" {
 			correlation += fmt.Sprintf(" request_id=%q", resp.RequestID)

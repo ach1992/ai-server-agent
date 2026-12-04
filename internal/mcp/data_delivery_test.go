@@ -182,3 +182,22 @@ func TestTextFallbackBoundsJSONEscapeExpansion(t *testing.T) {
 		t.Fatalf("small escaped range not fully recoverable: %v", err)
 	}
 }
+
+func TestCompactTextResponsePreservesJSON(t *testing.T) {
+	resp := executor.Response{OK: true, Status: "fixture", Output: "source \n text", OutputEncoding: "utf-8", BytesReturned: 13}
+	pretty, err := json.MarshalIndent(resp, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, structured := fallbackText(t, resp)
+	var decoded executor.Response
+	if err = json.Unmarshal([]byte(body), &decoded); err != nil {
+		t.Fatal(err)
+	}
+	reencoded, err := json.Marshal(decoded)
+	want, _ := json.Marshal(structured)
+	if err != nil || !bytes.Equal(reencoded, want) || len(body) >= len(pretty) {
+		t.Fatal("compact text changed the logical result or failed to reduce bytes")
+	}
+	t.Logf("fixture pretty=%d compact=%d bytes; semantic equality", len(pretty), len(body))
+}

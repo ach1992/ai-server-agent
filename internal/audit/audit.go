@@ -38,7 +38,7 @@ type Logger struct {
 
 	mu       sync.Mutex
 	key      []byte
-	degraded bool
+	degraded error
 
 	beforeLockHook func(Entry)       // test-only interleaving observation
 	writeHook      func(Entry) error // test-only failure/interleaving injection
@@ -110,8 +110,8 @@ func (l *Logger) Write(e Entry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.degraded {
-		return ErrDegraded
+	if l.degraded != nil {
+		return l.degraded
 	}
 	return l.writeLocked(e)
 }
@@ -127,11 +127,11 @@ func (l *Logger) WriteCompletion(e Entry) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if l.degraded {
-		return ErrDegraded
+	if l.degraded != nil {
+		return l.degraded
 	}
 	if err := l.writeLocked(e); err != nil {
-		l.degraded = true
+		l.degraded = errors.Join(ErrDegraded, err)
 		return err
 	}
 	return nil

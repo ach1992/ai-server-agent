@@ -735,7 +735,8 @@ func (s *Server) terminalReconnect(req Request) Response {
 	}
 	t := &tmuxTerminalState{root: rec.Root, socketDir: rec.SocketDir, socket: filepath.Join(rec.SocketDir, "socket"),
 		name: rec.Name, pane: rec.Pane, columns: rec.Columns, rows: rec.Rows, epoch: epoch, recovered: true,
-		scoped: s.terminalBinary == "", recordVersion: rec.Version}
+		scoped: s.terminalBinary == "", recordVersion: rec.Version,
+		outputChunkBytes: terminalOutputChunkBytes(s.cfg.EffectiveRuntime().TextFallbackBytes)}
 	binary, err := s.resolveTmuxBinary()
 	if err != nil {
 		return terminalError("tmux_untrusted", err)

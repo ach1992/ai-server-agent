@@ -4,13 +4,16 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/ach1992/ai-server-agent/internal/audit"
+	"github.com/ach1992/ai-server-agent/internal/secretoutput"
 )
 
 const maxCorrelationIDBytes = 128
@@ -174,7 +177,17 @@ func (s *Server) finishActionAudit(req Request, action, mode, command, policyCat
 	}
 	if auditErr := s.audit.WriteCompletion(entry); auditErr != nil {
 		resp.AuditDegraded = true
-		resp.AuditError = "audit completion could not be durably recorded; further action-capable operations are blocked until the audit path is repaired and the executor is restarted"
+		cause, omitted := secretoutput.BoundedDiagnosticText(auditErr.Error(), 512)
+		resp.AuditError = "completion audit failed: " + cause
+		if omitted != 0 {
+			resp.AuditError += " [diagnostic truncated]"
+		}
+		resp.AuditError += "; repair audit path and restart executor; original operation outcome retained"
+		// One log entry at the original completion failure, not every
+		// later request that encounters the same latched condition.
+		if !errors.Is(auditErr, audit.ErrDegraded) {
+			log.Printf("audit_completion_failed time_utc=%s action=%q request_id=%q operation_id=%q cause=%q", time.Now().UTC().Format(time.RFC3339Nano), action, req.RequestID, req.OperationID, cause)
+		}
 	}
 	return resp
 }
@@ -182,9 +195,9 @@ func (s *Server) finishActionAudit(req Request, action, mode, command, policyCat
 func auditUnavailableResponse(err error) Response {
 	detail := "required pre-action audit record could not be durably written; action was not started"
 	if err != nil {
-		msg := strings.TrimSpace(err.Error())
-		if len(msg) > 256 {
-			msg = msg[:256]
+		msg, omitted := secretoutput.BoundedDiagnosticText(strings.TrimSpace(err.Error()), 512)
+		if omitted != 0 {
+			msg += " [diagnostic truncated]"
 		}
 		if msg != "" {
 			detail += ": " + msg

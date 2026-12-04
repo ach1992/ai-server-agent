@@ -107,8 +107,23 @@ type Request struct {
 	CredentialRef      string               `json:"credential_ref,omitempty"`
 }
 
+// ResponseDelivery distinguishes a transport projection from the observed
+// operation result. It is present only when delivery could not preserve the
+// complete response; callers must reconcile the original effect, not replay it.
+type ResponseDelivery struct {
+	OriginalOK         bool     `json:"original_ok"`
+	OriginalStatus     string   `json:"original_status,omitempty"`
+	OriginalErrorCode  string   `json:"original_error_code,omitempty"`
+	OriginalErrorClass string   `json:"original_error_class,omitempty"`
+	OriginalReasonCode string   `json:"original_reason_code,omitempty"`
+	OmittedFields      []string `json:"omitted_fields,omitempty"`
+}
+
 type Response struct {
 	OK                  bool                       `json:"ok"`
+	Delivery            *ResponseDelivery          `json:"delivery,omitempty"`
+	OutputRecoveryError string                     `json:"output_recovery_error,omitempty"`
+	Stage               string                     `json:"stage,omitempty"`
 	Error               string                     `json:"error,omitempty"`
 	ReasonCode          string                     `json:"reason_code,omitempty"`
 	PrerequisiteCode    string                     `json:"prerequisite_code,omitempty"`
@@ -158,6 +173,7 @@ type Response struct {
 	ReadWaitSupported   bool                       `json:"terminal_read_wait_supported,omitempty"`
 	Earliest            uint64                     `json:"earliest,omitempty"`
 	Latest              uint64                     `json:"latest,omitempty"`
+	RequestedCursor     *uint64                    `json:"requested_cursor,omitempty"`
 	NextCursor          uint64                     `json:"next_cursor,omitempty"`
 	Running             *bool                      `json:"running,omitempty"`
 	Columns             int                        `json:"columns,omitempty"`

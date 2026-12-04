@@ -246,7 +246,7 @@ func (w *syncOutputCapture) Finish(resp *Response, maxTextFallbackBytes int) err
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.file == nil && w.failure == nil && len(w.buffer) > 0 {
-		wire, err := json.MarshalIndent(resp, "", "  ")
+		wire, err := json.Marshal(resp)
 		if err != nil {
 			w.failure = err
 		} else if w.forceSpool || len(wire)+2048 > maxTextFallbackBytes || w.preview.Result().Truncated {
