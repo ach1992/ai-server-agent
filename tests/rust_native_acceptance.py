@@ -43,7 +43,7 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
     # resources. Copy the proxy under worker credentials; native linking changes
     # only this fixture's HOME. No root process executes either resource.
     program("cp", [str(installed_rustup), str(cargo_bin / "rustup")])
-    for name in ("cargo", "rustc", "rustfmt", "cargo-clippy", "rust-analyzer"):
+    for name in ("cargo", "rustc", "rustdoc", "rustfmt", "cargo-clippy", "rust-analyzer"):
         program("ln", ["-s", "rustup", str(cargo_bin / name)])
     program("rustup", ["toolchain", "link", alias, str(toolchain_dir)])
     program("mkdir", ["-p", str(evidence_dir), str(project),
@@ -82,6 +82,7 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
     native_compiler, _, _ = program(str(Path(toolchain_dir) / "bin" / "rustc"), ["-vV"])
     require(native_compiler["output"] == compiler["output"],
             "native proxy selected an unexpected compiler")
+    rustdoc, _, _ = program("rustdoc", ["--version"], cwd=project)
     program("cargo", ["generate-lockfile", "--offline"], cwd=project)
     metadata, _, _ = program("cargo", ["metadata", "--format-version", "1", "--locked",
                                       "--offline"], cwd=project, parse_json=True)
@@ -165,22 +166,41 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir):
                                    "original_stream_version": raw["file_version"]})
     edit(original)
     repaired, _, _, _ = cargo_check()
+    edit(original.replace('fn main() {', 'fn main() { let unused_fixture = 1;'))
+    _, warning_records, _, _ = cargo_check()
+    require(any(r.get("reason") == "compiler-message" and
+                r["message"].get("level") == "warning" and
+                (r["message"].get("code") or {}).get("code") == "unused_variables"
+                for r in warning_records), "successful build warning was lost")
+    edit(original + '#[test]\nfn intentional_failure() { assert_eq!(1, 2); }\n')
+    bad_test, _, _ = program("cargo", ["test", "-p", "fixture_cli", "--locked", "--offline"],
+                             cwd=project, success=False)
+    require(bad_test["exit_code"] == 101 and
+            "intentional_failure ... FAILED" in bad_test["output"] and
+            "test result: FAILED." in bad_test["output"],
+            "native failing test was not distinguished from a successful build")
+    edit(original)
     alt, _, _ = program("cargo", ["check", "-p", "fixture_cli", "--no-default-features",
                                  "--locked", "--offline"], cwd=project)
     require(alt["exit_code"] == 0, "alternative feature selection failed")
     tested, _, _ = program("cargo", ["test", "--workspace", "--locked", "--offline"],
                            cwd=project)
-    require("test result: ok." in tested["output"] and "Doc-tests" in
+    require("test cli_works ... ok" in tested["output"] and
+            "test expected ... ok" in tested["output"] and
+            any("core/src/lib.rs - calculate" in line and line.endswith("... ok")
+                for line in tested["output"].splitlines()) and "Doc-tests" in
             (tested.get("stderr") or {}).get("output", ""),
             "native test/doctest outcome not observed")
     return {"sample": "authenticated_native_rust_development", "result": "PASS",
             "toolchain_selection": selection["output"].strip(),
             "rustc": compiler["output"].splitlines()[0],
-            "cargo": cargo["output"].strip(), "workspace_members": 3,
+            "cargo": cargo["output"].strip(), "rustdoc": rustdoc["output"].strip(),
+            "workspace_members": 3,
             "warm_artifacts_fresh": len(artifacts), "cold_check_ms": cold["duration_ms"],
             "warm_check_ms": warm["duration_ms"], "cold_wire_bytes": cold_wire,
             "warm_wire_bytes": warm_wire, "error_code": "E0308",
             "native_error_exit": failed["exit_code"], "native_error_wire_bytes": raw_wire,
             "repaired_check_ms": repaired["duration_ms"],
             "diagnostic_selection": selection_evidence,
-            "alternate_features": "PASS", "test_and_doctest": "PASS"}
+            "alternate_features": "PASS", "warning_severity": "PASS",
+            "native_failed_test_exit": bad_test["exit_code"], "test_and_doctest": "PASS"}
