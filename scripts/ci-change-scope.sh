@@ -405,7 +405,7 @@ classify_paths(){
         runtime_changed=true; shell_changed=true; operator_presentation_changed=true ;;
       tests/installed_runtime_settings.sh)
         runtime_changed=true; shell_changed=true; installed_runtime_changed=true ;;
-      tests/installed_environment_profiles.sh)
+      tests/installed_environment_profiles.sh|tests/installed_first_run.py|tests/test_installed_first_run.py)
         runtime_changed=true; shell_changed=true; installed_profile_changed=true ;;
       tests/installed_operator_console.sh)
         runtime_changed=true; shell_changed=true; installed_console_changed=true ;;
