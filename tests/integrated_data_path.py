@@ -12,7 +12,8 @@ Opt-in fault probes use ASA_TEST_MCP_TERMINAL_FAULT=after_open or
 ASA_TEST_MCP_TERMINAL_FAULT=cleanup_unverified with --terminal-only; both
 MUST fail, and the second intentionally preserves an inspectable private
 fixture for verified task-only cleanup. The default mode additionally
-requires spare global ai-job capacity and never stops unrelated jobs.
+requires an independent PID1 job inventory without unrelated active jobs. It
+uses the effective fixture task capacity and never stops unrelated jobs.
 Only task-owned temporary resources change.
 This proves the isolated wire/process path, not installed-service acceptance,
 native ChatGPT rendering.
@@ -565,10 +566,20 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
             release = workspace / "release"
             command = f"head -c 9437184 /dev/zero | tr '\\000' J; while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done; printf END"
             arguments = {"command": command, "operation_id": "acceptance-primary"}
-            existing = subprocess.check_output(["systemctl", "list-units", "--state=active,activating",
-                                                "--plain", "--no-legend", "ai-job-*.service"], text=True)
-            existing_count = len(existing.splitlines())
-            require(existing_count < 4, "host job capacity is already occupied; preserve unrelated jobs")
+            # The candidate uses global PID1 unit identity plus the protected
+            # claims in this fixture's own state directory. An unrelated active
+            # unit cannot be classified here, even when the installed Agent
+            # knows its claim; do not increase quotas or borrow its records.
+            inventory, _, _ = call("runtime_list", {})
+            capacity = inventory.get("runtime_capacity") or {}
+            require(inventory.get("ok") and not inventory.get("truncated") and
+                    capacity.get("state_reliable") and
+                    not capacity.get("tasks_active") and not capacity.get("services_active") and
+                    not capacity.get("unclassified_active"),
+                    "fixture requires an independent PID1 inventory without unrelated active Agent jobs")
+            task_limit = capacity["task_limit"]
+            require(isinstance(task_limit, int) and task_limit > 0,
+                    "candidate task capacity unavailable")
             for job_args in (
                 {"command": alias, "operation_id": "acceptance-worker-proxy-shell"},
                 {"program": {"executable": alias}, "operation_id": "acceptance-worker-proxy-program"},
@@ -591,7 +602,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
             conflict, _, _ = call("start_job", {"command": "printf DIFFERENT", "operation_id": "acceptance-primary"})
             require(conflict["error_code"] == "idempotency_conflict", "material replay conflict missing")
             wait_for(lambda: call("job_output", {"job_id": job_id, "limit": 16})[0].get("current_end", 0) >= 9437184)
-            for index in range(3 - existing_count):
+            for index in range(task_limit - 1):
                 held, _, _ = call("start_job", {"command": f"while [ ! -f {shlex.quote(str(release))} ]; do sleep 0.1; done",
                                                 "operation_id": f"acceptance-held-{index}", "root": index == 0})
                 require(held["ok"], "held systemd job failed: " + held.get("error_code", ""))
@@ -629,9 +640,9 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None):
             require(terminal["ok"] and terminal["exit_code"] == 0, "job did not complete")
             tail, _, _ = call("job_output", {"job_id": job_id, "offset": retained["next_offset"], "limit": 1048576})
             require(tail["ok"] and tail["next_offset"] > retained["next_offset"], "retained continuation did not progress")
-            evidence.append({"sample": "real_systemd_jobs", "active_limit": 4,
+            evidence.append({"sample": "real_systemd_jobs", "active_limit": task_limit,
                              "physical_log_limit": 8388640, "available_from_offset": retained["available_from_offset"],
-                             "unrelated_active_jobs_preserved": existing_count,
+                             "independent_pid1_inventory": True,
                              "restart_replay": "PASS", "capacity_refusal": "PASS"})
         except Exception:
             # Bounded, fixture-only diagnostics; no command bodies or credentials.
