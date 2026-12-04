@@ -363,11 +363,11 @@ cargo fmt --all -- --check
 cargo check --message-format=json
 cargo clippy --all-targets
 cargo test
-cargo test --doc
 ```
 
-Add `--locked` when the project owns a resolved lockfile, and `--offline`
-only when the needed graph is already available. Use `--all-features` only
+For commands that resolve the dependency graph, add `--locked` when the
+project owns a resolved lockfile, and `--offline` only when that graph is
+already available. Use `--all-features` only
 for a supported simultaneous feature set; otherwise exercise the real
 feature combinations separately. Strict lint levels belong to the project.
 Interpret native exits, compiler codes and source spans using the existing
@@ -376,7 +376,9 @@ workspace edits. For a web/backend workload, include real service startup,
 endpoint responses, relevant failure/recovery and verified process cleanup,
 not just a successful compilation. For systems and Foundation workloads,
 include native library/linking, public API and dependent-consumer checks as
-applicable. Preserve native test modes not covered by a selected runner.
+applicable. Preserve native test modes not covered by a selected runner;
+run `cargo test --doc` separately when the chosen test command omits required
+doctests, not again when the native suite already ran them.
 
 Choose optional tools by an evidenced consumer need, not a mandatory Agent
 installation bundle:
