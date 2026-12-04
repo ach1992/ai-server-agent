@@ -469,7 +469,7 @@ func runDirectMCPTransferAcceptance(t *testing.T, installedBinary string) {
 		}
 	}
 
-	callOn := func(targetSession *mcpsdk.ClientSession, tool string, args map[string]any) (*mcpsdk.CallToolResult, executor.Response) {
+	callOnce := func(targetSession *mcpsdk.ClientSession, tool string, args map[string]any) (*mcpsdk.CallToolResult, executor.Response) {
 		t.Helper()
 		result, err := targetSession.CallTool(clientCtx, &mcpsdk.CallToolParams{Name: tool, Arguments: args})
 		if err != nil {
@@ -493,6 +493,27 @@ func runDirectMCPTransferAcceptance(t *testing.T, installedBinary string) {
 			t.Fatalf("%s unexpected text fallback type %T", tool, result.Content[0])
 		}
 		return result, resp
+	}
+	// The real staging sweeper runs every minute and uses the same nonblocking
+	// directory lock as a transfer. A slower acceptance run can encounter
+	// transfer_busy before any mutation. Retry only that documented outcome,
+	// with precisely the same material request and the existing client deadline.
+	// All receipt, checksum, offset, failure and reconnect assertions below
+	// still run; unknown completion and transport failures are not retried.
+	callOn := func(targetSession *mcpsdk.ClientSession, tool string, args map[string]any) (*mcpsdk.CallToolResult, executor.Response) {
+		t.Helper()
+		for {
+			result, resp := callOnce(targetSession, tool, args)
+			if tool != "workspace_transfer" || resp.OK || resp.ErrorCode != "transfer_busy" {
+				return result, resp
+			}
+			t.Logf("retrying identical transfer request after transfer_busy: operation=%v", args["operation"])
+			select {
+			case <-clientCtx.Done():
+				t.Fatalf("transfer remained busy until acceptance deadline: %v", clientCtx.Err())
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
 	}
 	call := func(tool string, args map[string]any) (*mcpsdk.CallToolResult, executor.Response) {
 		return callOn(session, tool, args)
@@ -552,6 +573,40 @@ func runDirectMCPTransferAcceptance(t *testing.T, installedBinary string) {
 
 			follow := func(op string) map[string]any {
 				return map[string]any{"workspace": cfg.WorkspaceDir, "path": path, "operation": op, "transfer_id": begun.TransferID}
+			}
+			if sample.name == "small-text" {
+				statusArgs := follow("status")
+				func() {
+					fd, err := os.Open(filepath.Join(cfg.StateDir, "worker-home", "transfers"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer fd.Close()
+					// Own only this disposable fixture's staging directory.
+					for {
+						lockErr := syscall.Flock(int(fd.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+						if lockErr == nil {
+							break
+						}
+						if lockErr != syscall.EWOULDBLOCK {
+							t.Fatal(lockErr)
+						}
+						select {
+						case <-clientCtx.Done():
+							t.Fatalf("fixture lock unavailable: %v", clientCtx.Err())
+						case <-time.After(25 * time.Millisecond):
+						}
+					}
+					defer syscall.Flock(int(fd.Fd()), syscall.LOCK_UN)
+					_, busy := callOnce(session, "workspace_transfer", statusArgs)
+					if busy.OK || busy.ErrorCode != "transfer_busy" {
+						t.Fatalf("real staging lock conflict not identified: %+v", busy)
+					}
+				}()
+				_, afterLock := call("workspace_transfer", statusArgs)
+				if !afterLock.OK || afterLock.TransferID != begun.TransferID || afterLock.TransferredBytes != 0 {
+					t.Fatalf("exact retry after staging lock changed transfer identity/progress: %+v", afterLock)
+				}
 			}
 			if alternateSession != nil && sample.name == "small-text" {
 				_, denied := callOn(alternateSession, "workspace_transfer", follow("status"))
