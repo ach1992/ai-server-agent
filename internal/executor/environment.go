@@ -43,6 +43,7 @@ type environmentBuilder struct {
 	entrypoints      []EnvironmentEntrypoint
 	warnings         []string
 	selectionReasons []string
+	rust             *RustEnvironment
 }
 
 func environmentError(code, class, message string, retryable bool) Response {
@@ -474,10 +475,14 @@ func (b *environmentBuilder) probeTools(ctx context.Context) {
 				}
 			}
 			if compatibility == "compatible" {
-				if candidate.source == "worker_cache" {
+				switch candidate.source {
+				case "worker_cache":
 					compatibility = "unknown"
 					reason = "worker_cache_version_hint_not_verified"
-				} else {
+				case "worker_home":
+					compatibility = "unknown"
+					reason = "worker_home_executable_not_verified"
+				default:
 					compatibility, reason = evaluateEnvironmentRequirements(version, tool.Requirements)
 				}
 			}
@@ -517,7 +522,7 @@ func environmentCandidateEvidenceRank(candidate environmentExecutableCandidate, 
 	switch candidate.source {
 	case "system_path":
 		return 3
-	case "worker_cache":
+	case "worker_cache", "worker_home":
 		if version != "" {
 			return 2
 		}
@@ -555,7 +560,17 @@ func (s *Server) environmentExecutableCandidates(repositoryRoot, name string) []
 			source = "system_path_unverified"
 		}
 		seen[resolved] = true
-		candidates = append(candidates, environmentExecutableCandidate{path: resolved, source: source, versionHint: hint})
+		invocation := resolved
+		// Rustup dispatches by argv[0]. Do not probe a rustc/cargo proxy
+		// as though it were the underlying rustup executable, or execute
+		// a worker-owned proxy from a passive discovery call.
+		if source == "worker_home" {
+			invocation = path
+		} else if source == "system_path" && filepath.Base(resolved) == "rustup" && name != "rustup" {
+			source = "system_path_unverified"
+			invocation = path
+		}
+		candidates = append(candidates, environmentExecutableCandidate{path: invocation, source: source, versionHint: hint})
 	}
 	systemPath := safeCommandPath
 	if name == "go" && s.environmentGoSystemPath != "" {
@@ -563,6 +578,9 @@ func (s *Server) environmentExecutableCandidates(repositoryRoot, name string) []
 	}
 	for _, dir := range strings.Split(systemPath, ":") {
 		add(filepath.Join(dir, name), "system_path", "")
+	}
+	if home, err := s.workerSessionHome(); err == nil {
+		add(filepath.Join(home, ".cargo", "bin", name), "worker_home", "")
 	}
 	workspace, err := filepath.EvalSymlinks(s.cfg.WorkspaceDir)
 	if err != nil {
@@ -740,6 +758,7 @@ func (s *Server) environmentToolVersion(parent context.Context, path, executable
 	cmd.Dir = probeHome
 	cmd.Env = []string{
 		"HOME=" + probeHome,
+		"RUSTUP_AUTO_INSTALL=0",
 		"XDG_CACHE_HOME=" + cacheDir,
 		"XDG_CONFIG_HOME=" + configDir,
 		"PATH=" + safeCommandPath,
@@ -781,7 +800,7 @@ func environmentVersionArgs(executable string) []string {
 	switch executable {
 	case "go":
 		return []string{"version"}
-	case "node", "npm", "pnpm", "yarn", "bun", "python3", "python", "ruby", "bundle", "cargo", "rustc", "php", "composer", "dotnet", "java", "mvn", "gradle", "cmake", "make", "mise", "devenv", "devcontainer", "task", "just":
+	case "node", "npm", "pnpm", "yarn", "bun", "python3", "python", "ruby", "bundle", "cargo", "rustc", "rustup", "rustfmt", "cargo-clippy", "rust-analyzer", "php", "composer", "dotnet", "java", "mvn", "gradle", "cmake", "make", "mise", "devenv", "devcontainer", "task", "just":
 		return []string{"--version"}
 	case "dagger":
 		return []string{"version"}
@@ -856,6 +875,11 @@ func (b *environmentBuilder) summary() RepositoryEnvironmentSummary {
 	if selectionRequired && hostStatus == "ready" {
 		hostStatus = "unknown"
 	}
+	if b.rust != nil && hostStatus == "ready" {
+		// Static declarations and executable candidates are not a verified
+		// Rustup/Cargo resolution in this repository's execution context.
+		hostStatus = "unknown"
+	}
 	if len(b.declarations) == 0 {
 		hostStatus = "unknown"
 		b.warnings = append(b.warnings, "no recognized repository environment/toolchain declarations were found")
@@ -889,5 +913,6 @@ func (b *environmentBuilder) summary() RepositoryEnvironmentSummary {
 		IsolationRequirement: isolationRequirement,
 		IsolationMechanisms:  isolation,
 		Warnings:             b.warnings,
+		Rust:                 b.rust,
 	}
 }

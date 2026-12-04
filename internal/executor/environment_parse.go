@@ -13,7 +13,6 @@ import (
 
 var quotedRequirementRe = regexp.MustCompile(`(?i)^[[:space:]]*([A-Za-z0-9_.-]+)[[:space:]]*=[[:space:]]*["']([^"']+)["']`)
 var pyRequirementRe = regexp.MustCompile(`(?i)requires-python[[:space:]]*=[[:space:]]*["']([^"']+)["']`)
-var rustChannelRe = regexp.MustCompile(`(?i)channel[[:space:]]*=[[:space:]]*["']([^"']+)["']`)
 var makeTargetRe = regexp.MustCompile(`^([A-Za-z0-9_.-]+)[[:space:]]*:`)
 
 func (b *environmentBuilder) discover(ctx context.Context) error {
@@ -107,31 +106,7 @@ func (b *environmentBuilder) discover(ctx context.Context) error {
 		b.addTool("Python", "python3", "language", true, nil)
 	}
 
-	rustDeclared := false
-	if b.recordPresence(ctx, "Cargo.toml", "language_manifest") {
-		rustDeclared = true
-		b.addLanguage("rust", "Cargo.toml")
-	}
-	b.recordPresence(ctx, "Cargo.lock", "lockfile")
-	if data, ok := b.readDeclaration(ctx, "rust-toolchain.toml", "toolchain_pin"); ok {
-		rustDeclared = true
-		req := ""
-		if match := rustChannelRe.FindSubmatch(data); len(match) == 2 {
-			req = string(match[1])
-		}
-		mode := requirementMode(req)
-		b.addTool("Rust compiler", "rustc", "language", true, repositoryRequirement(req, mode, "rust-toolchain.toml"))
-	}
-	if data, ok := b.readDeclaration(ctx, "rust-toolchain", "toolchain_pin"); ok {
-		rustDeclared = true
-		req := strings.TrimSpace(string(data))
-		b.addTool("Rust compiler", "rustc", "language", true, repositoryRequirement(req, requirementMode(req), "rust-toolchain"))
-	}
-	if rustDeclared {
-		b.addLanguage("rust", "Cargo.toml")
-		b.addTool("Rust compiler", "rustc", "language", true, nil)
-		b.addTool("Cargo", "cargo", "package_manager", true, nil)
-	}
+	b.discoverRust(ctx)
 
 	if data, ok := b.readDeclaration(ctx, "composer.json", "language_manifest"); ok {
 		b.addLanguage("php", "composer.json")

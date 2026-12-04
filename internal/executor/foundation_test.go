@@ -149,7 +149,7 @@ func TestShellContextCancellationTerminatesProcessGroup(t *testing.T) {
 	defer cancel()
 
 	command := "trap 'printf term > " + shellQuote(termMarker) + "' TERM; while :; do sleep 0.2; done; printf leaked > " + shellQuote(leakMarker)
-	cmd := newShellCommandContext(ctx, command, dir, dir)
+	cmd := newShellCommandContext(ctx, command, dir, dir, safeCommandPath)
 	if err := cmd.Run(); err == nil {
 		t.Fatal("canceled command unexpectedly succeeded")
 	}
@@ -168,7 +168,7 @@ func TestTerminateProcessGroupCleansBackgroundChildAfterShellExit(t *testing.T) 
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "background-child")
 	command := "(sleep 0.8; printf leaked > " + shellQuote(marker) + ") >/dev/null 2>&1 &"
-	cmd := newShellCommandContext(context.Background(), command, dir, dir)
+	cmd := newShellCommandContext(context.Background(), command, dir, dir, safeCommandPath)
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("shell command failed before cleanup: %v", err)
 	}
@@ -189,7 +189,7 @@ func TestShellWaitDelaySurfacesInheritedBackgroundOutput(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "background-child")
 	command := "(sleep 4; printf leaked > " + shellQuote(marker) + ") &"
-	cmd := newShellCommandContext(context.Background(), command, dir, dir)
+	cmd := newShellCommandContext(context.Background(), command, dir, dir, safeCommandPath)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

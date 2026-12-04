@@ -206,7 +206,7 @@ func TestRootJobInvocationSanitizesEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(source)
-	for _, want := range []string{"/usr/bin/env", `"-i"`, `"HOME="+home`, `workDir = "/root"`, `"--property=WorkingDirectory=" + workDir`, `runnerPath, "job-runner"`} {
+	for _, want := range []string{"/usr/bin/env", `"-i"`, `sessionEnv(home, executionPath(home, req.Root))`, `workDir = "/root"`, `"--property=WorkingDirectory=" + workDir`, `runnerPath, "job-runner"`} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("startJob is missing sanitized invocation contract %q", want)
 		}

@@ -21,7 +21,7 @@ func TestPrivateHostCredentialFDAndTargetedDiagnostics(t *testing.T) {
 	defer fd.Close()
 
 	script := "IFS= read -r password <&3\nprintf 'native stage=account-bootstrap reason=credential-accepted\n' >&2\nprintf 'secret-is-%s\n' \"$password\""
-	command := newShellCommandContext(context.Background(), script, "/tmp", "/tmp")
+	command := newShellCommandContext(context.Background(), script, "/tmp", "/tmp", safeCommandPath)
 	command.ExtraFiles = []*os.File{fd}
 	command.Env = append(command.Env, "ASA_SERVICE_SECRET_FD=3")
 	if strings.Contains(strings.Join(command.Args, " "), private) ||

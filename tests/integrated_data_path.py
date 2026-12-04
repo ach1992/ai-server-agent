@@ -162,6 +162,20 @@ def main(candidate, *, terminal_only=False):
         worker_home = state / "worker-home"
         worker_home.mkdir(mode=0o700)
         os.chown(worker_home, worker.pw_uid, worker.pw_gid)
+        # A disposable worker-owned Rustup-style executable alias. No Rust
+        # installation or live worker HOME mutation is needed to prove PATH/UID
+        # handling through the actual candidate Executor, job and PTY paths.
+        cargo_bin = worker_home / ".cargo" / "bin"
+        cargo_bin.mkdir(parents=True, mode=0o700)
+        for directory in (cargo_bin.parent, cargo_bin):
+            os.chown(directory, worker.pw_uid, worker.pw_gid)
+        proxy = cargo_bin / "rustup-fixture"
+        proxy.write_text('#!/bin/sh\nprintf "%s:%s\\n" "${0##*/}" "$(id -u)"\n')
+        proxy.chmod(0o700)
+        os.chown(proxy, worker.pw_uid, worker.pw_gid)
+        alias = "asa-rustup-proxy-fixture"
+        (cargo_bin / alias).symlink_to(proxy.name)
+        expected_proxy_output = alias + ":" + str(worker.pw_uid)
         # The state containers retain the same root-owned trust boundary as a
         # real installation; only the existing manifest is worker-writable.
         (state / "jobs").mkdir(mode=0o711)
@@ -235,6 +249,17 @@ def main(candidate, *, terminal_only=False):
             require(init.get("serverInfo", {}).get("name") == "ai-server-agent", "wrong endpoint")
             tools, _ = rpc("tools/list")
             require(any(tool["name"] == "browser_status" for tool in tools["tools"]), "candidate tools missing")
+            for name, args in (
+                ("run_command", {"command": alias}),
+                ("run_program", {"program": {"executable": alias}}),
+            ):
+                result, _, _ = call(name, args)
+                require(result["ok"] and result["output"].strip() == expected_proxy_output,
+                        name + ": worker executable alias or identity lost")
+            root_result, _, _ = call("run_root_command", {"command": "command -v " + alias})
+            require(not root_result["ok"] and root_result["exit_code"] == 1,
+                    "worker executable entered privileged PATH")
+            evidence.append({"sample": "worker_native_proxy_and_root_path_separation", "result": "PASS"})
             for size in (1024, 32768, 65536, 1048576, 2097152):
                 command = f"printf 'BEGIN'; head -c {size} /dev/zero | tr '\\000' x; printf 'END'"
                 response, wire_bytes, text_bytes = call("run_command", {"command": command})
@@ -433,6 +458,8 @@ def main(candidate, *, terminal_only=False):
                     await_output("UID:" + str(worker.pw_uid), epoch)
                     send("printf 'HOME:%s\\n' \"$HOME\"\n", epoch)
                     await_output("HOME:" + str(worker_home), epoch)
+                    send(alias + "\n", epoch)
+                    await_output(expected_proxy_output, epoch)
                     must("terminal_resize", dict(
                         owner, session_epoch=epoch, columns=93, rows=31))
                     send("printf 'SLEEP_%s\\n' 'STARTED'; sleep 15\n", epoch)
@@ -534,6 +561,20 @@ def main(candidate, *, terminal_only=False):
                                                 "--plain", "--no-legend", "ai-job-*.service"], text=True)
             existing_count = len(existing.splitlines())
             require(existing_count < 4, "host job capacity is already occupied; preserve unrelated jobs")
+            for job_args in (
+                {"command": alias, "operation_id": "acceptance-worker-proxy-shell"},
+                {"program": {"executable": alias}, "operation_id": "acceptance-worker-proxy-program"},
+            ):
+                launched, _, _ = call("start_job", job_args)
+                require(launched["ok"], "worker proxy job launch failed")
+                proxy_job = launched["job_id"]
+                wait_for(lambda: call("job_status", {"job_id": proxy_job})[0].get("status") == "completed")
+                status, _, _ = call("job_status", {"job_id": proxy_job})
+                output, _, _ = call("job_output", {"job_id": proxy_job})
+                require(status["ok"] and status["exit_code"] == 0 and
+                        output["output"].strip() == expected_proxy_output,
+                        "job executable alias or worker identity lost")
+            evidence.append({"sample": "worker_native_proxy_jobs", "result": "PASS"})
             primary, _, _ = call("start_job", arguments)
             require(primary["ok"], "real systemd job launch failed: " + primary.get("error_code", ""))
             job_id = primary["job_id"]

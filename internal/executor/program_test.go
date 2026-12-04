@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -142,14 +143,14 @@ func TestStructuredProgramSharedBudget(t *testing.T) {
 // Native command construction is also exercised by ordinary unprivileged CI.
 func TestStructuredProgramNativeCommand(t *testing.T) {
 	cwd := t.TempDir()
-	missing := configureProcessCommand(newProgramCommand(context.Background(), ProgramSpec{Executable: "asa-nonexistent-program-fixture"}, cwd), cwd, cwd)
+	missing := configureProcessCommand(newProgramCommand(context.Background(), ProgramSpec{Executable: "asa-nonexistent-program-fixture"}, cwd, safeCommandPath), cwd, cwd, safeCommandPath)
 	if err := missing.Run(); err == nil || missing.Process != nil {
 		t.Fatalf("missing executable: %v", err)
 	}
 	literal := "literal space; $(not executed) ' \" *"
 	cmd := configureProcessCommand(newProgramCommand(context.Background(), ProgramSpec{
 		Executable: "printf", Args: []string{"%s", literal},
-	}, cwd), cwd, cwd)
+	}, cwd, safeCommandPath), cwd, cwd, safeCommandPath)
 	b, err := cmd.Output()
 	if err != nil || string(b) != literal {
 		t.Fatalf("argv: %q %v", b, err)
@@ -157,13 +158,13 @@ func TestStructuredProgramNativeCommand(t *testing.T) {
 	raw := json.RawMessage("{\"id\":9007199254740993,\"items\":[null,true]}")
 	cmd = configureProcessCommand(newProgramCommand(context.Background(), ProgramSpec{
 		Executable: "cat", StdinJSON: raw,
-	}, cwd), cwd, cwd)
+	}, cwd, safeCommandPath), cwd, cwd, safeCommandPath)
 	b, err = cmd.Output()
 	if err != nil || !bytes.Equal(b, raw) {
 		t.Fatalf("JSON: %q %v", b, err)
 	}
 	binary := base64.StdEncoding.EncodeToString([]byte{0xff, 0, 0xfe})
-	cmd = configureProcessCommand(newProgramCommand(context.Background(), ProgramSpec{Executable: "cat", StdinBase64: &binary}, cwd), cwd, cwd)
+	cmd = configureProcessCommand(newProgramCommand(context.Background(), ProgramSpec{Executable: "cat", StdinBase64: &binary}, cwd, safeCommandPath), cwd, cwd, safeCommandPath)
 	b, err = cmd.Output()
 	if err != nil || base64.StdEncoding.EncodeToString(b) != binary {
 		t.Fatalf("binary: %q %v", b, err)
@@ -341,5 +342,74 @@ func TestStructuredJobFingerprint(t *testing.T) {
 	legacy := Request{Root: true, Command: executionIntent(base)}
 	if s.jobFingerprint(base) == s.jobFingerprint(different) || s.jobFingerprint(base) == s.jobFingerprint(legacy) {
 		t.Fatal("structured idempotency fingerprint failed to bind input/mode")
+	}
+}
+
+// Real argv dispatch must retain a Rustup-style proxy basename and use the
+// same ordinary worker path as Bash. Root and trusted adapters must not
+// inherit the worker-writable install directory.
+func TestWorkerCargoPathAcrossCommandModes(t *testing.T) {
+	home := t.TempDir()
+	bin := filepath.Join(home, ".cargo", "bin")
+	if err := os.MkdirAll(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	proxy := filepath.Join(bin, "rustup-fixture")
+	if err := os.WriteFile(proxy, []byte("#!/bin/sh\nprintf '%s' \"${0##*/}\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const name = "asa-cargo-proxy-fixture"
+	if err := os.Symlink(filepath.Base(proxy), filepath.Join(bin, name)); err != nil {
+		t.Fatal(err)
+	}
+	path := executionPath(home, false)
+	if !strings.HasPrefix(path, safeCommandPath+":") || executionPath(home, true) != safeCommandPath {
+		t.Fatalf("execution path/precedence: %s", path)
+	}
+	for _, cmd := range []*exec.Cmd{
+		newShellCommandContext(context.Background(), name, home, home, path),
+		configureProcessCommand(newProgramCommand(context.Background(), ProgramSpec{Executable: name}, home, path), home, home, path),
+	} {
+		got, err := cmd.Output()
+		if err != nil || string(got) != name {
+			t.Fatalf("native dispatch: %q %v", got, err)
+		}
+	}
+	if _, err := programPath(name, home, executionPath(home, true)); err == nil {
+		t.Fatal("root resolves worker-owned program")
+	}
+	for _, entry := range sanitizedSessionEnv(home) {
+		if strings.HasPrefix(entry, "PATH=") && entry != "PATH="+safeCommandPath {
+			t.Fatalf("trusted session PATH changed: %s", entry)
+		}
+	}
+}
+
+func TestWorkerCargoPathThroughExecutor(t *testing.T) {
+	s := programTestServer(t)
+	home, err := s.workerSessionHome()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(home, ".cargo", "bin")
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const name = "asa-cargo-worker-fixture"
+	if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nid -u\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []Request{
+		{Command: name},
+		{Action: "run_program", Program: &ProgramSpec{Executable: name}},
+	} {
+		r := s.runContext(context.Background(), req)
+		if !r.OK || strings.TrimSpace(r.Output) != "65534" {
+			t.Fatalf("ordinary worker execution failed: %+v", r)
+		}
+	}
+	root := s.runContext(context.Background(), Request{Root: true, Action: "run_program", Program: &ProgramSpec{Executable: name}})
+	if root.OK || root.ProcessStarted == nil || *root.ProcessStarted {
+		t.Fatalf("root resolved worker path: %+v", root)
 	}
 }

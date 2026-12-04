@@ -99,14 +99,14 @@ func (p ProgramSpec) input() io.Reader {
 // Resolve using the same sanitized PATH as Bash, not the Executor's
 // ambient PATH. Explicit paths are resolved relative to the selected CWD.
 // The child still runs and opens the executable with the selected execution credentials.
-func programPath(name, cwd string) (string, error) {
+func programPath(name, cwd, executionPATH string) (string, error) {
 	if strings.ContainsRune(name, '/') {
 		if !filepath.IsAbs(name) {
 			return filepath.Join(cwd, name), nil
 		}
 		return name, nil
 	}
-	for _, dir := range filepath.SplitList(safeCommandPath) {
+	for _, dir := range filepath.SplitList(executionPATH) {
 		candidate := filepath.Join(dir, name)
 		if _, err := exec.LookPath(candidate); err == nil {
 			return candidate, nil
@@ -115,8 +115,8 @@ func programPath(name, cwd string) (string, error) {
 	return "", fmt.Errorf("%w: executable %q not found on the execution PATH; supply its installed path", exec.ErrNotFound, name)
 }
 
-func newProgramCommand(ctx context.Context, p ProgramSpec, cwd string) *exec.Cmd {
-	path, err := programPath(p.Executable, cwd)
+func newProgramCommand(ctx context.Context, p ProgramSpec, cwd, executionPATH string) *exec.Cmd {
+	path, err := programPath(p.Executable, cwd, executionPATH)
 	if err != nil {
 		// Preserve the normal Cmd.Run start-error path and never fall back
 		// to the Executor environment or a shell after lookup failed.
@@ -143,7 +143,8 @@ func (s *Server) executionPolicy(req Request, cwd string) policy.Decision {
 	if req.Program == nil {
 		return s.guard.Evaluate(req.Command, req.Root)
 	}
-	path, err := programPath(req.Program.Executable, cwd)
+	home := filepath.Join(s.cfg.StateDir, "worker-home")
+	path, err := programPath(req.Program.Executable, cwd, executionPath(home, req.Root))
 	if err != nil {
 		path = req.Program.Executable
 	}

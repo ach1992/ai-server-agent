@@ -346,13 +346,11 @@ func (s *Server) terminalOpenAdmitted(req Request) Response {
 		args = append(args, setpriv,
 			"--reuid="+strconv.FormatUint(uint64(s.workerUID), 10),
 			"--regid="+strconv.FormatUint(uint64(s.workerGID), 10),
-			"--clear-groups", env, "-i",
-			"HOME="+home, "XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
-			"XDG_CACHE_HOME="+filepath.Join(home, ".cache"),
-			"XDG_DATA_HOME="+filepath.Join(home, ".local", "share"),
-			"PATH="+safeCommandPath, "LANG=C.UTF-8", "LC_ALL=C.UTF-8",
+			"--clear-groups", env, "-i")
+		args = append(args, sessionEnv(home, executionPath(home, false))...)
+		args = append(args,
 			"TERM=screen-256color", "USER="+s.cfg.WorkerUser, "LOGNAME="+s.cfg.WorkerUser,
-			"AI_SERVER_AGENT=1", "SHELL="+bash, bash, "--noprofile", "--norc", "-i")
+			"SHELL="+bash, bash, "--noprofile", "--norc", "-i")
 	}
 	var id string
 	if req.Root {
