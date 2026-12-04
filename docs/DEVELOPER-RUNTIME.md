@@ -329,6 +329,15 @@ parallel/differing worktrees; evaluate compiler-cache reuse separately against
 correctness and measured benefit. The Agent does not enforce a Cargo target
 policy or silently clean user caches.
 
+Compiler-cache wrappers such as sccache remain optional project/CI choices.
+Compare native incremental behavior, native non-incremental behavior and
+wrapper reuse with independent worktree targets, actual output validation,
+cache hit/miss evidence and comparable machine load. A dependency-heavy clean
+or cross-worktree build can benefit even when a small incremental project
+does not. Do not infer whole-process CPU/RSS savings from measurements that
+exclude a detached cache server. Prefer native Cargo defaults absent measured
+benefit; never impose a global wrapper or shared target policy.
+
 
 ### Managed external tooling
 

@@ -67,7 +67,7 @@ def running(response):
     return response.get("ok") and "ActiveState=active" in response.get("status", "").splitlines()
 
 
-def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_native_cancel_only=False):
+def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_native_cancel_only=False, rust_dap_workspace=None):
     require(os.geteuid() == 0, "requires root on a dedicated non-production test host")
     candidate = Path(candidate).resolve(strict=True)
     require(candidate.is_file() and os.access(candidate, os.X_OK), "candidate must be executable")
@@ -76,6 +76,8 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
     evidence = []
     jobs = set()
     processes = []
+    executor_unit = None
+    executor_unit_owned = False
     tmp = tempfile.mkdtemp(prefix="asa42-acceptance-")
     safe_to_remove = False
     terminal_cleanup_unverified = False
@@ -123,6 +125,12 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
             "workspace_dir": str(workspace), "worker_user": "aiworker",
             "agent_user": "aiworker",
         }
+        if rust_dap_workspace is not None:
+            require(rust_dap_workspace.is_absolute() and rust_dap_workspace.resolve(strict=True) == rust_dap_workspace, "exact disposable DAP workspace required")
+            require(rust_dap_workspace.stat().st_uid == worker.pw_uid, "DAP workspace must be worker-owned")
+            cfg["workspace_dir"] = str(rust_dap_workspace)
+            executor_unit = root.name + "-executor.service"
+            cfg["executor_service_unit"] = executor_unit
         if rust_native_cancel_only:
             cfg["runtime"] = {"command_timeout_seconds": 10}
         if terminal_only:
@@ -200,7 +208,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
             processes.append(process)
             return process
 
-        executor = launch("executor")
+        executor = None
         server = None
         sequence = 0
 
@@ -245,6 +253,15 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
                 return False
 
         try:
+            if executor_unit:
+                loaded = subprocess.check_output(["systemctl", "show", executor_unit, "-p", "LoadState", "--value"], text=True).strip()
+                require(loaded == "not-found", "fixture Executor unit already exists")
+                executor_unit_owned = True
+                subprocess.run(["systemd-run", "--unit", executor_unit, "--property=Type=exec",
+                                "--property=Delegate=yes", "--property=KillMode=control-group",
+                                "--", str(binary), "-config", str(config), "executor"], check=True)
+            else:
+                executor = launch("executor")
             wait_for(lambda: (root / "executor.sock").is_socket())
             server = launch("serve")
             wait_for(healthy)
@@ -264,6 +281,15 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
             require(not root_result["ok"] and root_result["exit_code"] == 1,
                     "worker executable entered privileged PATH")
             evidence.append({"sample": "worker_native_proxy_and_root_path_separation", "result": "PASS"})
+            if rust_dap_workspace is not None:
+                from rust_native_acceptance import exercise_dap
+                control_group = subprocess.check_output(["systemctl", "show", executor_unit,
+                    "-p", "ControlGroup", "--value"], text=True).strip()
+                require(control_group == "/system.slice/" + executor_unit, "wrong fixture Executor cgroup")
+                evidence.append(exercise_dap(call, rust_dap_workspace, Path("/sys/fs/cgroup" + control_group),
+                                         other_token, worker.pw_uid))
+                terminal_mode_success = True
+                return
             if rust_native_toolchain is not None:
                 from rust_native_acceptance import exercise
                 evidence.append(exercise(
@@ -677,6 +703,17 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
                     stop(process)
                 except Exception as error:
                     cleanup_errors.append(str(error))
+            if executor_unit_owned:
+                try:
+                    loaded = subprocess.check_output(["systemctl", "show", executor_unit, "-p", "LoadState", "--value"], text=True).strip()
+                    if loaded != "not-found":
+                        subprocess.run(["systemctl", "stop", executor_unit], check=True, timeout=15)
+                    require(subprocess.run(["systemctl", "is-active", "--quiet", executor_unit]).returncode != 0,
+                            "fixture Executor unit still active")
+                    require(not Path("/sys/fs/cgroup/system.slice", executor_unit).exists(),
+                            "fixture Executor cgroup still present")
+                except Exception as error:
+                    cleanup_errors.append(str(error))
             server_log.close()
             safe_to_remove = not cleanup_errors and not terminal_cleanup_unverified
             require(safe_to_remove, "cleanup incomplete; fixture preserved at " + tmp)
@@ -685,7 +722,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
         if safe_to_remove:
             shutil.rmtree(tmp)
             if terminal_mode_success:
-                print(json.dumps({"result": "PASS", "mode": "isolated_rust_cancellation" if rust_native_cancel_only else "isolated_terminal",
+                print(json.dumps({"result": "PASS", "mode": "isolated_rust_dap" if rust_dap_workspace is not None else ("isolated_rust_cancellation" if rust_native_cancel_only else "isolated_terminal"),
                                   "candidate_sha256": binary_hash, "evidence": evidence}, indent=2))
         else:
             print("fixture retained for safe recovery:", tmp, file=sys.stderr)
@@ -699,7 +736,11 @@ if __name__ == "__main__":
                         help="existing native worker Rust toolchain directory; fixture-only Rustup link")
     parser.add_argument("--rust-native-cancel-only", action="store_true",
                         help="isolated 10-second command timeout and native Cargo diagnostic recovery proof")
+    parser.add_argument("--rust-dap-workspace", type=Path,
+                        help="isolated worker-owned prebuilt probe/probe.rs with matching DWARF paths")
     args = parser.parse_args()
+    if args.rust_dap_workspace is not None and (not args.terminal_only or args.rust_native_toolchain is not None):
+        parser.error("--rust-dap-workspace requires --terminal-only, without --rust-native-toolchain")
     if args.rust_native_cancel_only and args.rust_native_toolchain is None:
         parser.error("--rust-native-cancel-only requires --rust-native-toolchain")
     if args.rust_native_toolchain is not None:
@@ -707,4 +748,4 @@ if __name__ == "__main__":
             parser.error("--rust-native-toolchain requires --terminal-only and an absolute directory")
     main(args.candidate, terminal_only=args.terminal_only,
          rust_native_toolchain=args.rust_native_toolchain,
-         rust_native_cancel_only=args.rust_native_cancel_only)
+         rust_native_cancel_only=args.rust_native_cancel_only, rust_dap_workspace=args.rust_dap_workspace)

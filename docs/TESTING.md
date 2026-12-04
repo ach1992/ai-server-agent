@@ -744,6 +744,35 @@ fixture until cleanup. This is an optional source/candidate acceptance check,
 not installed Agent, full-graph consistency, multiple-version, persistent-job or
 cross-worktree performance proof.
 
+For contained native Rust debugging, provision a compatible trusted LLDB/DAP
+adapter through the existing optional-adapter contract (see OPERATIONS.md).
+On the disposable systemd test host, as the worker, build the fixture with an
+installed compatible compiler into a new, exact absolute worker-owned directory:
+
+```bash
+project=$(mktemp -d /absolute/worker/workspaces/rust-dap.XXXXXX)
+PYTHONPATH=tests python3 -B -c 'from rust_native_acceptance import RUST_DAP_SOURCE; print(RUST_DAP_SOURCE, end="")' > "$project/probe.rs"
+rustc --edition=2024 -g -C opt-level=0 "$project/probe.rs" -o "$project/probe"
+"$project/probe"
+```
+
+Then, in the dedicated root test environment, run:
+
+```bash
+sudo python3 -B tests/integrated_data_path.py /absolute/task/path/candidate \
+  --terminal-only --rust-dap-workspace "$project"
+```
+
+The executable's DWARF source path must match the selected workspace. When
+transferring a fixture to an isolated guest, compile with the appropriate
+explicit source path remapping. The test uses its own transient systemd
+Executor unit, shared DAP operations, real native breakpoints, stack and locals,
+step-over (10 to 20), exact source/ELF versions, cross-principal denials and
+verified private cgroup cleanup. It does not change occupied Agent services.
+Run with the legacy trusted adapter or a verified selected profile as appropriate;
+profile activation/rollback is a separate explicit operator action. A PASS is
+candidate-level evidence, not installed Stable or end-client acceptance.
+
 The optional real native project LSP tests use existing worker-owned Rustup and
 toolchain binaries (including rust-analyzer). On an unprivileged Linux worker
 with the standard runtime prerequisites:
@@ -775,7 +804,7 @@ multi-source switch/reopen with monotonic document generations, stale secondary
 source and target version conflicts, versioned cross-crate rename planning,
 rejection of stale plans before writes, preservation of external edits, native
 compilation, cancellation, session cleanup and actual
-authenticated MCP transport. The real native project test also compares all eight semantic results for on-demand versus explicitly eager native priming on the same source versions, with REAL_RUST_PRIMING_EQUIVALENCE_PASS. Cancellation regressions verify an expired context cannot dispatch another request or consume a buffered native frame. The recovery regression exercises original principal/class/workspace, passive-session exclusion, observation without idle renewal, startup and close audit failure, native exit diagnostics and close after the source directory disappears. The actual bearer MCP test reconnects a second client to list, inspect and close an intentionally stalled worker analyzer, verifies the original request fails and the live broker record disappears. This is recovery of the same running Executor, not durable reattachment to an analyzer across Executor restart. Require the named PASS results, not SKIP;
+authenticated MCP transport. The real native project test also compares all eight semantic results for on-demand versus explicitly eager native priming on the same source versions, with REAL_RUST_PRIMING_EQUIVALENCE_PASS. REAL_RUST_EXTERNAL_BUILD_INPUT_PASS additionally verifies that a real build script's external input changes a generated constant's hover type from u32 to u64 across fresh native batches without changing the selected source or manifest version. This is positive freshness evidence for that input, not a complete external-input identity or safe retained cross-call graph cache. Cancellation regressions verify an expired context cannot dispatch another request or consume a buffered native frame. The recovery regression exercises original principal/class/workspace, passive-session exclusion, observation without idle renewal, startup and close audit failure, native exit diagnostics and close after the source directory disappears. The actual bearer MCP test reconnects a second client to list, inspect and close an intentionally stalled worker analyzer, verifies the original request fails and the live broker record disappears. This is recovery of the same running Executor, not durable reattachment to an analyzer across Executor restart. Require the named PASS results, not SKIP;
 this is not proof of installed Stable behavior. The existing real passive
 Rust test independently verifies source-only Edition 2024, declaration
 version invalidation, and that project build scripts and wrapper configuration

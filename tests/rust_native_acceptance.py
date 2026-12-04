@@ -597,3 +597,147 @@ fn main() {
             "same_process_group_child_stopped": True,
             "recovered_exit_code": recovered["exit_code"],
             "recovered_duration_ms": recovered["duration_ms"]}
+
+
+# Keep the exact breakpoint/step fixture with its acceptance consumer.
+RUST_DAP_SOURCE = """#[inline(never)]
+fn compute(input: i32) -> i32 {
+    let mut total = input + 3;
+    std::hint::black_box(total);
+    total *= 2;
+    std::hint::black_box(total);
+    total
+}
+fn main() {
+    let result = compute(7);
+    println!("result={result}");
+}
+"""
+
+
+def exercise_dap(call, workspace, executor_cgroup, other_token, worker_uid):
+    """Authenticated optional native LLDB proof in a dedicated Executor cgroup."""
+    import time
+    def invoke(name, args, *, success=True, bearer_token=None):
+        r, wire, _ = call(name, args, bearer_token=bearer_token)
+        require(r.get("ok") is success,
+                f"{name}: {r.get('error_code')} {r.get('error','')} {str(r.get('output',''))[-1800:]}")
+        return r
+
+    ws = {"workspace": str(workspace)}
+    ready = invoke("debug_adapter_status", {"language": "rust"})
+    adapter = json.loads(ready["output"])
+    require(adapter["installed"] and adapter["adapter"] == "rust/lldb-dap",
+            "trusted Rust LLDB adapter not available")
+    binary = invoke("workspace_stat", dict(ws, path="probe"))
+    source = invoke("workspace_stat", dict(ws, path="probe.rs"))
+    launch = dict(ws, program="probe", file_version=binary["file_version"],
+                  language="rust", mode="exec", stop_on_entry=False)
+    stale = invoke("debug_launch", dict(launch, file_version="v1:stale"), success=False)
+    require(stale["error_code"] == "debug_program_changed", "stale ELF accepted")
+    before = set(executor_cgroup.glob("asa-dap-*"))
+    require(not before, "fixture Executor already owns debugger resources")
+    start = time.monotonic()
+    response = invoke("debug_launch", launch)
+    sid = response["session_id"]
+    owner = dict(ws, session_id=sid)
+    cleaned = False
+    try:
+        # Kernel ownership is independent of DAP status and wire process IDs.
+        groups = set(executor_cgroup.glob("asa-dap-*"))
+        require(len(groups) == 1, "expected exactly one private DAP cgroup")
+        group = next(iter(groups))
+        require((group / "cgroup.events").read_text().find("populated 1") >= 0,
+                "private debugger group is not populated")
+        require(group.stat().st_uid == 0 and group.stat().st_mode & 0o777 == 0o700,
+                "private debugger cgroup ownership invalid")
+        denied = invoke("debug_status", owner, success=False, bearer_token=other_token)
+        require(denied["error_code"] == "debug_session_not_found", "other principal observed debuggee")
+        denied = invoke("debug_stop", owner, success=False, bearer_token=other_token)
+        require(denied["error_code"] == "debug_session_not_found", "other principal stopped debuggee")
+        stale_source = invoke("debug_breakpoints", dict(owner, path="probe.rs",
+                              file_version="v1:stale", lines=[5]), success=False)
+        require(stale_source["error_code"] == "debug_source_changed", "stale source breakpoint accepted")
+        bp = invoke("debug_breakpoints", dict(owner, path="probe.rs",
+                    file_version=source["file_version"], lines=[5]))
+        conf = invoke("debug_configure", owner)
+        all_events = []
+        def record(r):
+            if r.get("output"):
+                payload = json.loads(r["output"])
+                all_events.extend(payload.get("events", []))
+                return payload
+            return {}
+        record(bp); record(conf)
+        def stopped(reason):
+            deadline = time.monotonic()+10
+            while time.monotonic() < deadline:
+                for event in all_events:
+                    if event.get("event") == "stopped" and event.get("body", {}).get("reason") == reason:
+                        return event["body"]
+                record(invoke("debug_status", owner))
+                time.sleep(.05)
+            raise AssertionError(f"native {reason} event missing: {all_events[-8:]}")
+        hit = stopped("breakpoint")
+        thread_id = hit["threadId"]
+        threads = record(invoke("debug_threads", owner))["result"]["threads"]
+        require(any(t["id"] == thread_id for t in threads), "stopped thread not observed")
+        # Confirm actual worker adapter and debuggee in the same private group.
+        processes = []
+        for p in (group/"cgroup.procs").read_text().split():
+            try:
+                exe = Path(f"/proc/{p}/exe").resolve(strict=True)
+                uid = Path(f"/proc/{p}").stat().st_uid
+                processes.append((str(exe), uid))
+            except FileNotFoundError:
+                continue
+        require(any(exe.endswith("/lldb-dap") and uid == worker_uid for exe,uid in processes),
+                f"worker LLDB not in cgroup: {processes}")
+        require(any(exe == str(workspace/"probe") and uid == worker_uid for exe,uid in processes),
+                f"worker Rust ELF not in cgroup: {processes}")
+        def frame():
+            result = record(invoke("debug_stack", dict(owner, thread_id=thread_id)))["result"]
+            frames = result["stackFrames"]
+            require(len(frames) >= 2 and frames[0].get("source",{}).get("path") == "probe.rs",
+                    f"native Rust stack/source unavailable: {frames}")
+            return frames[0],frames
+        def local_values(frame_id):
+            scopes = record(invoke("debug_scopes",dict(owner,frame_id=frame_id)))["result"]["scopes"]
+            values = {}
+            for scope in scopes:
+                if scope.get("name","").lower() in ("locals","arguments") and scope.get("variablesReference",0)>0:
+                    vs = record(invoke("debug_variables",dict(owner,variables_reference=scope["variablesReference"])))["result"]["variables"]
+                    values.update({v["name"]:v.get("value") for v in vs})
+            return values
+        first, frames = frame()
+        require(first["line"] == 5 and "compute" in first["name"],
+                f"unexpected native breakpoint frame: {first}")
+        vals = local_values(first["id"])
+        require(vals.get("input")=="7" and vals.get("total")=="10",
+                f"actual Rust locals missing at breakpoint: {vals}")
+        all_events.clear()
+        record(invoke("debug_next",dict(owner,thread_id=thread_id)))
+        stopped("step")
+        next_frame,_ = frame()
+        new_vals = local_values(next_frame["id"])
+        require(next_frame["line"] > first["line"] and new_vals.get("total")=="20",
+                f"native step/locals failed: frame={next_frame} values={new_vals}")
+        stop_result=invoke("debug_stop",owner)
+        require(stop_result["status"] in ("terminated","cleanup_confirmed_adapter_already_exited",
+                                         "cleanup_confirmed_adapter_stream_closed"), "unverified stop")
+        cleaned=True
+        require(not group.exists(), "private DAP group not reclaimed")
+        retired=invoke("debug_status",owner,success=False)
+        require(retired["error_code"]=="debug_session_not_found","retired debug session accessible")
+        return {"sample":"authenticated_native_rust_lldb_dap","result":"PASS",
+                "adapter":adapter,"worker_uid":worker_uid,
+                "source":"probe.rs","breakpoint_line":first["line"],
+                "first_frame":first["name"],"stack_frame_count":len(frames),
+                "locals_before":vals,"step_line":next_frame["line"],"locals_after":new_vals,
+                "cross_principal_denials":2,"stale_binary_and_source_rejected":True,"private_cgroup_cleanup":True,
+                "duration_ms":round((time.monotonic()-start)*1000)}
+    finally:
+        if not cleaned:
+            r,_,_=call("debug_stop",owner)
+            require(r.get("ok") and not set(executor_cgroup.glob("asa-dap-*")),
+                    "failed Rust DAP session cleanup unverified")

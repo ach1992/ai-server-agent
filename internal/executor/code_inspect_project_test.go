@@ -118,17 +118,29 @@ func TestCodeInspectRealRustProjectBatch(t *testing.T) {
 		}
 	}
 	s.workspaceHelperBinary = helper
-	source := "fn main() { let value = fixture_core::answer(); let _: u32 = value; let _ = fixture_core::from_macro(); let _ = fixture_core::GENERATED; let _: &dyn fixture_core::Answer = &fixture_core::Value; }\n"
+	externalInput := filepath.Join(t.TempDir(), "generated-type")
+	if err := os.WriteFile(externalInput, []byte("u32"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source := "fn main() { let value = fixture_core::answer(); let _: u32 = value; let _ = fixture_core::from_macro(); let _ = fixture_core::GENERATED; let _ = fixture_core::EXTERNAL_TYPE; let _: &dyn fixture_core::Answer = &fixture_core::Value; }\n"
 	files := map[string]string{
 		"Cargo.toml":          "[workspace]\nmembers=[\"core\",\"cli\",\"derive\"]\nresolver=\"3\"\n",
 		"rust-toolchain.toml": "[toolchain]\nchannel=\"asa-project-fixture\"\n",
 		"core/Cargo.toml":     "[package]\nname=\"fixture_core\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[features]\ndefault=[\"enabled\"]\nenabled=[]\n[dependencies]\nfixture_macro={path=\"../derive\"}\n",
-		"core/build.rs":       "fn main() { let out = std::env::var(\"OUT_DIR\").unwrap(); std::fs::write(std::path::Path::new(&out).join(\"generated.rs\"), \"pub const GENERATED: u32 = 7;\").unwrap(); std::fs::write(\"BUILD-SCRIPT-RAN\", \"worker\").unwrap(); }\n",
-		"core/src/lib.rs":     "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n#[cfg(feature=\"enabled\")]\npub fn answer() -> u32 { GENERATED }\n#[cfg(not(feature=\"enabled\"))]\npub fn answer() -> u64 { 9 }\nfixture_macro::declare!();\npub trait Answer { fn value(&self)->u32; }\npub struct Value;\nimpl Answer for Value { fn value(&self)->u32{7} }\n",
-		"derive/Cargo.toml":   "[package]\nname=\"fixture_macro\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\nproc-macro=true\n",
-		"derive/src/lib.rs":   "use proc_macro::TokenStream;\n#[proc_macro]\npub fn declare(_:TokenStream)->TokenStream { \"pub fn from_macro()->u32 { 8 }\".parse().unwrap() }\n",
-		"cli/Cargo.toml":      "[package]\nname=\"fixture_cli\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nfixture_core={path=\"../core\",default-features=false}\n[features]\ndefault=[\"fixture_core/enabled\"]\n",
-		"cli/src/main.rs":     source,
+		"core/build.rs": fmt.Sprintf(`fn main() {
+    let input = %q;
+    let ty = std::fs::read_to_string(input).unwrap();
+    println!("cargo:rerun-if-changed={}", input);
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(std::path::Path::new(&out).join("generated.rs"),
+        format!("pub const GENERATED: u32 = 7; pub const EXTERNAL_TYPE: {} = 11;", ty)).unwrap();
+    std::fs::write("BUILD-SCRIPT-RAN", "worker").unwrap();
+}`+"\n", externalInput),
+		"core/src/lib.rs":   "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n#[cfg(feature=\"enabled\")]\npub fn answer() -> u32 { GENERATED }\n#[cfg(not(feature=\"enabled\"))]\npub fn answer() -> u64 { 9 }\nfixture_macro::declare!();\npub trait Answer { fn value(&self)->u32; }\npub struct Value;\nimpl Answer for Value { fn value(&self)->u32{7} }\n",
+		"derive/Cargo.toml": "[package]\nname=\"fixture_macro\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\nproc-macro=true\n",
+		"derive/src/lib.rs": "use proc_macro::TokenStream;\n#[proc_macro]\npub fn declare(_:TokenStream)->TokenStream { \"pub fn from_macro()->u32 { 8 }\".parse().unwrap() }\n",
+		"cli/Cargo.toml":    "[package]\nname=\"fixture_cli\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nfixture_core={path=\"../core\",default-features=false}\n[features]\ndefault=[\"fixture_core/enabled\"]\n",
+		"cli/src/main.rs":   source,
 	}
 	for name, body := range files {
 		path := filepath.Join(workspace, name)
@@ -219,9 +231,33 @@ func TestCodeInspectRealRustProjectBatch(t *testing.T) {
 		}
 	}
 	t.Logf("REAL_RUST_PRIMING_EQUIVALENCE_PASS lazy_init=%dms eager_init=%dms", lazy.InitializationMS, eager.InitializationMS)
+	// An external build input is not represented by the selected source,
+	// manifest or Git version. Fresh native sessions must see its real
+	// generated type. Never advertise full graph identity from these pins.
+	originalQueries := req.ProjectCode.Queries
+	req.ProjectCode.Queries = []ProjectCodeQuery{{Method: "hover", Character: strings.Index(source, "EXTERNAL_TYPE") + 1}}
+	beforeExternal := call()
+	if !strings.Contains(string(beforeExternal.Results[0].Result), "EXTERNAL_TYPE") ||
+		!strings.Contains(string(beforeExternal.Results[0].Result), "u32") {
+		t.Fatalf("external generated input positive control unresolved: %s", beforeExternal.Results[0].Result)
+	}
+	if err := os.WriteFile(externalInput, []byte("u64"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	afterExternal := call()
+	if beforeExternal.FileVersion != afterExternal.FileVersion ||
+		beforeExternal.ManifestVersion != afterExternal.ManifestVersion ||
+		!strings.Contains(string(afterExternal.Results[0].Result), "EXTERNAL_TYPE") ||
+		!strings.Contains(string(afterExternal.Results[0].Result), "u64") {
+		t.Fatalf("fresh native generated input not resolved: before=%s after=%s", beforeExternal.Results[0].Result, afterExternal.Results[0].Result)
+	}
+	t.Logf("REAL_RUST_EXTERNAL_BUILD_INPUT_PASS unchanged source+manifest; native generated u32 -> u64")
+	if err := os.WriteFile(externalInput, []byte("u32"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req.ProjectCode.Queries = originalQueries
 	// Multi-source reuse: two actual crates and a return to the original
 	// source in one native session. Every selected source is version-pinned.
-	originalQueries := req.ProjectCode.Queries
 	coreVersion := stat("core/src/lib.rs")
 	req.ProjectCode.Queries = []ProjectCodeQuery{
 		{Method: "definition", Character: pos + 1},
