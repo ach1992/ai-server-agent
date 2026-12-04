@@ -665,7 +665,9 @@ func initializeInspection(ctx context.Context, wire *lspWire, profile lspInspect
 	if wire.projectMode {
 		capabilities["workspace"] = map[string]any{"configuration": true, "workspaceEdit": map[string]any{"documentChanges": true}}
 		capabilities["experimental"] = map[string]any{"serverStatusNotification": true}
-		capabilities["window"] = map[string]any{"workDoneProgress": true}
+		// This semantic client does not display work-done progress. The
+		// independent server-status notification is the readiness signal.
+		capabilities["window"] = map[string]any{"workDoneProgress": false}
 	}
 	initialized, err := wire.call(ctx, "initialize", map[string]any{
 		"processId": nil, "rootUri": root,

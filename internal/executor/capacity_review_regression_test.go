@@ -223,3 +223,33 @@ func TestDAPDeferredKnownOversizeReplyNotUncertain(t *testing.T) {
 		t.Fatalf("completed deferred launch misclassified: matched=%v err=%v uncertain=%v pending=%d", matched, err, d.uncertain, d.pendingLaunchSeq)
 	}
 }
+
+// Returning one frame must not discard other already-copied broker events.
+func TestLSPRetainsUnreadSnapshotAcrossRingEviction(t *testing.T) {
+	s, owner, _ := testStdioBroker(t)
+	entry := &stdioSession{id: "review-snapshot", kind: projectLSPKind, ownerID: owner.PrincipalID, ownerClass: owner.PrincipalClass, workspace: owner.Workspace, done: make(chan struct{})}
+	if err := s.sessions.reserve(entry); err != nil {
+		t.Fatal(err)
+	}
+	writer := sessionEventWriter{entry: entry, stream: "stdout"}
+	for _, method := range []string{"first", "second"} {
+		body := []byte(fmt.Sprintf(`{"jsonrpc":"2.0","method":%q}`, method))
+		if _, err := writer.Write(append([]byte(fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body))), body...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := newLSPWire(s, owner, entry.id)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if got, err := w.next(ctx); err != nil || got.Method != "first" {
+		t.Fatalf("first frame: %+v %v", got, err)
+	}
+	// This fills the diagnostic ring and evicts both old events; the
+	// second frame was already copied when the first was delivered.
+	if _, err := writer.Write(bytes.Repeat([]byte("x"), largeStdioOutputBytes)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := w.next(ctx); err != nil || got.Method != "second" {
+		t.Fatalf("already-read second frame lost: %+v %v", got, err)
+	}
+}

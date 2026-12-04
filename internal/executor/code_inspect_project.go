@@ -75,6 +75,24 @@ type rustProjectStatus struct {
 // well as its positive workspace report. Never convert a timeout to no errors.
 func (w *lspWire) waitRustProjectReady(ctx context.Context) error {
 	for {
+		// The native server publishes readiness independently of progress
+		// notifications. Drain its events and configuration requests while
+		// loading instead of repeatedly asking for large analyzerStatus
+		// reports before the server is capable of verifying readiness.
+		for w.rustStatus == nil || !w.rustStatus.Quiescent {
+			packet, err := w.next(ctx)
+			if err != nil {
+				return fmt.Errorf("rust_project_readiness: %w", err)
+			}
+			if packet.Method == "" {
+				return errors.New("rust_project_unexpected_readiness_response")
+			}
+			if len(packet.ID) != 0 {
+				if err := w.replyToServer(packet); err != nil {
+					return fmt.Errorf("rust_project_readiness: %w", err)
+				}
+			}
+		}
 		raw, err := w.call(ctx, "rust-analyzer/analyzerStatus", map[string]any{})
 		if err != nil {
 			return fmt.Errorf("rust_project_readiness: %w", err)

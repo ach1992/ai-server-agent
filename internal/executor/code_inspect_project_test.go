@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -360,4 +361,72 @@ func TestCodeInspectRealRustProjectBatch(t *testing.T) {
 		t.Fatalf("canceled project session leak: %d", active)
 	}
 	fmt.Println("REAL_RUST_PROJECT_BATCH_PASS")
+}
+
+// A real broker child verifies that native readiness waits for the independent
+// status signal and still answers configuration requests before asking for a
+// positively loaded workspace report.
+func TestRustProjectReadinessFixtureProcess(t *testing.T) {
+	if len(os.Args) < 2 || !strings.HasPrefix(os.Args[len(os.Args)-1], "asa-rust-ready-") {
+		return
+	}
+	mode := os.Args[len(os.Args)-1]
+	reader := bufio.NewReader(os.Stdin)
+	send := func(m any) {
+		if err := fixtureLSPSend(os.Stdout, m); err != nil {
+			os.Exit(51)
+		}
+	}
+	status := func(health string, quiet bool) {
+		send(map[string]any{"jsonrpc": "2.0", "method": "experimental/serverStatus", "params": map[string]any{"health": health, "quiescent": quiet}})
+	}
+	status("ok", false)
+	send(map[string]any{"jsonrpc": "2.0", "id": 71, "method": "workspace/configuration", "params": map[string]any{"items": []any{}}})
+	msg, err := fixtureLSPPacket(reader)
+	if err != nil || string(msg.ID) != "71" || msg.Method != "" {
+		os.Exit(52)
+	}
+	if mode == "asa-rust-ready-busy" {
+		// No final native status: the client must not claim readiness.
+		_, _ = fixtureLSPPacket(reader)
+		return
+	}
+	health := "ok"
+	if mode == "asa-rust-ready-unhealthy" {
+		health = "error"
+	}
+	status(health, true)
+	msg, err = fixtureLSPPacket(reader)
+	if err != nil || msg.Method != "rust-analyzer/analyzerStatus" {
+		os.Exit(53)
+	}
+	send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": "Workspaces: Loaded 1 package"})
+	_, _ = fixtureLSPPacket(reader)
+}
+
+func TestRustProjectReadinessWaitsForNativeStatus(t *testing.T) {
+	for _, tc := range []struct{ mode, want string }{
+		{"ready", ""}, {"unhealthy", "rust_project_not_healthy"}, {"busy", "context deadline exceeded"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			s, owner, workspace := testStdioBroker(t)
+			id, err := s.workerStdioSession(owner, projectLSPKind, workspace, os.Args[0], "-test.run=^TestRustProjectReadinessFixtureProcess$", "--", "asa-rust-ready-"+tc.mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.workerStdioClose(owner, id)
+			w := newLSPWire(s, owner, id)
+			w.projectMode = true
+			timeout := 5 * time.Second
+			if tc.mode == "busy" {
+				timeout = 400 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			err = w.waitRustProjectReady(ctx)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("readiness %s: %v", tc.mode, err)
+			}
+		})
+	}
 }

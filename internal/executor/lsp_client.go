@@ -28,12 +28,13 @@ const (
 var errLSPDiagnosticsTooLarge = errors.New("lsp_diagnostics_result_too_large")
 
 type lspWire struct {
-	server    *Server
-	owner     Request
-	sessionID string
-	cursor    uint64
-	input     []byte
-	nextID    int
+	server        *Server
+	owner         Request
+	sessionID     string
+	cursor        uint64
+	pendingEvents []stdioSessionEvent // retain the already-read broker snapshot across frames
+	input         []byte
+	nextID        int
 	// An LSP notification is asynchronous: retain only the latest bounded
 	// diagnostics for documents explicitly opened by this request. Never
 	// reuse diagnostics between principals, worktrees or adapter sessions.
@@ -166,6 +167,20 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 		if packet, found, err := parse(); found || err != nil {
 			return packet, err
 		}
+		if len(w.pendingEvents) != 0 {
+			event := w.pendingEvents[0]
+			w.pendingEvents[0] = stdioSessionEvent{}
+			w.pendingEvents = w.pendingEvents[1:]
+			if event.Stream != "stdout" {
+				continue // Diagnostic stderr is never interpreted as JSON-RPC.
+			}
+			// A broker event is up to 4 KiB, not one protocol frame.
+			if len(event.Data) > maxStdioEventBytes || len(w.input)+len(event.Data) > lspMaxFrameBytes+lspMaxHeaderBytes+4+maxStdioEventBytes {
+				return lspPacket{}, errors.New("lsp_output_frame_too_large")
+			}
+			w.input = append(w.input, event.Data...)
+			continue
+		}
 		state, err := w.server.sessions.read(w.owner, w.sessionID, w.cursor, largeStdioOutputBytes)
 		if err != nil {
 			return lspPacket{}, err
@@ -173,27 +188,12 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 		if state.Truncated {
 			return lspPacket{}, errors.New("lsp_output_retention_lost")
 		}
-		for _, event := range state.Events {
-			if err := ctx.Err(); err != nil {
-				return lspPacket{}, err
-			}
-			w.cursor = event.Sequence
-			if event.Stream != "stdout" {
-				continue // Diagnostic stderr is never interpreted as JSON-RPC.
-			}
-			// A broker event is up to 4 KiB, not one protocol frame. A
-			// completed 256 KiB frame may share this chunk with the next
-			// frame. Parsing immediately after each append keeps only an
-			// incomplete frame plus at most one event in memory.
-			if len(event.Data) > maxStdioEventBytes || len(w.input)+len(event.Data) > lspMaxFrameBytes+lspMaxHeaderBytes+4+maxStdioEventBytes {
-				return lspPacket{}, errors.New("lsp_output_frame_too_large")
-			}
-			w.input = append(w.input, event.Data...)
-			if packet, found, err := parse(); found || err != nil {
-				return packet, err
-			}
-		}
 		if len(state.Events) != 0 {
+			// The broker already copied these events. Returning a frame must
+			// not discard the remainder and require it to survive ring eviction
+			// until the next semantic call. Keep one existing bounded snapshot.
+			w.pendingEvents = state.Events
+			w.cursor = state.Events[len(state.Events)-1].Sequence
 			continue
 		}
 		if !state.Running {
