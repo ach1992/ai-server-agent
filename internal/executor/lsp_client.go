@@ -28,12 +28,13 @@ const (
 var errLSPDiagnosticsTooLarge = errors.New("lsp_diagnostics_result_too_large")
 
 type lspWire struct {
-	server    *Server
-	owner     Request
-	sessionID string
-	cursor    uint64
-	input     []byte
-	nextID    int
+	server        *Server
+	owner         Request
+	sessionID     string
+	cursor        uint64
+	pendingEvents []stdioSessionEvent // retain the already-read broker snapshot across frames
+	input         []byte
+	nextID        int
 	// An LSP notification is asynchronous: retain only the latest bounded
 	// diagnostics for documents explicitly opened by this request. Never
 	// reuse diagnostics between principals, worktrees or adapter sessions.
@@ -41,6 +42,10 @@ type lspWire struct {
 	published               map[string]json.RawMessage
 	staticConfiguration     map[string]any // fixed adapter-owned values, never project data
 	initialSyntheticVersion map[string]int // only Rust in-memory diagnostic replay; reject old reports
+	projectMode             bool
+	projectDocumentVersion  int
+	rustStatus              *rustProjectStatus
+	serverInfo              json.RawMessage
 }
 
 func newLSPWire(server *Server, owner Request, sessionID string) *lspWire {
@@ -144,11 +149,37 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 				return lspPacket{}, false, err
 			}
 		}
+		if w.projectMode && packet.Method == "experimental/serverStatus" && len(packet.ID) == 0 {
+			var status rustProjectStatus
+			if err := json.Unmarshal(packet.Params, &status); err != nil {
+				return lspPacket{}, false, errors.New("rust_project_invalid_status")
+			}
+			w.rustStatus = &status
+		}
 		return packet, true, nil
 	}
 	for {
+		// Continuous native notifications are not a reason to ignore an
+		// expired request. Check even when the broker never becomes idle.
+		if err := ctx.Err(); err != nil {
+			return lspPacket{}, err
+		}
 		if packet, found, err := parse(); found || err != nil {
 			return packet, err
+		}
+		if len(w.pendingEvents) != 0 {
+			event := w.pendingEvents[0]
+			w.pendingEvents[0] = stdioSessionEvent{}
+			w.pendingEvents = w.pendingEvents[1:]
+			if event.Stream != "stdout" {
+				continue // Diagnostic stderr is never interpreted as JSON-RPC.
+			}
+			// A broker event is up to 4 KiB, not one protocol frame.
+			if len(event.Data) > maxStdioEventBytes || len(w.input)+len(event.Data) > lspMaxFrameBytes+lspMaxHeaderBytes+4+maxStdioEventBytes {
+				return lspPacket{}, errors.New("lsp_output_frame_too_large")
+			}
+			w.input = append(w.input, event.Data...)
+			continue
 		}
 		state, err := w.server.sessions.read(w.owner, w.sessionID, w.cursor, largeStdioOutputBytes)
 		if err != nil {
@@ -157,24 +188,12 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 		if state.Truncated {
 			return lspPacket{}, errors.New("lsp_output_retention_lost")
 		}
-		for _, event := range state.Events {
-			w.cursor = event.Sequence
-			if event.Stream != "stdout" {
-				continue // Diagnostic stderr is never interpreted as JSON-RPC.
-			}
-			// A broker event is up to 4 KiB, not one protocol frame. A
-			// completed 256 KiB frame may share this chunk with the next
-			// frame. Parsing immediately after each append keeps only an
-			// incomplete frame plus at most one event in memory.
-			if len(event.Data) > maxStdioEventBytes || len(w.input)+len(event.Data) > lspMaxFrameBytes+lspMaxHeaderBytes+4+maxStdioEventBytes {
-				return lspPacket{}, errors.New("lsp_output_frame_too_large")
-			}
-			w.input = append(w.input, event.Data...)
-			if packet, found, err := parse(); found || err != nil {
-				return packet, err
-			}
-		}
 		if len(state.Events) != 0 {
+			// The broker already copied these events. Returning a frame must
+			// not discard the remainder and require it to survive ring eviction
+			// until the next semantic call. Keep one existing bounded snapshot.
+			w.pendingEvents = state.Events
+			w.cursor = state.Events[len(state.Events)-1].Sequence
 			continue
 		}
 		if !state.Running {
@@ -189,6 +208,9 @@ func (w *lspWire) next(ctx context.Context) (lspPacket, error) {
 }
 
 func (w *lspWire) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	w.nextID++
 	id := w.nextID
 	if err := w.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
@@ -277,6 +299,11 @@ func (w *lspWire) recordDiagnostics(packet lspPacket) error {
 		return nil // Other files are not read authority or caller results.
 	}
 	if payload.Version != nil && *payload.Version != openedVersion {
+		// A project batch may close and reopen a source/target. Delayed
+		// diagnostics from an earlier generation must never satisfy a query.
+		if w.projectMode && *payload.Version < openedVersion {
+			return nil
+		}
 		if original, ok := w.initialSyntheticVersion[payload.URI]; ok && *payload.Version == original {
 			// Rust diagnostic-only sessions open an empty in-memory document
 			// and immediately replace it with the exact worker-read source.
@@ -371,6 +398,10 @@ type lspServerCapabilities struct {
 	DefinitionProvider     json.RawMessage `json:"definitionProvider"`
 	ReferencesProvider     json.RawMessage `json:"referencesProvider"`
 	DocumentSymbolProvider json.RawMessage `json:"documentSymbolProvider"`
+	HoverProvider          json.RawMessage `json:"hoverProvider"`
+	ImplementationProvider json.RawMessage `json:"implementationProvider"`
+	SignatureHelpProvider  json.RawMessage `json:"signatureHelpProvider"`
+	RenameProvider         json.RawMessage `json:"renameProvider"`
 }
 
 func lspProviderEnabled(provider json.RawMessage) bool {
@@ -391,6 +422,14 @@ func (c lspServerCapabilities) supports(method string) bool {
 		return lspProviderEnabled(c.ReferencesProvider)
 	case "symbols":
 		return lspProviderEnabled(c.DocumentSymbolProvider)
+	case "hover":
+		return lspProviderEnabled(c.HoverProvider)
+	case "implementation":
+		return lspProviderEnabled(c.ImplementationProvider)
+	case "signature_help":
+		return lspProviderEnabled(c.SignatureHelpProvider)
+	case "rename":
+		return lspProviderEnabled(c.RenameProvider)
 	case "diagnostics":
 		return true // push-only servers do not declare diagnosticProvider.
 	default:
@@ -411,6 +450,7 @@ func parseLSPServerCapabilities(raw json.RawMessage) (lspServerCapabilities, err
 	for _, provider := range []json.RawMessage{
 		reply.Capabilities.DiagnosticProvider, reply.Capabilities.DefinitionProvider,
 		reply.Capabilities.ReferencesProvider, reply.Capabilities.DocumentSymbolProvider,
+		reply.Capabilities.HoverProvider, reply.Capabilities.ImplementationProvider, reply.Capabilities.SignatureHelpProvider, reply.Capabilities.RenameProvider,
 	} {
 		if !lspProviderValid(provider) {
 			return lspServerCapabilities{}, errors.New("lsp_invalid_capability_provider")
@@ -445,25 +485,52 @@ func (w *lspWire) notify(method string, params any) error {
 	return nil
 }
 
+// Open a source/target overlay with a fresh generation in project batches.
+func (w *lspWire) openInspectionDocument(uri, language, source string) error {
+	version := 1
+	if w.projectMode {
+		w.projectDocumentVersion++
+		version = w.projectDocumentVersion
+	}
+	return w.notify("textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": uri, "languageId": language, "version": version, "text": source},
+	})
+}
+
+func (w *lspWire) closeInspectionDocument(uri string) error {
+	if err := w.notify("textDocument/didClose", map[string]any{"textDocument": map[string]string{"uri": uri}}); err != nil {
+		return err
+	}
+	delete(w.opened, uri)
+	delete(w.published, uri)
+	delete(w.initialSyntheticVersion, uri)
+	return nil
+}
+
 // replaceSyntheticDiagnosticSource updates only the private language server's
 // in-memory document. It NEVER writes the user's workspace. The first open
 // uses a known-empty buffer, then exactly the worker-authorized source bytes
-// are applied as version 2. Some pinned adapters (Rust and PHP) require a
+// are applied as a new version. Some pinned adapters (Rust and PHP) require a
 // didChange notification for useful diagnostics even on the first request.
 func (w *lspWire) replaceSyntheticDiagnosticSource(uri, source string) error {
 	current, ok := w.opened[uri]
-	if !ok || current != 1 || len(source) > codeMaxDocumentBytes || !utf8.ValidString(source) {
+	if !ok || (!w.projectMode && current != 1) || len(source) > codeMaxDocumentBytes || !utf8.ValidString(source) {
 		return errors.New("rust_lsp_invalid_synthetic_change")
 	}
+	next := current + 1
+	if w.projectMode {
+		w.projectDocumentVersion++
+		next = w.projectDocumentVersion
+	}
 	params := map[string]any{
-		"textDocument":   map[string]any{"uri": uri, "version": 2},
+		"textDocument":   map[string]any{"uri": uri, "version": next},
 		"contentChanges": []map[string]string{{"text": source}},
 	}
 	if err := w.send(map[string]any{"jsonrpc": "2.0", "method": "textDocument/didChange", "params": params}); err != nil {
 		return err
 	}
 	w.initialSyntheticVersion[uri] = current
-	w.opened[uri] = 2
+	w.opened[uri] = next
 	delete(w.published, uri)
 	return nil
 }

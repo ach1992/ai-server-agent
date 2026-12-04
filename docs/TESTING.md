@@ -721,19 +721,96 @@ sudo python3 -B tests/integrated_data_path.py /absolute/task/path/candidate \
   --terminal-only --rust-native-toolchain /absolute/worker/toolchain/directory
 ```
 
+To exercise native Cargo timeout/recovery independently, use the same isolated root candidate fixture and toolchain with the additional `--rust-native-cancel-only` flag. It configures only its disposable Agent with the supported 10-second command timeout, waits in a real build script after 700 native compiler warnings, checks the exact child generation stopped, retrieves the complete captured JSONL by existing job output offsets, rejects fabricated successful completion and reruns Cargo on the same target after an explicit versioned release input. This is not a host-wide timeout change, a persistent-job restart test or proof of arbitrary detached subprocess cleanup.
+
+
 The optional proof copies the existing native Rustup proxy as the worker and
 uses native Rustup's local toolchain link in the disposable worker HOME.
 It does not modify or download the selected installed toolchain. It creates
 the multi-crate fixture through versioned workspace operations, compares passive
 declarations with actual Cargo metadata and compiler identity, exercises bare
-Cargo commands, warm artifact freshness, an E0308 failure and versioned recovery,
+Cargo commands, native project semantic queries with cross-crate source versions,
+and a real build-script UID marker proving worker execution. A native cross-crate
+rename produces exact-version edits, applies through workspace_apply_edits,
+compiles via authenticated run_program, and restores the original fixture using
+fresh versions. Cold/warm Cargo
+checks use a separate fresh target from the analyzer. The proof also exercises
+warm artifact freshness, an E0308 failure and versioned recovery,
 alternate features, successful compiler warnings, an intentional failing test,
 then repaired native tests and doctests. Where jq is available, it
 demonstrates compact native compiler-message selection without losing
 structured spans, suggestions or severity; exact stdout/stderr remain in the
 fixture until cleanup. This is an optional source/candidate acceptance check,
-not installed Agent, full-context LSP, multiple-version, persistent-job or
+not installed Agent, full-graph consistency, multiple-version, persistent-job or
 cross-worktree performance proof.
+
+For contained native Rust debugging, provision a compatible trusted LLDB/DAP
+adapter through the existing optional-adapter contract (see OPERATIONS.md).
+On the disposable systemd test host, as the worker, build the fixture with an
+installed compatible compiler into a new, exact absolute worker-owned directory:
+
+```bash
+project=$(mktemp -d /absolute/worker/workspaces/rust-dap.XXXXXX)
+PYTHONPATH=tests python3 -B -c 'from rust_native_acceptance import RUST_DAP_SOURCE; print(RUST_DAP_SOURCE, end="")' > "$project/probe.rs"
+rustc --edition=2024 -g -C opt-level=0 "$project/probe.rs" -o "$project/probe"
+"$project/probe"
+```
+
+Then, in the dedicated root test environment, run:
+
+```bash
+sudo python3 -B tests/integrated_data_path.py /absolute/task/path/candidate \
+  --terminal-only --rust-dap-workspace "$project"
+```
+
+The executable's DWARF source path must match the selected workspace. When
+transferring a fixture to an isolated guest, compile with the appropriate
+explicit source path remapping. The test uses its own transient systemd
+Executor unit, shared DAP operations, real native breakpoints, stack and locals,
+step-over (10 to 20), exact source/ELF versions, cross-principal denials and
+verified private cgroup cleanup. It does not change occupied Agent services.
+Run with the legacy trusted adapter or a verified selected profile as appropriate;
+profile activation/rollback is a separate explicit operator action. A PASS is
+candidate-level evidence, not installed Stable or end-client acceptance.
+
+The optional real native project LSP tests use existing worker-owned Rustup and
+toolchain binaries (including rust-analyzer). On an unprivileged Linux worker
+with the standard runtime prerequisites:
+
+```bash
+AGENT_RUST_PROJECT_PROOF_RUSTUP=/absolute/worker/rustup \
+AGENT_RUST_PROJECT_PROOF_TOOLCHAIN=/absolute/worker/toolchain/directory \
+go test ./internal/executor ./internal/mcp -run 'TestCodeInspectRealRustProjectBatch|TestDirectMCPRustProjectAcceptance' -count=1 -v
+```
+
+The isolated authenticated native Rust fixture also exercises a real Cargo
+failure with 1,800 warnings and a compiler error above the inline output
+budget. It checks the native exit/build-finished truth and reconstructs every
+original JSONL diagnostic via the existing byte-offset output reader, rather
+than trusting a truncated preview. The fixture-owned affected-validation
+example derives reverse dependencies from actual selected Cargo metadata and
+Git changes, checks a CLI-only test, native C input consumer closure, and
+whole-workspace escalation for unclassified manifest, toolchain, build-script
+and untracked Cargo config changes. It also widens when the selected native
+context or external inputs are not proven, and executes the fixture-wide
+all-targets/all-features check and doctest. These are fixture-specific proofs,
+not a universal Rust change classifier, arbitrary external-input detector or
+complete target/feature matrix. Each consumer must prove its own context and
+inputs or widen validation.
+
+The project fixture covers cross-crate navigation, selected feature types,
+trait implementation, generated source, proc macros, native diagnostics,
+multi-source switch/reopen with monotonic document generations, stale secondary
+source and target version conflicts, versioned cross-crate rename planning,
+rejection of stale plans before writes, preservation of external edits, native
+compilation, cancellation, session cleanup and actual
+authenticated MCP transport. The real native project test also compares all eight semantic results for on-demand versus explicitly eager native priming on the same source versions, with REAL_RUST_PRIMING_EQUIVALENCE_PASS. REAL_RUST_EXTERNAL_BUILD_INPUT_PASS additionally verifies that a real build script's external input changes a generated constant's hover type from u32 to u64 across fresh native batches without changing the selected source or manifest version. This is positive freshness evidence for that input, not a complete external-input identity or safe retained cross-call graph cache. Cancellation regressions verify an expired context cannot dispatch another request or consume a buffered native frame. The recovery regression exercises original principal/class/workspace, passive-session exclusion, observation without idle renewal, startup and close audit failure, native exit diagnostics and close after the source directory disappears. The actual bearer MCP test reconnects a second client to list, inspect and close an intentionally stalled worker analyzer, verifies the original request fails and the live broker record disappears. This is recovery of the same running Executor, not durable reattachment to an analyzer across Executor restart. Require the named PASS results, not SKIP;
+this is not proof of installed Stable behavior. The existing real passive
+Rust test independently verifies source-only Edition 2024, declaration
+version invalidation, and that project build scripts and wrapper configuration
+do not execute implicitly. Static declaration tests cover Cargo's omitted
+edition default, member overrides, inheritance, future declarations and honest
+fallback for unresolved/invalid/out-of-scope manifests.
 
 For cross-worktree cache evaluation, add `--worktree-cache-only` to the native
 baseline command. It creates two disposable Git worktrees, compares independent

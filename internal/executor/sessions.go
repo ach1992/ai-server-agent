@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ach1992/ai-server-agent/internal/secretoutput"
 	"golang.org/x/sys/unix"
 )
 
@@ -76,6 +78,7 @@ type stdioSession struct {
 	lastSeq                 uint64
 	events                  []stdioSessionEvent
 	bytes                   int
+	stderrSeen              int64 // native bytes before shared broker retention
 	done                    chan struct{}
 	expiry                  *time.Timer
 	lastAuthenticatedAction time.Time                // nonterminal lease timestamp
@@ -424,7 +427,7 @@ func (s *Server) startProcessSessionWithOptions(req Request, kind, workspace, bi
 	if s.sessions == nil || req.PrincipalID == "" || req.PrincipalClass == "" || req.Root != (terminal != nil && terminal.root) || (req.Approval != req.Root && !recoveredRoot) {
 		return "", errors.New("session requires authenticated worker authority")
 	}
-	if kind != "lsp" && kind != "dap" && kind != "browser" && kind != "local_mcp" && (kind != "terminal" || terminal == nil) {
+	if kind != "lsp" && kind != projectLSPKind && kind != "dap" && kind != "browser" && kind != "local_mcp" && (kind != "terminal" || terminal == nil) {
 		return "", errors.New("unsupported session kind")
 	}
 	if !filepath.IsAbs(binary) || len(binary) > 4096 || len(args) > 64 {
@@ -908,8 +911,8 @@ func (w sessionEventWriter) Write(p []byte) (int, error) {
 	total := len(p)
 	w.entry.mu.Lock()
 	defer w.entry.mu.Unlock()
-	if w.entry.localMCP != nil && w.stream == "stderr" {
-		w.entry.localMCP.stderrSeen += int64(total)
+	if w.stream == "stderr" {
+		w.entry.stderrSeen += int64(total)
 	}
 	if w.entry.terminal != nil && w.stream == "stdout" {
 		w.entry.terminal.accept(p)
@@ -935,8 +938,32 @@ func (w sessionEventWriter) Write(p []byte) (int, error) {
 	return total, nil
 }
 
+// Snapshot native stderr from the shared bounded event ring under its lock.
+// Preserve the pre-retention byte count and sanitize recognizable credentials.
+func sessionNativeDiagnostics(e *stdioSession) *ProgramStream {
+	e.mu.Lock()
+	seen := e.stderrSeen
+	var raw bytes.Buffer
+	raw.Grow(e.bytes)
+	for _, event := range e.events {
+		if event.Stream == "stderr" {
+			raw.Write(event.Data)
+		}
+	}
+	e.mu.Unlock()
+	if seen == 0 {
+		return nil
+	}
+	text, clipped := secretoutput.BoundedDiagnosticText(raw.String(), maxStdioOutputBytes)
+	omitted := max(0, seen-int64(raw.Len())) + clipped
+	return &ProgramStream{
+		Output: text, OutputEncoding: "utf-8", BytesSeen: seen,
+		BytesReturned: int64(len(text)), Truncated: omitted > 0, OmittedBytes: omitted,
+	}
+}
+
 func stdioOutputCapacity(kind string) (bytes, events int) {
-	if kind == "browser" || kind == "lsp" {
+	if kind == "browser" || kind == "lsp" || kind == projectLSPKind {
 		return largeStdioOutputBytes, largeStdioOutputEvents
 	}
 	return maxStdioOutputBytes, maxStdioOutputEvents

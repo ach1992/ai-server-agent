@@ -77,6 +77,27 @@ func TestDirectMCPGoSemanticClientAcceptance(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Fatalf("required Go toolchain is absent: %v", err)
 	}
+	runDirectMCPSemanticAcceptance(t, "", "")
+}
+
+func TestDirectMCPRustProjectAcceptance(t *testing.T) {
+	rustup, toolchain := os.Getenv("AGENT_RUST_PROJECT_PROOF_RUSTUP"), os.Getenv("AGENT_RUST_PROJECT_PROOF_TOOLCHAIN")
+	if testing.Short() || (rustup == "" && toolchain == "") {
+		t.Skip("requires opt-in native Rustup and installed toolchain")
+	}
+	if rustup == "" || toolchain == "" {
+		t.Fatal("incomplete native Rust acceptance inputs")
+	}
+	if runtime.GOOS != "linux" || os.Geteuid() == 0 {
+		t.Skip("requires unprivileged Linux worker")
+	}
+	runDirectMCPSemanticAcceptance(t, rustup, toolchain)
+}
+
+// One isolated, real bearer SDK -> Agent -> Unix Executor -> worker fixture.
+// Both native Go and Rust acceptance share the actual process/lifecycle setup.
+func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
+	t.Helper()
 	current, err := user.Current()
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +113,29 @@ func TestDirectMCPGoSemanticClientAcceptance(t *testing.T) {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	rustAnalyzer := ""
+	if rustup != "" {
+		home := filepath.Join(cfg.StateDir, "worker-home")
+		bin := filepath.Join(home, ".cargo", "bin")
+		if err := os.MkdirAll(bin, 0700); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("cp", rustup, filepath.Join(bin, "rustup"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("copy native proxy: %v %s", err, out)
+		}
+		for _, name := range []string{"cargo", "rustc", "rustdoc", "rust-analyzer"} {
+			if err := os.Symlink("rustup", filepath.Join(bin, name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := exec.Command(filepath.Join(bin, "rustup"), "toolchain", "link", "asa-mcp-project", toolchain)
+		link.Env = []string{"HOME=" + home, "PATH=/usr/local/bin:/usr/bin:/bin:" + bin, "LANG=C.UTF-8", "RUSTUP_AUTO_INSTALL=0"}
+		if out, err := link.CombinedOutput(); err != nil {
+			t.Fatalf("link native toolchain: %v %s", err, out)
+		}
+		rustAnalyzer = filepath.Join(bin, "rust-analyzer")
 	}
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
@@ -177,6 +221,14 @@ func TestDirectMCPGoSemanticClientAcceptance(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, tool := range catalog.Tools {
+		if tool.Name == "code_project_inspect" {
+			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint ||
+				tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint ||
+				tool.Annotations.OpenWorldHint == nil || !*tool.Annotations.OpenWorldHint {
+				t.Fatal("executable project analysis must disclose worker effects")
+			}
+			continue
+		}
 		if strings.HasPrefix(tool.Name, "code_") {
 			seen[tool.Name] = true
 			if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint ||
@@ -220,6 +272,225 @@ func TestDirectMCPGoSemanticClientAcceptance(t *testing.T) {
 			t.Fatalf("%s unbounded fallback = %d bytes", name, len(text.Text))
 		}
 		return response, text.Text
+	}
+
+	if rustAnalyzer != "" {
+		source := "fn main(){ let _ = fixture_core::answer(); }\n"
+		for path, body := range map[string]string{
+			"Cargo.toml":          "[workspace]\nmembers=[\"core\",\"cli\"]\nresolver=\"3\"\n",
+			"rust-toolchain.toml": "[toolchain]\nchannel=\"asa-mcp-project\"\n",
+			"core/Cargo.toml":     "[package]\nname=\"fixture_core\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+			"core/src/lib.rs":     "pub fn answer()->u32{7}\n",
+			"core/build.rs":       "fn main(){std::fs::write(\"MCP-BUILD-RAN\",\"ok\").unwrap();}\n",
+			"cli/Cargo.toml":      "[package]\nname=\"fixture_cli\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nfixture_core={path=\"../core\"}\n",
+			"cli/src/main.rs":     source,
+		} {
+			file := filepath.Join(cfg.WorkspaceDir, path)
+			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stat, _ := call("workspace_stat", map[string]any{"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs"})
+		if !stat.OK || stat.FileVersion == "" {
+			t.Fatalf("native source stat: %+v", stat)
+		}
+		target, _ := call("workspace_stat", map[string]any{"workspace": cfg.WorkspaceDir, "path": "core/src/lib.rs"})
+		args := map[string]any{"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs", "file_version": stat.FileVersion,
+			"analyzer": rustAnalyzer, "queries": []map[string]any{
+				{"method": "definition", "character": strings.Index(source, "answer") + 1},
+				{"method": "symbols", "path": "core/src/lib.rs", "file_version": target.FileVersion},
+				{"method": "hover", "character": strings.Index(source, "answer") + 1},
+				{"method": "rename", "character": strings.Index(source, "answer") + 1, "new_name": "renamed_answer"},
+			}}
+		result, fallback := call("code_project_inspect", args)
+		if !result.OK || result.FileVersion != stat.FileVersion || !strings.Contains(result.Output, "core/src/lib.rs") ||
+			!strings.Contains(result.Output, target.FileVersion) || !strings.Contains(result.Output, "u32") ||
+			!strings.Contains(result.Output, `"source_versions":`) ||
+			!strings.Contains(result.Output, `"complete":true`) {
+			t.Fatalf("real native project MCP result: %+v", result)
+		}
+		if !strings.Contains(fallback, "core/src/lib.rs") {
+			t.Fatalf("native project text fallback lost: %s", fallback)
+		}
+		if marker, err := os.ReadFile(filepath.Join(cfg.WorkspaceDir, "core", "MCP-BUILD-RAN")); err != nil || string(marker) != "ok" {
+			t.Fatalf("worker build script not observed: %v %q", err, marker)
+		}
+		var report struct {
+			Results []struct {
+				Result json.RawMessage
+			}
+		}
+		var plan struct {
+			Status string
+			Edits  []executor.WorkspaceFileEdit
+		}
+		if err := json.Unmarshal([]byte(result.Output), &report); err != nil || len(report.Results) != 4 {
+			t.Fatalf("native rename report: %v %s", err, result.Output)
+		}
+		if err := json.Unmarshal(report.Results[3].Result, &plan); err != nil ||
+			plan.Status != "versioned_plan" || len(plan.Edits) != 2 {
+			t.Fatalf("cross-crate native edit plan missing: %v %s", err, report.Results[3].Result)
+		}
+		for _, edit := range plan.Edits {
+			current, _ := call("workspace_stat", map[string]any{"workspace": cfg.WorkspaceDir, "path": edit.Path})
+			if !current.OK || current.FileVersion != edit.FileVersion || edit.Content == nil ||
+				!strings.Contains(*edit.Content, "renamed_answer") {
+				t.Fatalf("plan mutated source or omitted exact version/content: %+v", edit)
+			}
+		}
+		// Real concurrent source change after plan generation. The shared
+		// mutation path preflights every target before writing the first.
+		corePath := filepath.Join(cfg.WorkspaceDir, "core/src/lib.rs")
+		coreOriginal := "pub fn answer()->u32{7}\n"
+		if err := os.WriteFile(corePath, []byte(coreOriginal+"// external change\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		apply := func() executor.Response {
+			value, _ := call("workspace_apply_edits", map[string]any{"workspace": cfg.WorkspaceDir, "edits": plan.Edits})
+			return value
+		}
+		rejected := apply()
+		if rejected.OK || rejected.Status != "not_started" {
+			t.Fatalf("stale semantic plan not rejected before first write: %+v", rejected)
+		}
+		if got, err := os.ReadFile(filepath.Join(cfg.WorkspaceDir, "cli/src/main.rs")); err != nil || string(got) != source {
+			t.Fatalf("stale semantic edit modified another file: %v %q", err, got)
+		}
+		// Re-plan against the current graph, preserving the external edit.
+		args["queries"] = []map[string]any{{"method": "rename", "character": strings.Index(source, "answer") + 1, "new_name": "renamed_answer"}}
+		fresh, _ := call("code_project_inspect", args)
+		if !fresh.OK || json.Unmarshal([]byte(fresh.Output), &report) != nil || len(report.Results) != 1 ||
+			json.Unmarshal(report.Results[0].Result, &plan) != nil || plan.Status != "versioned_plan" || len(plan.Edits) != 2 {
+			t.Fatalf("fresh native rename plan: %+v", fresh)
+		}
+		if applied := apply(); !applied.OK || applied.Status != "complete" {
+			t.Fatalf("shared versioned mutation failed: %+v", applied)
+		}
+		if got, err := os.ReadFile(corePath); err != nil || !strings.Contains(string(got), "pub fn renamed_answer()") ||
+			!strings.Contains(string(got), "// external change") {
+			t.Fatalf("native rename failed to preserve external edit: %v %q", err, got)
+		}
+		// The same-UID fixture cannot set supplementary process groups.
+		// Verify native compilation as its owner; the root-Executor acceptance
+		// separately exercises the authenticated run_program path.
+		bin := filepath.Dir(rustAnalyzer)
+		build := exec.CommandContext(ctx, filepath.Join(bin, "cargo"), "check", "--workspace", "--offline", "--locked")
+		build.Dir = cfg.WorkspaceDir
+		build.Env = []string{"HOME=" + filepath.Join(cfg.StateDir, "worker-home"), "PATH=" + bin + ":/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "RUSTUP_AUTO_INSTALL=0"}
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("renamed native project does not build: %v %s", err, out)
+		}
+		t.Log("REAL_VERSIONED_RUST_RENAME_MCP_PASS")
+		// Old source version must be rejected before dispatch of another native session.
+		if err := os.WriteFile(filepath.Join(cfg.WorkspaceDir, "cli/src/main.rs"), []byte(source+"// changed\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stale, _ := call("code_project_inspect", args)
+		if stale.OK || stale.ErrorCode != "file_changed" {
+			t.Fatalf("stale native source accepted: %+v", stale)
+		}
+		// A lost/in-flight project request must be discoverable and stoppable
+		// through the same authenticated project API, not raw LSP access.
+		// Use a deliberate non-responding worker adapter to make the
+		// interleaving deterministic without racing native initialization.
+		stalledAnalyzer := filepath.Join(cfg.WorkspaceDir, "stalled-analyzer")
+		if err := os.WriteFile(stalledAnalyzer, []byte("#!/bin/sh\nprintf 'fixture analyzer waiting\\n' >&2\nexec sleep 60\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		current, _ := call("workspace_stat", map[string]any{"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs"})
+		if !current.OK {
+			t.Fatalf("current source: %+v", current)
+		}
+		activeCtx, stopActive := context.WithCancel(ctx)
+		defer stopActive()
+		type activeResult struct {
+			result *mcpsdk.CallToolResult
+			err    error
+		}
+		active := make(chan activeResult, 1)
+		go func() {
+			r, err := session.CallTool(activeCtx, &mcpsdk.CallToolParams{Name: "code_project_inspect", Arguments: map[string]any{
+				"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs", "file_version": current.FileVersion,
+				"analyzer": stalledAnalyzer, "queries": []map[string]any{{"method": "symbols"}},
+			}})
+			active <- activeResult{r, err}
+		}()
+		// Reconnect the SDK client under the same principal. Recovery does
+		// not rely on the original MCP connection or native RPC cursor.
+		recovery := connect()
+		defer recovery.Close()
+		recoverCall := func(op, id string) executor.Response {
+			t.Helper()
+			args := map[string]any{"workspace": cfg.WorkspaceDir, "operation": op}
+			if id != "" {
+				args["session_id"] = id
+			}
+			result, err := recovery.CallTool(ctx, &mcpsdk.CallToolParams{Name: "code_project_inspect", Arguments: args})
+			if err != nil {
+				t.Fatalf("recovery %s: %v", op, err)
+			}
+			data, err := json.Marshal(result.StructuredContent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reply executor.Response
+			if json.Unmarshal(data, &reply) != nil || result.IsError == reply.OK {
+				t.Fatalf("recovery %s: %+v", op, result)
+			}
+			return reply
+		}
+		id := ""
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+			list := recoverCall("list", "")
+			// Explicit tags for the snake_case transport identity.
+			var listed []struct {
+				ID     string `json:"session_id"`
+				Status string `json:"status"`
+			}
+			if !list.OK || json.Unmarshal([]byte(list.Output), &listed) != nil {
+				t.Fatalf("recovery list: %+v", list)
+			}
+			if len(listed) > 1 {
+				t.Fatalf("unexpected leaked sessions: %s", list.Output)
+			}
+			if len(listed) == 1 && listed[0].Status == "running" {
+				status := recoverCall("status", listed[0].ID)
+				if status.OK && status.Stderr != nil && strings.Contains(status.Stderr.Output, "fixture analyzer waiting") {
+					id = listed[0].ID
+					break
+				}
+			}
+			select {
+			case unexpected := <-active:
+				t.Fatalf("stalled request completed before recovery: %+v", unexpected)
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		if id == "" {
+			t.Fatal("active project session not discoverable")
+		}
+		closed := recoverCall("close", id)
+		if !closed.OK || closed.Status != "closed" {
+			t.Fatalf("reconnected close: %+v", closed)
+		}
+		select {
+		case interrupted := <-active:
+			if interrupted.err != nil || interrupted.result == nil || !interrupted.result.IsError {
+				t.Fatalf("interrupted project call reported success or lost response: %+v", interrupted)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("original project operation did not terminate")
+		}
+		list := recoverCall("list", "")
+		if !list.OK || list.Output != "[]" {
+			t.Fatalf("project session leaked after close: %+v", list)
+		}
+		t.Log("REAL_PROJECT_SESSION_RECOVERY_MCP_PASS")
+		t.Logf("REAL_AUTHENTICATED_RUST_PROJECT_MCP_PASS duration=%dms", result.DurationMS)
+		return
 	}
 
 	// This realistic 53 KiB Go source exceeds the previous 32 KiB adapter

@@ -117,7 +117,7 @@ func connectionContext(c net.Conn) (context.Context, context.CancelFunc) {
 
 func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 	switch req.Action {
-	case "service_access", "service_use", "managed_environment", "browser_admission_status", "browser_session_open", "browser_session_credential_login", "browser_session_flow", "browser_session_script", "browser_session_capture", "browser_session_trace", "browser_session_image", "browser_session_status", "browser_session_close", "run", "run_program", "local_mcp", "runtime_list", "code_inspect", "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop", "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search", "workspace_search", "repository_environment", "repository_discover", "repository_inspect", "worktree_create", "worktree_remove":
+	case "service_access", "service_use", "managed_environment", "browser_admission_status", "browser_session_open", "browser_session_credential_login", "browser_session_flow", "browser_session_script", "browser_session_capture", "browser_session_trace", "browser_session_image", "browser_session_status", "browser_session_close", "run", "run_program", "local_mcp", "runtime_list", "code_inspect", "code_project_inspect", "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop", "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search", "workspace_search", "repository_environment", "repository_discover", "repository_inspect", "worktree_create", "worktree_remove":
 		if !s.auth(req.Token) {
 			return Response{Error: "unauthorized"}
 		}
@@ -140,6 +140,8 @@ func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 			return s.runtimeListContext(ctx, req)
 		case "code_inspect":
 			return s.codeInspect(ctx, req)
+		case "code_project_inspect":
+			return s.codeProjectInspect(ctx, req)
 		case "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop":
 			return s.debugAction(ctx, req)
 		case "workspace_stat", "workspace_read", "workspace_write", "workspace_apply_edits", "workspace_transfer", "workspace_text_search":
@@ -320,6 +322,13 @@ func provisionPrivateHostFD(secret string) (*os.File, error) {
 }
 
 func (s *Server) runContext(parent context.Context, req Request) Response {
+	return s.runContextWithCommand(parent, req, s.commandContext)
+}
+
+// Internal native probes may select the same already-worker execution
+// identity as the stdio broker. Admission, auditing, output retention,
+// cancellation and process-group cleanup remain the single run pipeline.
+func (s *Server) runContextWithCommand(parent context.Context, req Request, command func(context.Context, Request) (*exec.Cmd, policy.Decision)) Response {
 	started := time.Now()
 	if bad := executionInputError(req); bad != nil {
 		bad.DurationMS = time.Since(started).Milliseconds()
@@ -343,7 +352,7 @@ func (s *Server) runContext(parent context.Context, req Request) Response {
 		}
 		req.Workspace = cwd
 	}
-	cmd, dec := s.commandContext(ctx, req)
+	cmd, dec := command(ctx, req)
 	var secretValue string
 	if req.CredentialRef != "" {
 		if !req.Root || req.PrincipalID == "" || req.PrincipalClass == "" {

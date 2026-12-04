@@ -270,4 +270,24 @@ func TestRustLSPDocumentVersionAndWorkspaceStatus(t *testing.T) {
 	if err := w.recordDiagnostics(makeNotice(1)); err == nil {
 		t.Fatal("default adapter stale version rejection regressed")
 	}
+	// Reopening a document in a project batch uses a newer generation.
+	// Previous source/target notifications cannot satisfy the new query.
+	w.projectMode = true
+	w.opened[uri] = 7
+	w.initialSyntheticVersion[uri] = 6
+	delete(w.published, uri)
+	for _, version := range []int{1, 2, 6} {
+		if err := w.recordDiagnostics(makeNotice(version)); err != nil || len(w.published) != 0 {
+			t.Fatalf("stale project generation %d was not discarded: %v", version, err)
+		}
+	}
+	if err := w.recordDiagnostics(makeNotice(nil)); err == nil {
+		t.Fatal("versionless project diagnostic accepted after source replacement")
+	}
+	if err := w.recordDiagnostics(makeNotice(8)); err == nil {
+		t.Fatal("future project diagnostic version accepted")
+	}
+	if err := w.recordDiagnostics(makeNotice(7)); err != nil || len(w.published[uri]) == 0 {
+		t.Fatalf("current project generation rejected: %v", err)
+	}
 }
