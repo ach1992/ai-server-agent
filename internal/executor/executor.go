@@ -493,6 +493,16 @@ func (s *Server) jobStop(req Request) (resp Response) {
 	}
 	defer s.jobsMu.Unlock()
 
+	// A data recovery ID does not identify a process to stop.
+	paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), id)
+	if status, _, err := s.readJobStatusValue(paths.status); err == nil {
+		if artifact, artifactErr := s.hasRetainedArtifact(paths, status); artifactErr != nil {
+			return jobStateError("job_status_unavailable", artifactErr)
+		} else if artifact {
+			return retainedArtifactResponse(id)
+		}
+	}
+
 	// systemctl stop can be interrupted after PID1 has observed the action.
 	// Such an outcome is unknown, never proof of successful termination.
 	result, er := runBoundedJobSystemd(stopCtx, jobSystemdStopTimeout, "systemctl", "stop", "ai-job-"+id)

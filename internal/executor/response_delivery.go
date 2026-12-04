@@ -1,7 +1,9 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/ach1992/ai-server-agent/internal/secretoutput"
@@ -35,10 +37,10 @@ func encodeExecutorResponse(resp Response) []byte {
 		Delivery:     &ResponseDelivery{OriginalOK: resp.OK, OmittedFields: []string{"additional_response_fields"}},
 		OperatorHint: "The operation may already have run. Inspect its authoritative state before retrying.",
 	}
-	if validateCorrelationID("request_id", resp.RequestID) == nil {
+	if ValidateCorrelationID("request_id", resp.RequestID) == nil {
 		minimal.RequestID = resp.RequestID
 	}
-	if validateCorrelationID("operation_id", resp.OperationID) == nil {
+	if ValidateCorrelationID("operation_id", resp.OperationID) == nil {
 		minimal.OperationID = resp.OperationID
 	}
 	payload, _ = json.Marshal(minimal)
@@ -141,39 +143,76 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	return resp
 }
 
-// retainWorkerReport uses the existing retained output mechanism for
-// verified worker-authority inspection reports and edit receipts. It does not record arbitrary
-// response objects or extend this path to protected Browser/credential data.
-// Retention failure must not replace the verified semantic report or outcome.
-func (s *Server) retainWorkerReport(resp Response) Response {
+// Only known worker reports/receipts use this path. No Browser/credential
+// data or arbitrary response objects are persisted.
+func workerReportNeedsRetention(resp Response, budget int) bool {
 	if (resp.OutputEncoding != "json" && resp.OutputEncoding != "utf-8") || resp.Output == "" || resp.JobID != "" {
-		return resp
+		return false
 	}
-	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	if len(resp.Output)+2048 > budget {
+		return true
+	}
 	wire, err := json.Marshal(resp)
-	if err == nil && len(wire)+2048 <= budget {
+	return err != nil || len(wire)+2048 > budget
+}
+
+// Inspection sessions have closed by this point. Reuse the existing bounded
+// worker admission (including its configured bounded waiter population) for
+// storage. No unbounded population of reports can wait on disk reservation.
+// A refused/canceled recovery attempt never changes the semantic outcome.
+func (s *Server) retainInspectionReport(ctx context.Context, resp Response) Response {
+	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	if !workerReportNeedsRetention(resp, budget) {
 		return resp
 	}
-	capture := newSyncOutputCapture(s)
-	capture.forceSpool = true
-	// The complete report is already known. Reserve its actual size rather
-	// than preallocating the whole configured streaming budget.
-	capture.max = min(capture.max, int64(len(resp.Output)))
+	release, blocked := s.admitWorker(ctx)
+	if blocked != nil {
+		return workerReportRetentionFailure(resp, errors.New(blocked.Error+" ("+blocked.AdmissionReason+")"))
+	}
+	defer release()
+	return s.spoolWorkerReport(ctx, resp, budget)
+}
+
+// Workspace helpers already hold the worker slot. Never reacquire it.
+func (s *Server) retainWorkerReport(ctx context.Context, resp Response) Response {
+	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	if !workerReportNeedsRetention(resp, budget) {
+		return resp
+	}
+	return s.spoolWorkerReport(ctx, resp, budget)
+}
+
+func workerReportRetentionFailure(resp Response, err error) Response {
+	safe, omitted := secretoutput.BoundedDiagnosticText(err.Error(), 512)
+	resp.OutputRecoveryError = "could not retain worker report: " + safe
+	if omitted != 0 {
+		resp.OutputRecoveryError += " [diagnostic truncated]"
+	}
+	return resp
+}
+
+func (s *Server) spoolWorkerReport(ctx context.Context, resp Response, budget int) Response {
+	if err := ctx.Err(); err != nil {
+		return workerReportRetentionFailure(resp, err)
+	}
+	// Known content: reserve exactly the actual report bytes; do not
+	// allocate the command's 1 MiB preview or staging buffer.
+	capture := &syncOutputCapture{server: s, artifact: true, ctx: ctx,
+		max: min(s.syncOutputSpoolBytes(), int64(len(resp.Output)))}
+	if int64(len(resp.Output)) > capture.max {
+		return workerReportRetentionFailure(resp, errSyncOutputLimit)
+	}
+	if err := capture.spill(); err != nil {
+		return workerReportRetentionFailure(resp, err)
+	}
 	_, writeErr := capture.Write([]byte(resp.Output))
-	// This is an artifact, not another executed process. Do not invent a
-	// successful native exit for its synthetic retained-output status.
-	artifact := Response{ExitCode: -1}
+	artifact := Response{}
 	finishErr := capture.Finish(&artifact, budget)
 	if finishErr == nil {
 		finishErr = writeErr
 	}
 	if finishErr != nil {
-		safe, omitted := secretoutput.BoundedDiagnosticText(finishErr.Error(), 512)
-		resp.OutputRecoveryError = "could not retain worker report: " + safe
-		if omitted != 0 {
-			resp.OutputRecoveryError += " [diagnostic truncated]"
-		}
-		return resp
+		return workerReportRetentionFailure(resp, finishErr)
 	}
 	resp.JobID = artifact.JobID
 	return resp

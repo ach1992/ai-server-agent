@@ -119,7 +119,7 @@ func literalOutputCommand(command string) bool {
 // interpret general shell syntax, arbitrary options, expansions, pipes,
 // redirection, or quoted paths. The pattern is data; actual file operands
 // still go through the ordinary root risk heuristic.
-var literalGrepCommand = regexp.MustCompile(`^(?:/usr/bin/|/bin/)?grep[ \t]+((?:-[FnivwxclLqHhso]+[ \t]+)+)(--[ \t]+)?'([^'\r\n]*)'[ \t]+((?:[A-Za-z0-9_./][A-Za-z0-9_./-]*[ \t]*)+)$`)
+var literalGrepCommand = regexp.MustCompile(`^((?:/usr/bin/|/bin/)?grep)[ \t]+((?:-[FnivwxclLqHhso]+[ \t]+)+)(--[ \t]+)?'([^'\r\n]*)'[ \t]+((?:[A-Za-z0-9_./][A-Za-z0-9_./-]*[ \t]*)+)$`)
 
 func fixedGrepRiskOperands(args []string) ([]string, bool) {
 	fixed := false
@@ -162,21 +162,28 @@ func fixedGrepRiskOperands(args []string) ([]string, bool) {
 	return files, true
 }
 
-func literalGrepRiskOperands(command string) ([]string, bool) {
+func literalGrepRiskOperands(command string) (string, []string, bool) {
 	m := literalGrepCommand.FindStringSubmatch(command)
 	if m == nil {
-		return nil, false
+		return "", nil, false
 	}
-	args := strings.Fields(m[1])
-	if m[2] != "" {
+	args := strings.Fields(m[2])
+	if m[3] != "" {
 		args = append(args, "--")
 	}
-	args = append(args, m[3])
-	args = append(args, strings.Fields(m[4])...)
-	return fixedGrepRiskOperands(args)
+	args = append(args, m[4])
+	args = append(args, strings.Fields(m[5])...)
+	files, ok := fixedGrepRiskOperands(args)
+	return m[1], files, ok
 }
 
 func (g *Guard) Evaluate(command string, root bool) Decision {
+	return g.EvaluateShell(command, root, nil)
+}
+
+// Only the execution owner can establish which external program the shell
+// would select. A spelling match alone cannot confer known grep semantics.
+func (g *Guard) EvaluateShell(command string, root bool, knownGrep func(string) bool) Decision {
 	s := strings.TrimSpace(command)
 	if s == "" {
 		return Decision{Allowed: false, Category: "invalid", Reason: "empty command"}
@@ -187,8 +194,8 @@ func (g *Guard) Evaluate(command string, root bool) Decision {
 	if literalOutputCommand(s) {
 		return Decision{Allowed: true, Category: "root", Reason: "literal text output does not execute the quoted operation"}
 	}
-	if files, ok := literalGrepRiskOperands(s); ok {
-		return g.evaluateRootRisk(strings.Join(files, " "))
+	if name, files, ok := literalGrepRiskOperands(s); ok && knownGrep != nil && knownGrep(name) {
+		return g.evaluateRootRisk(name + " " + strings.Join(files, " "))
 	}
 	return g.evaluateRootRisk(s)
 }
@@ -198,6 +205,10 @@ func (g *Guard) Evaluate(command string, root bool) Decision {
 // print-only exception is not applied to arbitrary executable paths. Known
 // system print binaries handle their arguments as data without shell parsing.
 func (g *Guard) EvaluateProgram(path string, args []string, input string, root bool) Decision {
+	return g.EvaluateProgramWithGrepIdentity(path, args, input, root, false)
+}
+
+func (g *Guard) EvaluateProgramWithGrepIdentity(path string, args []string, input string, root, knownGrep bool) Decision {
 	if path == "" {
 		return Decision{Allowed: false, Category: "invalid", Reason: "empty executable"}
 	}
@@ -206,7 +217,7 @@ func (g *Guard) EvaluateProgram(path string, args []string, input string, root b
 	}
 	switch path {
 	case "/usr/bin/grep", "/bin/grep":
-		if files, ok := fixedGrepRiskOperands(args); ok {
+		if files, ok := fixedGrepRiskOperands(args); ok && knownGrep {
 			return g.evaluateRootRisk(path + " " + strings.Join(files, " ") + "\n" + input)
 		}
 	case "/usr/bin/echo", "/bin/echo", "/usr/bin/printf", "/bin/printf":

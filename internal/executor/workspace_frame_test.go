@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/audit"
 	"github.com/ach1992/ai-server-agent/internal/config"
@@ -111,6 +113,23 @@ func TestWorkspaceHelperRequestFrameBlackBox(t *testing.T) {
 		}
 	}
 
+	// A real compiled helper given an already exhausted internal deadline
+	// must emit a definite no-effect receipt, not begin the mutation.
+	expired := workspaceFileOperation{Action: "workspace_apply_edits", WorkspaceRoot: root, Workspace: repo,
+		Edits: []WorkspaceFileEdit{{Path: "src/deadline-expired", MustNotExist: true, Content: editPtr("no effect")}}}
+	expiredWire, _ := json.Marshal(expired)
+	deadlineCmd := exec.Command(binary, "workspace-helper")
+	deadlineCmd.Env = append(os.Environ(), workspaceEditDeadlineEnv+"="+strconv.FormatInt(time.Now().Add(-time.Second).UnixNano(), 10))
+	deadlineCmd.Stdin = bytes.NewReader(expiredWire)
+	expiredOutput, err := deadlineCmd.Output()
+	var expiredResponse Response
+	if err != nil || json.Unmarshal(expiredOutput, &expiredResponse) != nil || expiredResponse.Status != "not_started" || !expiredResponse.TimedOut || expiredResponse.ErrorCode != "workspace_edit_deadline" {
+		t.Fatalf("real helper deadline: %v %s", err, expiredOutput)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "src/deadline-expired")); !os.IsNotExist(err) {
+		t.Fatalf("expired helper mutated: %v", err)
+	}
+
 	// Exact helper stdin frame boundaries. Large valid JSON followed by
 	// whitespace tests the raw framing independently of public input caps.
 	if err := os.WriteFile(filepath.Join(repo, "src", "frame.txt"), []byte("ok"), 0644); err != nil {
@@ -140,6 +159,14 @@ func TestWorkspaceHelperRequestFrameBlackBox(t *testing.T) {
 	if excess.OK || excess.ErrorCode != "input_too_large" || excess.ErrorClass != "resource" {
 		t.Fatalf("one byte over frame was not deterministic: %+v", excess)
 	}
+	if os.Getenv("ASA_WORKSPACE_EDIT_DEADLINE_ACCEPTANCE") == "1" {
+		// Optional measured proof of a configured (not caller-canceled)
+		// five-second helper deadline with ordinary filesystem work. The
+		// deterministic smaller tests remain the portable CI regressions.
+		t.Run("configured-deadline", func(t *testing.T) {
+			testWorkspaceEditConfiguredDeadline(t, s, repo)
+		})
+	}
 }
 
 // The public MCP client path must not turn an oversized private executor
@@ -156,4 +183,66 @@ func TestWorkspaceClientFrameRejectsBeforeDial(t *testing.T) {
 	if err != nil || resp.OK || resp.ErrorCode != "input_too_large" || resp.ErrorClass != "resource" {
 		t.Fatalf("private socket oversized workspace operation was not rejected before dial: resp=%+v err=%v", resp, err)
 	}
+}
+
+func testWorkspaceEditConfiguredDeadline(t *testing.T, s *Server, repo string) {
+	t.Helper()
+	const count = 40000
+	runtime := config.DefaultRuntimeSettings()
+	runtime.WorkspaceFileTimeoutSeconds = 5
+	s.cfg.Runtime = &runtime
+	s.cfg.StateDir = t.TempDir()
+	if err := os.Mkdir(filepath.Join(s.cfg.StateDir, "jobs"), 0711); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(repo, "deadline-bulk")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	batch := Request{Action: "workspace_apply_edits", Workspace: repo}
+	content := "x"
+	for i := 0; i < count; i++ {
+		batch.WorkspaceEdits = append(batch.WorkspaceEdits, WorkspaceFileEdit{Path: fmt.Sprintf("deadline-bulk/%05d", i), MustNotExist: true, Content: &content})
+	}
+	if !workspaceEditReceiptFits(batch.WorkspaceEdits) {
+		t.Fatal("fixture does not fit actual receipt frame")
+	}
+	started := time.Now()
+	got := s.workerWorkspaceFile(t.Context(), batch)
+	elapsed := time.Since(started)
+	outcome, err := decodeWorkspaceEditResult(got)
+	if err != nil || got.ErrorCode != "workspace_edit_deadline" || got.Status != "partial" || !got.TimedOut ||
+		outcome.Applied <= 0 || outcome.Applied >= count || len(outcome.Files) != count || got.JobID == "" {
+		t.Fatalf("configured deadline proof inconclusive: elapsed=%s status=%s error=%s applied=%d recovery=%s decode=%v", elapsed, got.Status, got.ErrorCode, outcome.Applied, got.OutputRecoveryError, err)
+	}
+	for i, row := range outcome.Files {
+		_, err := os.Stat(filepath.Join(repo, row.Path))
+		if i < outcome.Applied {
+			if err != nil || row.Status != "applied" || row.FileVersion == "" {
+				t.Fatalf("applied row %d: %+v %v", i, row, err)
+			}
+		} else if !os.IsNotExist(err) || row.Status != "not_attempted" {
+			t.Fatalf("unattempted row %d: %+v %v", i, row, err)
+		}
+	}
+	var recovered strings.Builder
+	for off := int64(0); ; {
+		part := s.jobOutputBounded(Request{JobID: got.JobID, Offset: off, Limit: 1 << 20})
+		if !part.OK || part.NextOffset == nil || part.EOF == nil || *part.NextOffset <= off {
+			t.Fatal("missing exact deadline receipt")
+		}
+		recovered.WriteString(part.Output)
+		if *part.EOF {
+			break
+		}
+		off = *part.NextOffset
+	}
+	if recovered.String() != got.Output {
+		t.Fatal("configured deadline receipt lost bytes")
+	}
+	status := s.jobStatus(Request{JobID: got.JobID})
+	if !status.OK || status.Status != "artifact_available" || status.ProcessStarted == nil || *status.ProcessStarted || status.ExitCode != -1 {
+		t.Fatalf("deadline artifact status: %+v", status)
+	}
+	t.Logf("REAL_CONFIGURED_EDIT_DEADLINE_PASS configured=5s total=%s applied=%d unattempted=%d receipt_bytes=%d", elapsed, outcome.Applied, count-outcome.Applied, len(got.Output))
 }

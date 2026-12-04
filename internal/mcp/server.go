@@ -416,7 +416,7 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Read/reconcile persistent job state. completed has a real exit code; stopped is a verified job_stop with command exit code unavailable; unknown never proves completion. Stale protected command handoffs are retired after the transient unit exits.", Annotations: annotations(false, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Read/reconcile Job or retained artifact. completed has real exit evidence; artifact_available is non-process data (exit_code=-1, process_started=false); stopped is a verified stop; unknown never proves completion.", Annotations: annotations(false, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "job_status", JobID: input.JobID})
 			if err != nil {

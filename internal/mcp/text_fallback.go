@@ -63,23 +63,42 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 		}
 		add(prefix + encoded)
 	}
+	addIdentity := func(key, value string) {
+		if value == "" {
+			return
+		}
+		// Correlation IDs are validated non-secret protocol identifiers, not
+		// free-form diagnostic text. Never emit a clipped actionable value.
+		if executor.ValidateCorrelationID(key, value) != nil {
+			shortened = true
+			return
+		}
+		add(" " + key + "=" + strconv.Quote(value))
+	}
 	// Place the actionable continuation envelope before expandable provider
 	// text. The minimum 4096-byte budget can fit these bounded identifiers,
 	// numeric windows and recovery instructions even with quoted control bytes.
 	add(fmt.Sprintf("ok=%t audit_degraded=%t", resp.OK, resp.AuditDegraded))
 	add(fmt.Sprintf(" retryable=%t timed_out=%t exit_code=%d", resp.Retryable, resp.TimedOut, resp.ExitCode))
-	if resp.JobID != "" {
-		addQuoted("job_id", resp.JobID, 64)
+	addIdentity("request_id", resp.RequestID)
+	addIdentity("operation_id", resp.OperationID)
+	if resp.Stderr != nil {
+		addIdentity("stderr_job_id", resp.Stderr.JobID)
 	}
-	if resp.SessionID != "" {
-		addQuoted("session_id", resp.SessionID, 128)
-	}
+	addIdentity("job_id", resp.JobID)
+	addIdentity("session_id", resp.SessionID)
+	addIdentity("session_epoch", resp.SessionEpoch)
+	addIdentity("file_version", resp.FileVersion)
 	if resp.JobStream != "" {
 		addQuoted("job_stream", resp.JobStream, 32)
 	}
-	if resp.SessionEpoch != "" {
-		addQuoted("session_epoch", resp.SessionEpoch, 128)
+	if resp.ProcessStarted != nil {
+		add(fmt.Sprintf(" process_started=%t signal=%d", *resp.ProcessStarted, resp.Signal))
 	}
+	addQuoted("status", resp.Status, 80)
+	addQuoted("error_code", resp.ErrorCode, 80)
+	addQuoted("reason_code", resp.ReasonCode, 80)
+	addQuoted("error_class", resp.ErrorClass, 80)
 	if resp.Delivery != nil {
 		add(fmt.Sprintf(" original_ok=%t", resp.Delivery.OriginalOK))
 		addQuoted("original_status", resp.Delivery.OriginalStatus, 80)
@@ -90,9 +109,6 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	}
 	if resp.FileSize != nil {
 		add(fmt.Sprintf(" file_size=%d", *resp.FileSize))
-	}
-	if resp.FileVersion != "" {
-		addQuoted("file_version", resp.FileVersion, 120)
 	}
 	// Worst-case JSON escaping is six bytes per raw byte. Preserve
 	// the familiar default-size recommendation when it fits, and derive
@@ -123,15 +139,11 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	} else {
 		add("; output omitted from text fallback: use structuredContent; no output recovery ID was returned")
 	}
-	if resp.ProcessStarted != nil {
-		add(fmt.Sprintf(" process_started=%t signal=%d", *resp.ProcessStarted, resp.Signal))
-	}
 	if resp.JSONStatus != "" {
 		addQuoted("json_status", resp.JSONStatus, 32)
 	}
 	if resp.Stderr != nil {
 		if resp.Stderr.JobID != "" {
-			addQuoted("stderr_job_id", resp.Stderr.JobID, 64)
 			add("; use job_output with stderr_job_id for the separate retained stderr transcript")
 		}
 		add(fmt.Sprintf(" stderr_bytes_seen=%d stderr_truncated=%t", resp.Stderr.BytesSeen, resp.Stderr.Truncated))
@@ -165,14 +177,8 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	if resp.Stage != "" {
 		addQuoted("stage", resp.Stage, 80)
 	}
-	addQuoted("status", resp.Status, 80)
-	addQuoted("error_code", resp.ErrorCode, 80)
-	addQuoted("reason_code", resp.ReasonCode, 80)
-	addQuoted("error_class", resp.ErrorClass, 80)
 	addQuoted("prerequisite_code", resp.PrerequisiteCode, 96)
 	addQuoted("operator_hint", resp.OperatorHint, 520)
-	addQuoted("request_id", resp.RequestID, 96)
-	addQuoted("operation_id", resp.OperationID, 96)
 	add(fmt.Sprintf(" bytes_seen=%d bytes_returned=%d", resp.BytesSeen, resp.BytesReturned))
 	addQuoted("output_encoding", resp.OutputEncoding, 64)
 	add(fmt.Sprintf(" truncated=%t omitted_bytes=%d", resp.Truncated, resp.OmittedBytes))

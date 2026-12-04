@@ -140,11 +140,11 @@ func (s *Server) dispatchContext(ctx context.Context, req Request) Response {
 		case "runtime_list":
 			return s.runtimeListContext(ctx, req)
 		case "code_inspect":
-			return s.retainWorkerReport(s.codeInspect(ctx, req))
+			return s.retainInspectionReport(ctx, s.codeInspect(ctx, req))
 		case "code_project_inspect":
 			resp := s.codeProjectInspect(ctx, req)
 			if req.ProjectCode != nil && (req.ProjectCode.Operation == "" || req.ProjectCode.Operation == "inspect") {
-				return s.retainWorkerReport(resp)
+				return s.retainInspectionReport(ctx, resp)
 			}
 			return resp
 		case "debug_adapter_status", "debug_launch", "debug_action", "debug_status", "debug_stop":

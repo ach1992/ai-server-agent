@@ -82,7 +82,7 @@ func TestLiteralFixedGrepPatternDoesNotTriggerDestructiveApproval(t *testing.T) 
 		"grep -F -n 'systemctl stop ai-server-agent' documentation.txt",
 		"/usr/bin/grep -F -- 'rm -rf /' migration.txt",
 	} {
-		if got := g.Evaluate(cmd, true); !got.Allowed || got.RequiresApproval {
+		if got := g.EvaluateShell(cmd, true, func(string) bool { return true }); !got.Allowed || got.RequiresApproval {
 			t.Fatalf("inert search pattern demanded approval: %q %+v", cmd, got)
 		}
 	}
@@ -95,11 +95,11 @@ func TestLiteralFixedGrepPatternDoesNotTriggerDestructiveApproval(t *testing.T) 
 		"grep -F 'DROP TABLE' -f /etc/ai-server-agent/config.json",
 		"grep -F 'DROP TABLE' $(printf schema.sql)",
 	} {
-		if got := g.Evaluate(cmd, true); !got.RequiresApproval {
+		if got := g.EvaluateShell(cmd, true, func(string) bool { return true }); !got.RequiresApproval {
 			t.Fatalf("ambiguous/protected search changed ordinary risk decision: %q %+v", cmd, got)
 		}
 	}
-	if got := g.EvaluateProgram("/usr/bin/grep", []string{"-nF", "DROP TABLE", "schema.sql"}, "", true); got.RequiresApproval {
+	if got := g.EvaluateProgramWithGrepIdentity("/usr/bin/grep", []string{"-nF", "DROP TABLE", "schema.sql"}, "", true, true); got.RequiresApproval {
 		t.Fatalf("literal argv pattern demanded approval: %+v", got)
 	}
 	for _, p := range []struct {
@@ -110,7 +110,7 @@ func TestLiteralFixedGrepPatternDoesNotTriggerDestructiveApproval(t *testing.T) 
 		{"/usr/bin/grep", []string{"-F", "DROP TABLE", "-f", "/etc/ai-server-agent/config.json"}},
 		{"/tmp/grep", []string{"-nF", "DROP TABLE", "schema.sql"}},
 	} {
-		if got := g.EvaluateProgram(p.path, p.args, "", true); !got.RequiresApproval {
+		if got := g.EvaluateProgramWithGrepIdentity(p.path, p.args, "", true, p.path == "/usr/bin/grep"); !got.RequiresApproval {
 			t.Fatalf("protected or unknown program lost guard: %+v", got)
 		}
 	}

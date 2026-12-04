@@ -1,12 +1,14 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func editPtr(s string) *string { return &s }
@@ -268,4 +270,103 @@ func TestWorkspaceEditReceiptWireBoundPrecedesMutation(t *testing.T) {
 		t.Fatalf("first file mutated: %v", err)
 	}
 	t.Logf("wire=%d, receipt exceeds existing frame; no file effects", len(wire))
+}
+
+// Deterministic simulated deadline during a real preflight, without sleeps
+// or changing the production operator timeout.
+type editDeadlineAfterChecks struct {
+	context.Context
+	remaining int
+}
+
+func (c *editDeadlineAfterChecks) Err() error {
+	if c.remaining <= 0 {
+		return context.DeadlineExceeded
+	}
+	c.remaining--
+	return nil
+}
+
+func TestWorkspaceEditDeadlinePreservesExactUnattemptedAndAppliedPrefix(t *testing.T) {
+	root, repo, _ := workspaceFixture(t)
+	const count = 320
+	op := workspaceFileOperation{Action: "workspace_apply_edits", WorkspaceRoot: root, Workspace: repo}
+	for i := 0; i < count; i++ {
+		op.Edits = append(op.Edits, WorkspaceFileEdit{Path: fmt.Sprintf("src/deadline-%03d.txt", i), MustNotExist: true, Content: editPtr(fmt.Sprintf("fixture-%03d", i))})
+	}
+	check := func(resp Response, applied int, stage string) {
+		t.Helper()
+		outcome, err := decodeWorkspaceEditResult(resp)
+		if err != nil || resp.OK || !resp.TimedOut || resp.ErrorCode != "workspace_edit_deadline" || resp.Stage != stage ||
+			outcome.Complete || outcome.Partial != (applied > 0) || outcome.Applied != applied || len(outcome.Files) != count {
+			t.Fatalf("bad deadline outcome: status=%s stage=%s applied=%d err=%v", resp.Status, resp.Stage, outcome.Applied, err)
+		}
+		for i, row := range outcome.Files {
+			if row.Path != op.Edits[i].Path {
+				t.Fatalf("path %d changed", i)
+			}
+			info, statErr := os.Stat(filepath.Join(repo, row.Path))
+			if i < applied {
+				stat := readWorkerWorkspaceFile(workspaceFileOperation{WorkspaceRoot: root, Workspace: repo, Path: row.Path})
+				if row.Status != "applied" || row.FileVersion == "" || statErr != nil || info.Size() == 0 || !stat.OK || stat.FileVersion != row.FileVersion ||
+					stat.Output != *op.Edits[i].Content {
+					t.Fatalf("verified prefix %d: %+v", i, row)
+				}
+			} else if row.Status != "not_attempted" || row.FileVersion != "" || !os.IsNotExist(statErr) {
+				t.Fatalf("unattempted %d: %+v stat=%v", i, row, statErr)
+			}
+		}
+	}
+	preflight := applyWorkerWorkspaceEditsContext(&editDeadlineAfterChecks{Context: context.Background(), remaining: 17}, op, nil)
+	check(preflight, 0, "preflight")
+	// Expire exactly between two real commits, after verifying the first
+	// 270 actual fsync-backed files. The remaining 50 must not start.
+	ctx := &editDeadlineAfterChecks{Context: context.Background(), remaining: 100000}
+	start := time.Now()
+	partial := applyWorkerWorkspaceEditsContext(ctx, op, func(i int) {
+		if i == 270 {
+			ctx.remaining = 0
+		}
+	})
+	elapsed := time.Since(start)
+	check(partial, 270, "commit")
+	s := newSyncOutputTestServer(t)
+	retained := s.retainWorkerReport(context.Background(), partial)
+	if retained.JobID == "" || retained.OutputRecoveryError != "" || retained.Status != partial.Status || retained.OK != partial.OK {
+		t.Fatalf("partial receipt retention: %s", retained.OutputRecoveryError)
+	}
+	status := s.jobStatus(Request{JobID: retained.JobID})
+	if !status.OK || status.Status != "artifact_available" || status.ExitCode != -1 || status.ProcessStarted == nil || *status.ProcessStarted {
+		t.Fatalf("artifact status: %+v", status)
+	}
+	var recovered strings.Builder
+	for off := int64(0); ; {
+		part := s.jobOutputBounded(Request{JobID: retained.JobID, Offset: off, Limit: 4096})
+		if !part.OK || part.NextOffset == nil || part.EOF == nil || *part.NextOffset <= off {
+			t.Fatal("missing receipt range")
+		}
+		recovered.WriteString(part.Output)
+		if *part.EOF {
+			break
+		}
+		off = *part.NextOffset
+	}
+	if recovered.String() != partial.Output {
+		t.Fatal("receipt altered")
+	}
+	// Resume only unattempted files, keeping the verified prefix intact.
+	before, _ := decodeWorkspaceEditResult(partial)
+	suffix := op
+	suffix.Edits = op.Edits[270:]
+	rest := applyWorkerWorkspaceEdits(suffix)
+	if !rest.OK {
+		t.Fatalf("suffix failed: %s", rest.Error)
+	}
+	for i := 0; i < 270; i++ {
+		stat := readWorkerWorkspaceFile(workspaceFileOperation{WorkspaceRoot: root, Workspace: repo, Path: before.Files[i].Path})
+		if !stat.OK || stat.FileVersion != before.Files[i].FileVersion {
+			t.Fatalf("prefix %d was replayed", i)
+		}
+	}
+	t.Logf("DEADLINE_PREFIX_RECOVERY_PASS applied=270 unattempted=50 receipt_bytes=%d duration=%s; exact suffix resumed", len(partial.Output), elapsed)
 }

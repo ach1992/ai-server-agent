@@ -415,6 +415,11 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 			!strings.Contains(bulkText, bulkResult.JobID) {
 			t.Fatalf("large receipt not recoverable: ok=%t job=%s bytes=%d recovery=%q", bulkResult.OK, bulkResult.JobID, len(bulkResult.Output), bulkResult.OutputRecoveryError)
 		}
+		artifactStatus, _ := call("job_status", map[string]any{"job_id": bulkResult.JobID})
+		if !artifactStatus.OK || artifactStatus.Status != "artifact_available" || artifactStatus.ProcessStarted == nil ||
+			*artifactStatus.ProcessStarted || artifactStatus.ExitCode != -1 {
+			t.Fatalf("retained receipt asserted a process exit: %+v", artifactStatus)
+		}
 		var recovered strings.Builder
 		offset := int64(0)
 		reads := 0

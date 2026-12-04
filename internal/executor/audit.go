@@ -227,7 +227,9 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func validateCorrelationID(name, value string) error {
+// ValidateCorrelationID is shared by the authenticated protocol and its text
+// projection so a valid non-secret correlation ID is never silently clipped.
+func ValidateCorrelationID(name, value string) error {
 	if value == "" {
 		return nil
 	}
@@ -250,7 +252,7 @@ func ensureRequestCorrelation(req *Request) error {
 		}
 		req.RequestID = id
 	}
-	if err := validateCorrelationID("request_id", req.RequestID); err != nil {
+	if err := ValidateCorrelationID("request_id", req.RequestID); err != nil {
 		return err
 	}
 	if !req.Approval {
@@ -262,7 +264,7 @@ func ensureRequestCorrelation(req *Request) error {
 		}
 		req.ApprovalID = id
 	}
-	return validateCorrelationID("approval_id", req.ApprovalID)
+	return ValidateCorrelationID("approval_id", req.ApprovalID)
 }
 
 // Diagnostic read logging never changes the observed successful read.

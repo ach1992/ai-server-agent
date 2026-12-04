@@ -422,3 +422,57 @@ func TestWorkerCargoPathThroughExecutor(t *testing.T) {
 		t.Fatalf("root resolved worker path: %+v", root)
 	}
 }
+
+func TestKnownFixedGrepIdentityUsesExecutionPath(t *testing.T) {
+	if !knownSystemGrep("grep", "/root", "/usr/bin:/bin") {
+		t.Skip("distribution grep unavailable")
+	}
+	g := policy.New([]string{"/etc/ai-server-agent"})
+	s := &Server{guard: g}
+	root := t.TempDir()
+	wrapper := filepath.Join(root, "grep")
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const command = "grep -nF 'DROP TABLE' schema.sql"
+	args := []string{"-nF", "DROP TABLE", "schema.sql"}
+	for _, tc := range []struct {
+		name, pathEnv string
+		approval      bool
+	}{
+		{"distribution", "/usr/bin:/bin", false},
+		{"earlier wrapper", root + ":/usr/bin:/bin", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolve := func(name string) bool { return knownSystemGrep(name, "/root", tc.pathEnv) }
+			got := g.EvaluateShell(command, true, resolve)
+			selected, err := programPath("grep", "/root", tc.pathEnv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			direct := g.EvaluateProgramWithGrepIdentity(selected, args, "", true, resolve(selected))
+			if got.RequiresApproval != tc.approval || direct.RequiresApproval != tc.approval {
+				t.Fatalf("shell/direct identity mismatch: selected=%s shell=%+v direct=%+v", selected, got, direct)
+			}
+		})
+	}
+	for _, req := range []Request{
+		{Root: true, Command: "/usr/bin/grep -nF 'DROP TABLE' schema.sql"},
+		{Root: true, Program: &ProgramSpec{Executable: "/usr/bin/grep", Args: args}},
+	} {
+		if got := s.executionPolicy(req, "/root"); got.RequiresApproval {
+			t.Fatalf("trusted distribution grep gated: %+v", got)
+		}
+	}
+	for _, req := range []Request{
+		{Root: true, Command: "/usr/bin/grep -nF 'DROP TABLE' /etc/ai-server-agent/config.json"},
+		{Root: true, Program: &ProgramSpec{Executable: "/usr/bin/grep", Args: []string{"-nF", "DROP TABLE", "/etc/ai-server-agent/config.json"}}},
+	} {
+		if got := s.executionPolicy(req, "/root"); !got.RequiresApproval {
+			t.Fatalf("protected operand lost advisory decision: %+v", got)
+		}
+	}
+	if got := g.Evaluate(command, true); !got.RequiresApproval {
+		t.Fatal("unresolved shell identity inherited exception")
+	}
+}

@@ -418,3 +418,94 @@ func TestSyncSpoolStatusUsesNumericExitEvidence(t *testing.T) {
 		t.Fatalf("completed numeric status still has active marker: %v", markers)
 	}
 }
+
+func TestRetainedArtifactInterruptedSpoolCommitEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, record, status string
+		keep                 bool
+	}{
+		{"committed", jobArtifactRecord + "\n", jobStatusUnknown + "\n", true},
+		{"torn-extension", jobArtifactRecord, jobStatusUnknown + "\n", false},
+		{"torn-primary", jobArtifactRecord + "\n", jobStatusUnknown, false},
+		{"missing-primary", jobArtifactRecord + "\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := reviewSyncServer(t)
+			c := newSyncOutputCapture(s)
+			c.artifact = true
+			raw := []byte("retained exact report")
+			c.max = int64(len(raw))
+			if err := c.spill(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Write(raw); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.file.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.file.Close(); err != nil {
+				t.Fatal(err)
+			}
+			paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), c.jobID)
+			if err := os.WriteFile(paths.programStatus, []byte(tc.record), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(paths.status, []byte(tc.status), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.marker.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := s.cleanupInterruptedSyncSpools(filepath.Dir(paths.status)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := s.jobOutputBounded(Request{JobID: c.jobID})
+			if tc.keep {
+				if !got.OK || got.Output != string(raw) {
+					t.Fatal("committed artifact lost")
+				}
+				status := s.jobStatus(Request{JobID: c.jobID})
+				if !status.OK || status.Status != "artifact_available" || status.ExitCode != -1 {
+					t.Fatalf("wrong restored artifact status: %+v", status)
+				}
+			} else {
+				if got.OK {
+					t.Fatal("incomplete artifact survived cleanup")
+				}
+				for _, path := range []string{paths.log, paths.status, paths.programStatus, c.markerPath} {
+					if _, err := os.Stat(path); !os.IsNotExist(err) {
+						t.Fatalf("uncommitted state remained: %s %v", path, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func assertRetainedArtifactRecordCannotBeAssertedByWorker(t *testing.T, uid, gid uint32) {
+	t.Helper()
+	if os.Geteuid() != 0 || uid == 0 {
+		t.Fatal("requires isolated root and separate worker identity")
+	}
+	s := newSyncOutputTestServer(t)
+	s.workerUID = uid
+	paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), "123")
+	for path, content := range map[string]string{paths.log: "report", paths.status: jobStatusUnknown + "\n", paths.programStatus: jobArtifactRecord + "\n"} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if known, err := s.hasRetainedArtifact(paths, jobStatusUnknown); err != nil || !known {
+		t.Fatalf("executor-owned artifact was not recognized: %v %v", known, err)
+	}
+	if err := os.Chown(paths.programStatus, int(uid), int(gid)); err != nil {
+		t.Fatal(err)
+	}
+	known, err := s.hasRetainedArtifact(paths, jobStatusUnknown)
+	if err != nil || known {
+		t.Fatalf("worker record asserted executor-owned artifact: %v %v", known, err)
+	}
+}

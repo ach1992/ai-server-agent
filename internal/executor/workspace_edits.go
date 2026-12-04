@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -90,8 +91,14 @@ func workspaceEditReceiptFits(entries []WorkspaceFileEdit) bool {
 	if err != nil {
 		return false
 	}
+	stopHeader, err := json.Marshal(workspaceEditStopped(WorkspaceEditResult{
+		Partial: true, Applied: len(entries), Files: []WorkspaceEditFileOutcome{},
+	}, "commit", context.DeadlineExceeded))
+	if err != nil {
+		return false
+	}
 	// Two byte-count fields can each grow to the decimal width of int64.
-	size := len(header) + 2*20 + 1
+	size := max(len(header), len(stopHeader)) + 2*20 + 1
 	rowSize := func(row WorkspaceEditFileOutcome) int {
 		b, err := json.Marshal(row)
 		if err != nil {
@@ -131,12 +138,35 @@ func workspaceEditReceiptFits(entries []WorkspaceFileEdit) bool {
 // commit boundary. Concurrent changes may still cause a truthful partial
 // result, never an all-or-nothing claim or a silent destructive rollback.
 func applyWorkerWorkspaceEdits(op workspaceFileOperation) Response {
-	return applyWorkerWorkspaceEditsWithHook(op, nil)
+	return applyWorkerWorkspaceEditsContext(context.Background(), op, nil)
 }
 
 // Hook exists only for deterministic local concurrency tests. The production
 // worker helper never supplies one.
 func applyWorkerWorkspaceEditsWithHook(op workspaceFileOperation, beforeCommit func(int)) Response {
+	return applyWorkerWorkspaceEditsContext(context.Background(), op, beforeCommit)
+}
+
+// A cooperative stop is a known boundary, not a failed individual write.
+// Preserve the exact verified prefix and never label untouched files failed.
+func workspaceEditStopped(outcome WorkspaceEditResult, stage string, cause error) Response {
+	resp := workspaceEditResponse(outcome, "workspace_edit_interrupted")
+	resp.ErrorCode, resp.ReasonCode, resp.ErrorClass = "workspace_edit_interrupted", "workspace_edit_interrupted", "context"
+	resp.Stage = stage
+	resp.TimedOut = errors.Is(cause, context.DeadlineExceeded)
+	if resp.TimedOut {
+		resp.ErrorCode, resp.ReasonCode = "workspace_edit_deadline", "workspace_edit_deadline"
+	}
+	resp.Error = "Workspace edit stopped at a safe " + stage + " boundary: " + cause.Error()
+	if outcome.Partial {
+		resp.Error += "; inspect the applied and not_attempted files before continuing"
+	} else {
+		resp.Error += "; no files were changed"
+	}
+	return resp
+}
+
+func applyWorkerWorkspaceEditsContext(ctx context.Context, op workspaceFileOperation, beforeCommit func(int)) Response {
 	entries := op.Edits
 	if len(entries) == 0 {
 		return fileError("invalid_edit_count", "validation", errors.New("edit batch must contain at least one file"))
@@ -156,6 +186,17 @@ func applyWorkerWorkspaceEditsWithHook(op workspaceFileOperation, beforeCommit f
 	for i := range entries {
 		outcomes[i].Path = entries[i].Path
 	}
+	applied := 0
+	stop := func(stage string, cause error) Response {
+		for i := range outcomes {
+			if outcomes[i].Status == "" {
+				outcomes[i].Status = "not_attempted"
+			}
+		}
+		return workspaceEditStopped(WorkspaceEditResult{
+			Partial: applied > 0, Applied: applied, Files: outcomes,
+		}, stage, cause)
+	}
 	totalBytes := 0
 	failAt := func(i int, code string) Response {
 		outcomes[i].Status = "failed"
@@ -168,6 +209,9 @@ func applyWorkerWorkspaceEditsWithHook(op workspaceFileOperation, beforeCommit f
 		return workspaceEditResponse(WorkspaceEditResult{Files: outcomes}, "workspace_preflight_failed")
 	}
 	for i, edit := range entries {
+		if err := ctx.Err(); err != nil {
+			return stop("preflight", err)
+		}
 		outcomes[i].Path = edit.Path
 		clean, err := safeWorkspaceRelativeFile(edit.Path)
 		if err != nil {
@@ -224,6 +268,9 @@ func applyWorkerWorkspaceEditsWithHook(op workspaceFileOperation, beforeCommit f
 			} else {
 				content = read.Output
 				for _, replace := range edit.Replacements {
+					if err := ctx.Err(); err != nil {
+						return stop("preflight", err)
+					}
 					if replace.Old == "" || !utf8.ValidString(replace.Old) || !utf8.ValidString(replace.New) {
 						return failAt(i, "invalid_replacement")
 					}
@@ -248,11 +295,18 @@ func applyWorkerWorkspaceEditsWithHook(op workspaceFileOperation, beforeCommit f
 		}
 		planned = append(planned, plannedWorkspaceEdit{input: edit, content: content})
 	}
-	applied := 0
+	if err := ctx.Err(); err != nil {
+		return stop("preflight", err)
+	}
 	for i, plan := range planned {
 		if beforeCommit != nil {
 			beforeCommit(i)
 		}
+		if err := ctx.Err(); err != nil {
+			return stop("commit", err)
+		}
+		// Once started, finish this single atomic write and verify its
+		// directory sync. A hard kill before its result is still unknown.
 		result := writeWorkerWorkspaceFile(workspaceFileOperation{
 			Action: "workspace_write", WorkspaceRoot: op.WorkspaceRoot, Workspace: op.Workspace,
 			Path: plan.input.Path, Content: plan.content,

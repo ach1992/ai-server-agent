@@ -9,7 +9,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -65,6 +67,11 @@ const (
 )
 
 const workspaceHelperDiagnosticBytes = 4096
+
+// Internal, parent-selected absolute deadline on the same host. The edit
+// helper stops starting work at this deadline, and uses the existing TERM
+// grace to finish an in-flight file and serialize the verified receipt.
+const workspaceEditDeadlineEnv = "AI_SERVER_AGENT_WORKSPACE_EDIT_DEADLINE_NS"
 
 // The helper's stderr is never a substitute for its authoritative JSON
 // response; retain a bounded independent native diagnostic on failure.
@@ -223,6 +230,10 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 	cmd := exec.CommandContext(ctx, exe, "workspace-helper")
 	cmd.Stdin = bytes.NewReader(payload)
 	cmd.Env = sanitizedCommandEnv(s.cfg.WorkspaceDir)
+	if req.Action == "workspace_apply_edits" {
+		deadline, _ := ctx.Deadline()
+		cmd.Env = append(cmd.Env, workspaceEditDeadlineEnv+"="+strconv.FormatInt(deadline.UnixNano(), 10))
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// The helper may run ripgrep. Cancel the entire worker process group,
 	// not just its leader, on disconnect/timeout to avoid orphaned search.
@@ -287,7 +298,14 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 		failed.Truncated = failed.OmittedBytes > 0
 		return failed
 	}
-	if waitErr != nil || stdout.overflow || ctx.Err() != nil {
+	// CommandContext may return the context error even when a TERM-aware
+	// child exited successfully. Accept only a complete, cleanly exited
+	// edit-helper response; a forced kill, pipe failure or malformed frame
+	// remains an uncertain mutation. Non-edit helper semantics are unchanged.
+	cooperativeEdit := req.Action == "workspace_apply_edits" && cmd.ProcessState != nil &&
+		cmd.ProcessState.Success() && ctx.Err() != nil &&
+		(waitErr == nil || errors.Is(waitErr, ctx.Err()))
+	if ((waitErr != nil || ctx.Err() != nil) && !cooperativeEdit) || stdout.overflow {
 		switch {
 		case ctx.Err() != nil:
 			waitErr = errors.Join(waitErr, fmt.Errorf("helper context: %w", ctx.Err()))
@@ -299,10 +317,17 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
 		return helperFailure("returned invalid JSON response", err, write)
 	}
+	if cooperativeEdit && errors.Is(ctx.Err(), context.DeadlineExceeded) && resp.ErrorCode == "workspace_edit_interrupted" {
+		// TERM and the child's same-host deadline can race; the parent
+		// knows why its own cancellation was initiated.
+		resp.ErrorCode, resp.ReasonCode, resp.TimedOut = "workspace_edit_deadline", "workspace_edit_deadline", true
+	}
 	if req.Action == "workspace_apply_edits" && resp.Output != "" && resp.OutputEncoding == "utf-8" {
 		// The helper's exact per-file receipt is authoritative even if
 		// retaining a text-client recovery artifact is not possible.
-		resp = s.retainWorkerReport(resp)
+		// The helper deadline is not the caller's deadline. Use the
+		// original request context to retain an exact stopped receipt.
+		resp = s.retainWorkerReport(parent, resp)
 	}
 	if !write && resp.OK && s.audit != nil {
 		// Read-only audit is diagnostic, never an authorization gate.
@@ -342,6 +367,18 @@ func safeWorkspaceRelativeFile(path string) (string, error) {
 // Security comes from the actual aiworker OS identity and Openat2 containment,
 // not from a privileged in-process filesystem prefix check.
 func RunWorkspaceFileHelper() int {
+	editCtx := context.Background()
+	if rawDeadline := os.Getenv(workspaceEditDeadlineEnv); rawDeadline != "" {
+		ns, err := strconv.ParseInt(rawDeadline, 10, 64)
+		if err != nil {
+			return 2
+		}
+		signalCtx, stop := signal.NotifyContext(editCtx, syscall.SIGTERM)
+		defer stop()
+		var cancel context.CancelFunc
+		editCtx, cancel = context.WithDeadline(signalCtx, time.Unix(0, ns))
+		defer cancel()
+	}
 	raw, err := io.ReadAll(io.LimitReader(os.Stdin, maxWorkspaceHelperRequestBytes+1))
 	if err != nil {
 		return 2
@@ -385,7 +422,7 @@ func RunWorkspaceFileHelper() int {
 	} else if op.Action == "workspace_write" {
 		resp = writeWorkerWorkspaceFile(op)
 	} else if op.Action == "workspace_apply_edits" {
-		resp = applyWorkerWorkspaceEdits(op)
+		resp = applyWorkerWorkspaceEditsContext(editCtx, op, nil)
 	} else if op.Action == "workspace_transfer" {
 		resp = workerWorkspaceTransfer(op)
 	} else if op.Action == "workspace_transfer_gc" {

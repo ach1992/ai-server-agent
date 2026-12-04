@@ -50,6 +50,7 @@ var jobLogMagic = [8]byte{'A', 'I', 'S', 'A', 'J', 'L', '0', '1'}
 
 const jobStatusUnknown = "unknown"
 const jobStatusStopped = "stopped"
+const jobArtifactRecord = "retained-artifact-v1"
 
 // A stalled systemd operation must not hold jobsMu indefinitely. Keep
 // the synchronization needed for protected claims and runner status, but
@@ -1271,6 +1272,10 @@ func jobStateSafetyReserveBytesForLimits(taskLimit, serviceLimit int) int64 {
 // If PID1/claim inventory is untrustworthy, reserve the hard ceiling rather
 // than silently trusting a possibly downscaled configuration.
 func jobAuditSafetyReserveAtStartup(cfg config.Config) int64 {
+	return jobAuditSafetyReserveAtStartupContext(context.Background(), cfg)
+}
+
+func jobAuditSafetyReserveAtStartupContext(ctx context.Context, cfg config.Config) int64 {
 	runtime := cfg.EffectiveRuntime()
 	tasks, services := runtime.PersistentTaskSlots, runtime.PersistentServiceSlots
 	if tasks < 1 || tasks > maxActivePersistentJobs {
@@ -1279,7 +1284,7 @@ func jobAuditSafetyReserveAtStartup(cfg config.Config) int64 {
 	if services < 1 || services > maxActivePersistentServices {
 		services = config.DefaultRuntimeSettings().PersistentServiceSlots
 	}
-	counts, err := activeAgentJobKindCounts(filepath.Join(cfg.StateDir, "jobs"))
+	counts, err := activeAgentJobKindCountsContext(ctx, filepath.Join(cfg.StateDir, "jobs"))
 	if err != nil {
 		return jobStateSafetyReserveBytesForLimits(maxActivePersistentJobs, maxActivePersistentServices)
 	}
@@ -1296,18 +1301,25 @@ func jobStateHasReserve(path string, reserve int64) (bool, int64, error) {
 }
 
 func (s *Server) cleanupCompletedJobArtifacts(jobsDir, claimsDir string) error {
-	if err := s.cleanupInterruptedSyncSpools(jobsDir); err != nil {
+	return s.cleanupCompletedJobArtifactsContext(context.Background(), jobsDir, claimsDir)
+}
+
+func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDir, claimsDir string) error {
+	if err := s.cleanupInterruptedSyncSpoolsContext(ctx, jobsDir); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(jobsDir)
 	if err != nil {
 		return err
 	}
-	if err := cleanupExpiredProgramExtensions(jobsDir, entries); err != nil {
+	if err := cleanupExpiredProgramExtensionsContext(ctx, jobsDir, entries); err != nil {
 		return err
 	}
 	completed := []completedJobArtifact{}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".status") {
 			continue
 		}
@@ -1328,12 +1340,18 @@ func (s *Server) cleanupCompletedJobArtifacts(jobsDir, claimsDir string) error {
 		if err != nil {
 			return err
 		}
-		active, err := jobUnitActive(id)
+		artifact, err := s.hasRetainedArtifact(paths, status)
 		if err != nil {
 			return err
 		}
-		if active {
-			continue
+		if !artifact {
+			active, err := jobUnitActiveContext(ctx, id)
+			if err != nil {
+				return err
+			}
+			if active {
+				continue
+			}
 		}
 		if status == "" {
 			started, err := s.jobStarted(paths.started)
@@ -1374,6 +1392,9 @@ func (s *Server) cleanupCompletedJobArtifacts(jobsDir, claimsDir string) error {
 	sort.Slice(completed, func(i, j int) bool { return completed[i].modTime.After(completed[j].modTime) })
 	if len(completed) > maxCompletedJobArtifacts {
 		for _, old := range completed[maxCompletedJobArtifacts:] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			paths := jobPathsFor(jobsDir, old.id)
 			if err := removeJobPaths(paths); err != nil {
 				return err
@@ -1390,7 +1411,14 @@ func (s *Server) cleanupCompletedJobArtifacts(jobsDir, claimsDir string) error {
 // artifacts without knowing their extensions. Only reap extensions whose
 // primary artifacts have already expired and whose exact unit is inactive.
 func cleanupExpiredProgramExtensions(jobsDir string, entries []os.DirEntry) error {
+	return cleanupExpiredProgramExtensionsContext(context.Background(), jobsDir, entries)
+}
+
+func cleanupExpiredProgramExtensionsContext(ctx context.Context, jobsDir string, entries []os.DirEntry) error {
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".program-status") {
 			continue
 		}
@@ -1411,7 +1439,7 @@ func cleanupExpiredProgramExtensions(jobsDir string, entries []os.DirEntry) erro
 		if !expired {
 			continue
 		}
-		active, err := jobUnitActive(id)
+		active, err := jobUnitActiveContext(ctx, id)
 		if err != nil {
 			return err
 		}
@@ -1427,12 +1455,81 @@ func cleanupExpiredProgramExtensions(jobsDir string, entries []os.DirEntry) erro
 	return nil
 }
 
+// A retained report is not a process. Its versioned terminal extension is
+// executor-owned, not writable by the worker. A normal worker's structured
+// exit extension must never be mistaken for this record.
+func (s *Server) hasRetainedArtifact(paths jobPaths, status string) (bool, error) {
+	if status != jobStatusUnknown {
+		return false, nil
+	}
+	owned := func(info os.FileInfo) bool {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		return ok && st.Uid == uint32(os.Geteuid()) && info.Mode().IsRegular() && info.Mode().Perm()&0022 == 0
+	}
+	fi, err := os.Lstat(paths.programStatus)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !owned(fi) {
+		return false, nil
+	}
+	f, err := s.openJobFile(paths.programStatus)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	fi, err = f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if !owned(fi) {
+		return false, nil
+	}
+	if err := lockJobStatusFile(f, syscall.LOCK_SH); err != nil {
+		return false, err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	raw, err := io.ReadAll(io.LimitReader(f, int64(len(jobArtifactRecord)+2)))
+	if err != nil {
+		return false, err
+	}
+	if string(raw) != jobArtifactRecord+"\n" {
+		return false, nil
+	}
+	for _, path := range []string{paths.status, paths.log} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !owned(info) {
+			return false, errors.New("retained artifact has unsafe ownership or mode")
+		}
+	}
+	return true, nil
+}
+
+func retainedArtifactResponse(jobID string) Response {
+	return Response{OK: true, Status: "artifact_available", JobID: jobID, ExitCode: -1, ProcessStarted: boolPtr(false),
+		OperatorHint: "Retained non-process data; no command exit code applies. Read the artifact using job_output."}
+}
+
 // Terminal status is numeric runner exit evidence. The affirmative stop is
 // separately recorded in the protected, atomically replaced Executor claim.
 func (s *Server) jobTerminalReplayResponse(statusPath, jobID string) (Response, bool) {
 	status, _, err := s.readJobStatusValue(statusPath)
 	if err != nil && !os.IsNotExist(err) {
 		return jobStateError("job_status_unavailable", err), true
+	}
+	if artifact, err := s.hasRetainedArtifact(jobPathsFor(filepath.Dir(statusPath), jobID), status); err != nil {
+		return jobStateError("job_status_unavailable", err), true
+	} else if artifact {
+		return retainedArtifactResponse(jobID), true
 	}
 	verified := false
 	if status == "" || status == jobStatusUnknown || status == jobStatusStopped {
