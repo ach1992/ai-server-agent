@@ -32,6 +32,9 @@ type RustManifestDeclaration struct {
 }
 
 type RustPackageDeclaration struct {
+	editionDeclared      bool
+	workspaceDeclared    bool
+	workspacePath        string
 	Name                 string `json:"name,omitempty"`
 	Edition              string `json:"edition,omitempty"`
 	EditionInherited     bool   `json:"edition_inherited,omitempty"`
@@ -118,7 +121,10 @@ func parseRustManifest(data []byte) *RustManifestDeclaration {
 	}
 	out.ParseStatus = "parsed"
 	if pkg := rustTable(doc["package"]); pkg != nil {
+		_, editionDeclared := pkg["edition"]
+		_, workspaceDeclared := pkg["workspace"]
 		out.Package = &RustPackageDeclaration{
+			editionDeclared: editionDeclared, workspaceDeclared: workspaceDeclared, workspacePath: rustString(pkg["workspace"]),
 			Name: rustString(pkg["name"]), Edition: rustString(pkg["edition"]), EditionInherited: rustInherited(pkg["edition"]),
 			RustVersion: rustString(pkg["rust-version"]), RustVersionInherited: rustInherited(pkg["rust-version"]), Links: rustString(pkg["links"]),
 		}

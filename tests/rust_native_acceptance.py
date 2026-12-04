@@ -4,6 +4,7 @@ No privileged native Rust execution, installed-service changes, network fetches,
 or writes to the existing toolchain. Register a local native toolchain link in
 the disposable worker HOME using native Rustup; all project operations use MCP.
 """
+import base64
 import json
 from pathlib import Path
 import shlex
@@ -50,6 +51,9 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
     program("mkdir", ["-p", str(evidence_dir), str(project),
                      *(str(project / Path(name).parent) for name in FILES)])
     sources = dict(FILES)
+    # Ignore only known generated outputs of this disposable fixture, not
+    # arbitrary untracked files that could be project/build inputs.
+    sources[".gitignore"] = "/target/\n/native-check-target/\n/core/MCP-RUST-PROJECT-UID\n"
     # Native build-script execution is authorized only by this explicit
     # project fixture. Prove it actually runs with the selected worker UID.
     sources["core/build.rs"] = sources["core/build.rs"].replace(
@@ -91,6 +95,10 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
             "native proxy selected an unexpected compiler")
     rustdoc, _, _ = program("rustdoc", ["--version"], cwd=project)
     program("cargo", ["generate-lockfile", "--offline"], cwd=project)
+    program("git", ["add", "--", "Cargo.lock"], cwd=project)
+    program("git", ["-c", "user.name=Rust fixture", "-c",
+                    "user.email=fixture@example.invalid", "commit", "-qm", "native lockfile"],
+            cwd=project)
     metadata, _, _ = program("cargo", ["metadata", "--format-version", "1", "--locked",
                                       "--offline"], cwd=project, parse_json=True)
     require(metadata.get("json_status") == "valid", "native metadata not parsed")
@@ -110,6 +118,8 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
         "workspace": str(project), "path": source_path, "file_version": stat["file_version"],
         "queries": [{"method": "definition", "character": column},
                     {"method": "hover", "character": column},
+                    {"method": "symbols", "path": "core/src/lib.rs",
+                     "file_version": target_stat["file_version"]},
                     {"method": "signature_help", "character": column + len("calculate")}]})
     semantic_report = json.loads(semantic["output"])
     require(semantic_report["complete"] and semantic_report["graph_status"] == "native_ready",
@@ -120,6 +130,10 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
             "cross-crate definition did not preserve exact target version")
     require("u32" in json.dumps(semantic_report["results"][1]["result"]),
             "actual project hover type missing")
+    require(semantic_report["source_versions"]["core/src/lib.rs"] == target_stat["file_version"] and
+            semantic_report["source_versions"][source_path] == stat["file_version"] and
+            "calculate" in json.dumps(semantic_report["results"][2]["result"]),
+            "multi-source native symbol query lost source version or result")
     uid_marker, _, _ = invoke("workspace_read", {
         "workspace": str(project), "path": "core/MCP-RUST-PROJECT-UID"})
     require(uid_marker["output"].strip() == str(worker_uid),
@@ -211,6 +225,60 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
                 r["message"].get("level") == "warning" and
                 (r["message"].get("code") or {}).get("code") == "unused_variables"
                 for r in warning_records), "successful build warning was lost")
+    # Real mixed compiler diagnostics larger than the inline preview. Recover
+    # the complete original JSONL by native byte offsets, including any
+    # UTF-8 sequences split at a window boundary. No new Cargo-specific API.
+    warning_count = 1800
+    noisy = "fn main() {\n" + "".join(
+        f"    let unused_fixture_{i} = {i};\n" for i in range(warning_count)
+    ) + '}\nfn broken() -> u32 { "wrong" }\n'
+    edit(noisy)
+    large, large_wire, _ = program(
+        "cargo", ["check", "--workspace", "--locked", "--offline", "--message-format=json",
+                  "--target-dir", str(native_target)], cwd=project, success=False)
+    require(large["exit_code"] == 101 and not large.get("timed_out") and
+            large.get("truncated") and large.get("job_id") and
+            large["bytes_seen"] > large["bytes_returned"],
+            "large native failure lacks explicit preview/recovery semantics")
+    restored = bytearray()
+    reads = 0
+    while len(restored) < large["bytes_seen"]:
+        offset = len(restored)
+        part, _, _ = invoke("job_output", {"job_id": large["job_id"], "stream": "stdout",
+                                           "offset": offset, "limit": 1048576})
+        require(not part.get("retention_truncated") and part["next_offset"] > offset,
+                "native compiler stream has a gap or no progress")
+        data = (base64.b64decode(part["output"]) if part["output_encoding"] == "base64"
+                else part["output"].encode("utf-8"))
+        require(part["next_offset"] == offset + len(data) and
+                part["current_end"] == large["bytes_seen"],
+                "native diagnostic offset/count mismatch")
+        restored.extend(data)
+        reads += 1
+        require(part["eof"] == (len(restored) == large["bytes_seen"]),
+                "native diagnostic EOF disagrees with byte count")
+    recovered = [json.loads(line) for line in restored.splitlines()]
+    recovered_warnings = [r["message"] for r in recovered
+                          if r.get("reason") == "compiler-message" and
+                          (r["message"].get("code") or {}).get("code") == "unused_variables"]
+    recovered_errors = [r["message"] for r in recovered
+                        if r.get("reason") == "compiler-message" and
+                        (r["message"].get("code") or {}).get("code") == "E0308"]
+    require(len(recovered_warnings) == warning_count and
+            all(w["level"] == "warning" for w in recovered_warnings) and
+            {span["line_start"] for w in recovered_warnings for span in w["spans"]
+             if span.get("is_primary") and span["file_name"] == path} ==
+            set(range(2, warning_count + 2)),
+            "native warning codes, levels or source spans lost during recovery")
+    require(len(recovered_errors) == 1 and recovered_errors[0]["level"] == "error" and
+            any(s.get("is_primary") and s["file_name"] == path
+                for s in recovered_errors[0]["spans"]) and
+            recovered[-1] == {"reason": "build-finished", "success": False},
+            "large native failure truth lost during recovery")
+    large_evidence = {"exit": large["exit_code"], "stdout_bytes": len(restored),
+                      "preview_bytes": large["bytes_returned"], "wire_bytes": large_wire,
+                      "recovery_windows": reads, "warning_count": len(recovered_warnings),
+                      "error_code": "E0308", "result": "PASS"}
     edit(original + '#[test]\nfn intentional_failure() { assert_eq!(1, 2); }\n')
     bad_test, _, _ = program("cargo", ["test", "-p", "fixture_cli", "--locked", "--offline",
                                            "--target-dir", str(native_target)],
@@ -232,6 +300,85 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
                 for line in tested["output"].splitlines()) and "Doc-tests" in
             (tested.get("stderr") or {}).get("output", ""),
             "native test/doctest outcome not observed")
+    # Demonstrate project-owned affected validation using the already
+    # resolved native graph and actual Git changes. This fixture explicitly
+    # owns every classified source/build input, selected feature/target
+    # configuration, and generated-output ignore. It is not a universal Rust
+    # policy or permission to narrow unknown consumer projects.
+    nodes = graph["resolve"]["nodes"]
+    members = set(graph["workspace_members"])
+    package_by_id = {p["id"]: p for p in graph["packages"]}
+    owner_by_path = {}
+    for member in members:
+        package_dir = Path(package_by_id[member]["manifest_path"]).parent
+        for name in ("cli/src/main.rs", "core/src/lib.rs", "core/native.c",
+                     "derive/src/lib.rs"):
+            if (project / name).is_relative_to(package_dir):
+                owner_by_path[name] = member
+
+    def paths_from_git(args):
+        result, _, _ = program("git", args, cwd=project)
+        data = (base64.b64decode(result["output"]) if result["output_encoding"] == "base64"
+                else result["output"].encode("utf-8"))
+        return {name.decode("utf-8") for name in data.split(b"\0") if name}
+
+    def affected():
+        # HEAD includes the exact lockfile used for metadata. Any change
+        # outside the explicitly proven fixture inputs widens validation.
+        changed = paths_from_git(["diff", "--name-only", "--no-renames", "-z", "HEAD", "--"])
+        changed |= paths_from_git(["ls-files", "--others", "--exclude-standard", "-z"])
+        if not changed.issubset(owner_by_path):
+            return changed, members, "whole_workspace_unclassified_input"
+        selected = {owner_by_path[name] for name in changed}
+        while True:
+            expanded = selected | {n["id"] for n in nodes
+                                   if n["id"] in members and selected.intersection(n["dependencies"])}
+            if expanded == selected:
+                break
+            selected = expanded
+        return changed, selected, "fixture_selected_native_graph"
+
+    def selected_names(selected):
+        return sorted(package_by_id[member]["name"] for member in selected)
+
+    edit(original + "// local CLI-only edit\n")
+    changed, selected, policy = affected()
+    require(changed == {path} and selected_names(selected) == ["fixture_cli"] and
+            policy == "fixture_selected_native_graph", "CLI-only affected evidence incorrect")
+    targeted, _, _ = program(
+        "cargo", ["test", "-p", "fixture_cli", "--locked", "--offline",
+                  "--target-dir", str(native_target)], cwd=project)
+    require("test cli_works ... ok" in targeted["output"], "targeted native test failed")
+    edit(original)
+    native_source = "core/native.c"
+    native_stat, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": native_source})
+
+    def edit_fixture_file(name, version, content):
+        result, _, _ = invoke("workspace_apply_edits", {"workspace": str(project),
+                              "edits": [{"path": name, "file_version": version, "content": content}]})
+        require(json.loads(result["output"])["complete"], "fixture input edit incomplete")
+
+    edit_fixture_file(native_source, native_stat["file_version"], sources[native_source] + "// changed input\n")
+    changed, selected, policy = affected()
+    require(changed == {native_source} and selected_names(selected) == ["fixture_cli", "fixture_core"],
+            "native C input consumer closure incorrect")
+    native_stat, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": native_source})
+    edit_fixture_file(native_source, native_stat["file_version"], sources[native_source])
+    root_manifest, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": "Cargo.toml"})
+    edit_fixture_file("Cargo.toml", root_manifest["file_version"], sources["Cargo.toml"] + "# context change\n")
+    changed, selected, policy = affected()
+    require(changed == {"Cargo.toml"} and selected == members and
+            policy == "whole_workspace_unclassified_input", "unknown graph context failed to widen")
+    root_manifest, _, _ = invoke("workspace_stat", {"workspace": str(project), "path": "Cargo.toml"})
+    edit_fixture_file("Cargo.toml", root_manifest["file_version"], sources["Cargo.toml"])
+    require(not affected()[0], "fixture Git source state not restored")
+    affected_evidence = {"result": "PASS", "cli_edit": ["fixture_cli"],
+                         "native_c_edit": ["fixture_cli", "fixture_core"],
+                         "manifest_edit": "whole_workspace",
+                         "targeted_test_ms": targeted["duration_ms"],
+                         "prior_full_workspace_test_ms": tested["duration_ms"],
+                         "scope": "fixture-known inputs, selected native graph; not a universal planner"}
+
     return {"sample": "authenticated_native_rust_development", "result": "PASS",
             "toolchain_selection": selection["output"].strip(),
             "rustc": compiler["output"].splitlines()[0],
@@ -243,6 +390,8 @@ def exercise(call, workspace, worker_home, installed_rustup, toolchain_dir, work
             "native_error_exit": failed["exit_code"], "native_error_wire_bytes": raw_wire,
             "repaired_check_ms": repaired["duration_ms"],
             "diagnostic_selection": selection_evidence,
+            "large_native_diagnostics": large_evidence,
+            "affected_validation": affected_evidence,
             "alternate_features": "PASS", "warning_severity": "PASS",
             "project_semantics": {"result": "PASS", "worker_uid": worker_uid,
                                   "duration_ms": semantic["duration_ms"],

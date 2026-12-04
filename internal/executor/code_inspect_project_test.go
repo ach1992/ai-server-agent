@@ -36,6 +36,9 @@ func TestProjectCodeRequiresExplicitWorkerAndValidQueries(t *testing.T) {
 		{},
 		{Queries: []ProjectCodeQuery{{Method: "execute_command"}}},
 		{Queries: []ProjectCodeQuery{{Method: "hover", Line: -1}}},
+		{Queries: []ProjectCodeQuery{{Method: "hover", Path: "src/lib.rs"}}},
+		{Queries: []ProjectCodeQuery{{Method: "hover", FileVersion: "v1:fixture"}}},
+		{Queries: []ProjectCodeQuery{{Method: "hover", Path: "../outside.rs", FileVersion: "v1:fixture"}}},
 		{Queries: spec.Queries, AllFeatures: true, Features: []string{"feature"}},
 	} {
 		if err := validateProjectCode(&invalid, req); err == nil {
@@ -49,9 +52,9 @@ func TestProjectCodeRequiresExplicitWorkerAndValidQueries(t *testing.T) {
 			t.Fatalf("missing %s: %s", want, raw)
 		}
 	}
-	passive := rustLSPProfile("/workspace/src/lib.rs", "/analyzer", "/rustc", "/sysroot")
+	passive := rustLSPProfile("/workspace/src/lib.rs", "/analyzer", "/rustc", "/sysroot", "2024")
 	p, _ := json.Marshal(passive.initOptions)
-	if !strings.Contains(string(p), `"buildScripts":{"enable":false}`) || !strings.Contains(string(p), `"procMacro":{"enable":false}`) {
+	if !strings.Contains(string(p), `"edition":"2024"`) || !strings.Contains(string(p), `"buildScripts":{"enable":false}`) || !strings.Contains(string(p), `"procMacro":{"enable":false}`) {
 		t.Fatalf("passive profile widened: %s", p)
 	}
 }
@@ -191,6 +194,37 @@ func TestCodeInspectRealRustProjectBatch(t *testing.T) {
 	if b, err := os.ReadFile(filepath.Join(workspace, "core", "BUILD-SCRIPT-RAN")); err != nil || string(b) != "worker" {
 		t.Fatalf("authorized project build script missing: %v %q", err, b)
 	}
+	// Multi-source reuse: two actual crates and a return to the original
+	// source in one native session. Every selected source is version-pinned.
+	originalQueries := req.ProjectCode.Queries
+	coreVersion := stat("core/src/lib.rs")
+	req.ProjectCode.Queries = []ProjectCodeQuery{
+		{Method: "definition", Character: pos + 1},
+		{Method: "symbols", Path: "core/src/lib.rs", FileVersion: coreVersion},
+		{Method: "hover", Character: pos + 1},
+		{Method: "diagnostics", Path: "core/src/lib.rs", FileVersion: coreVersion},
+		{Method: "symbols"},
+	}
+	multi := call()
+	if multi.SourceVersions["core/src/lib.rs"] != coreVersion || multi.SourceVersions[req.Path] != req.FileVersion ||
+		!strings.Contains(string(multi.Results[1].Result), "answer") ||
+		!strings.Contains(string(multi.Results[2].Result), "u32") ||
+		!strings.Contains(string(multi.Results[3].Result), "items") {
+		t.Fatalf("multi-source semantic results/version mismatch: %+v", multi)
+	}
+	req.ProjectCode.Queries = []ProjectCodeQuery{
+		{Method: "symbols", Path: "core/src/lib.rs", FileVersion: "v1:stale"},
+	}
+	if stale := s.codeProjectInspect(context.Background(), req); stale.OK || stale.ErrorCode != "file_changed" {
+		t.Fatalf("stale secondary source accepted: %+v", stale)
+	}
+	req.ProjectCode.Queries = []ProjectCodeQuery{
+		{Method: "symbols", Path: req.Path, FileVersion: "v1:stale"},
+	}
+	if conflict := s.codeProjectInspect(context.Background(), req); conflict.OK || conflict.ErrorCode != "code_project_source_version_conflict" {
+		t.Fatalf("inconsistent batch versions accepted: %+v", conflict)
+	}
+	req.ProjectCode.Queries = originalQueries
 	req.ProjectCode.NoDefaultFeatures = true
 	report = call()
 	if !strings.Contains(string(report.Results[1].Result), "u64") {

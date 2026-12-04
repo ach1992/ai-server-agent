@@ -301,11 +301,13 @@ func runDirectMCPSemanticAcceptance(t *testing.T, rustup, toolchain string) {
 		args := map[string]any{"workspace": cfg.WorkspaceDir, "path": "cli/src/main.rs", "file_version": stat.FileVersion,
 			"analyzer": rustAnalyzer, "queries": []map[string]any{
 				{"method": "definition", "character": strings.Index(source, "answer") + 1},
+				{"method": "symbols", "path": "core/src/lib.rs", "file_version": target.FileVersion},
 				{"method": "hover", "character": strings.Index(source, "answer") + 1},
 			}}
 		result, fallback := call("code_project_inspect", args)
 		if !result.OK || result.FileVersion != stat.FileVersion || !strings.Contains(result.Output, "core/src/lib.rs") ||
 			!strings.Contains(result.Output, target.FileVersion) || !strings.Contains(result.Output, "u32") ||
+			!strings.Contains(result.Output, `"source_versions":`) ||
 			!strings.Contains(result.Output, `"complete":true`) {
 			t.Fatalf("real native project MCP result: %+v", result)
 		}

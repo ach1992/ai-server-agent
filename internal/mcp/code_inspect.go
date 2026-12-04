@@ -54,7 +54,7 @@ type ProjectCodeInput struct {
 func (s *Server) registerProjectCodeTool() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "code_project_inspect",
-		Description: "Analyze one versioned Rust source in its real Cargo project; batch native LSP queries in one aiworker session. Executes build scripts/proc macros; may write files or use network. Passive code_* never opt into this mode. Inspect partial results; Cargo owns build/test truth.",
+		Description: "Analyze versioned Rust sources in their real Cargo project; batch native LSP queries in one aiworker session. Executes build scripts/proc macros; may write files or use network. Passive code_* never opt into this mode. Inspect partial results; Cargo owns build/test truth.",
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in ProjectCodeInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{

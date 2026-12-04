@@ -42,6 +42,7 @@ type lspWire struct {
 	staticConfiguration     map[string]any // fixed adapter-owned values, never project data
 	initialSyntheticVersion map[string]int // only Rust in-memory diagnostic replay; reject old reports
 	projectMode             bool
+	projectDocumentVersion  int
 	rustStatus              *rustProjectStatus
 	serverInfo              json.RawMessage
 }
@@ -287,6 +288,11 @@ func (w *lspWire) recordDiagnostics(packet lspPacket) error {
 		return nil // Other files are not read authority or caller results.
 	}
 	if payload.Version != nil && *payload.Version != openedVersion {
+		// A project batch may close and reopen a source/target. Delayed
+		// diagnostics from an earlier generation must never satisfy a query.
+		if w.projectMode && *payload.Version < openedVersion {
+			return nil
+		}
 		if original, ok := w.initialSyntheticVersion[payload.URI]; ok && *payload.Version == original {
 			// Rust diagnostic-only sessions open an empty in-memory document
 			// and immediately replace it with the exact worker-read source.
@@ -465,25 +471,52 @@ func (w *lspWire) notify(method string, params any) error {
 	return nil
 }
 
+// Open a source/target overlay with a fresh generation in project batches.
+func (w *lspWire) openInspectionDocument(uri, language, source string) error {
+	version := 1
+	if w.projectMode {
+		w.projectDocumentVersion++
+		version = w.projectDocumentVersion
+	}
+	return w.notify("textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": uri, "languageId": language, "version": version, "text": source},
+	})
+}
+
+func (w *lspWire) closeInspectionDocument(uri string) error {
+	if err := w.notify("textDocument/didClose", map[string]any{"textDocument": map[string]string{"uri": uri}}); err != nil {
+		return err
+	}
+	delete(w.opened, uri)
+	delete(w.published, uri)
+	delete(w.initialSyntheticVersion, uri)
+	return nil
+}
+
 // replaceSyntheticDiagnosticSource updates only the private language server's
 // in-memory document. It NEVER writes the user's workspace. The first open
 // uses a known-empty buffer, then exactly the worker-authorized source bytes
-// are applied as version 2. Some pinned adapters (Rust and PHP) require a
+// are applied as a new version. Some pinned adapters (Rust and PHP) require a
 // didChange notification for useful diagnostics even on the first request.
 func (w *lspWire) replaceSyntheticDiagnosticSource(uri, source string) error {
 	current, ok := w.opened[uri]
-	if !ok || current != 1 || len(source) > codeMaxDocumentBytes || !utf8.ValidString(source) {
+	if !ok || (!w.projectMode && current != 1) || len(source) > codeMaxDocumentBytes || !utf8.ValidString(source) {
 		return errors.New("rust_lsp_invalid_synthetic_change")
 	}
+	next := current + 1
+	if w.projectMode {
+		w.projectDocumentVersion++
+		next = w.projectDocumentVersion
+	}
 	params := map[string]any{
-		"textDocument":   map[string]any{"uri": uri, "version": 2},
+		"textDocument":   map[string]any{"uri": uri, "version": next},
 		"contentChanges": []map[string]string{{"text": source}},
 	}
 	if err := w.send(map[string]any{"jsonrpc": "2.0", "method": "textDocument/didChange", "params": params}); err != nil {
 		return err
 	}
 	w.initialSyntheticVersion[uri] = current
-	w.opened[uri] = 2
+	w.opened[uri] = next
 	delete(w.published, uri)
 	return nil
 }

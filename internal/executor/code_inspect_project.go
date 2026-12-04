@@ -14,10 +14,10 @@ import (
 )
 
 // ProjectCodeSpec selects intentional worker execution for one versioned
-// source and an ordered query batch. The project/native toolchain owns Cargo
-// semantics. No project configuration is executed by the passive code tools.
+// source or an ordered multi-source query batch. The project/native
+// toolchain owns Cargo semantics. No project configuration is executed by the passive code tools.
 type ProjectCodeSpec struct {
-	Queries           []ProjectCodeQuery `json:"queries" jsonschema:"Ordered semantic queries against the same exact source version in one fresh native project session"`
+	Queries           []ProjectCodeQuery `json:"queries" jsonschema:"Ordered semantic queries in one fresh native project session; each may select another exact source version"`
 	Analyzer          string             `json:"analyzer,omitempty" jsonschema:"Optional installed rust-analyzer executable name or path; default ordinary worker PATH selection"`
 	Features          []string           `json:"features,omitempty" jsonschema:"Optional native Cargo feature names; omitted preserves analyzer/project defaults"`
 	AllFeatures       bool               `json:"all_features,omitempty" jsonschema:"Analyze all native Cargo features instead of an explicit feature list"`
@@ -26,9 +26,11 @@ type ProjectCodeSpec struct {
 }
 
 type ProjectCodeQuery struct {
-	Method    string `json:"method" jsonschema:"definition, references, symbols, hover, implementation, signature_help, diagnostics"`
-	Line      int    `json:"line,omitempty" jsonschema:"Zero-based source line"`
-	Character int    `json:"character,omitempty" jsonschema:"Zero-based UTF-16 character index"`
+	Path        string `json:"path,omitempty" jsonschema:"Optional workspace-relative Rust source; requires its exact file_version"`
+	FileVersion string `json:"file_version,omitempty" jsonschema:"Exact version of the optional query source"`
+	Method      string `json:"method" jsonschema:"definition, references, symbols, hover, implementation, signature_help, diagnostics"`
+	Line        int    `json:"line,omitempty" jsonschema:"Zero-based source line"`
+	Character   int    `json:"character,omitempty" jsonschema:"Zero-based UTF-16 character index"`
 }
 
 type projectCodeResult struct {
@@ -51,6 +53,7 @@ type projectCodeReport struct {
 	ServerInfo           json.RawMessage     `json:"server_info,omitempty"`
 	ManifestVersion      string              `json:"manifest_version"`
 	FileVersion          string              `json:"file_version"`
+	SourceVersions       map[string]string   `json:"source_versions"`
 	RequestedQueries     int                 `json:"requested_queries"`
 	Results              []projectCodeResult `json:"results"`
 	Complete             bool                `json:"complete"`
@@ -100,6 +103,15 @@ func validateProjectCode(spec *ProjectCodeSpec, req Request) error {
 		return errors.New("queries required; select explicit features or all features")
 	}
 	for _, q := range spec.Queries {
+		if (q.Path == "") != (q.FileVersion == "") {
+			return errors.New("query path and file_version must be supplied together")
+		}
+		if q.Path != "" {
+			clean, err := safeWorkspaceRelativeFile(q.Path)
+			if err != nil || rustLSPSelectionProfile.languageForPath(clean) == "" {
+				return errors.New("query path must be an ordinary workspace-relative Rust source")
+			}
+		}
 		switch q.Method {
 		case "definition", "references", "symbols", "hover", "implementation", "signature_help", "diagnostics":
 		default:
@@ -157,20 +169,50 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 	started := time.Now()
 	check := Request{Workspace: workspace, Path: path, Action: "workspace_stat",
 		PrincipalID: req.PrincipalID, PrincipalClass: req.PrincipalClass, RequestID: req.RequestID, FileVersion: req.FileVersion}
-	st := s.workerWorkspaceFile(ctx, check)
-	if !st.OK {
-		return st
+	// Preflight all explicitly selected source versions before intentional
+	// native execution. Retain only the first source; re-read others as needed.
+	sourceVersions := map[string]string{path: req.FileVersion}
+	querySources := make([]Request, len(spec.Queries))
+	diagnosticSources := make(map[string]bool)
+	for i, q := range spec.Queries {
+		selected := check
+		if q.Path != "" {
+			selected.Path, selected.FileVersion = filepath.Clean(q.Path), q.FileVersion
+		}
+		if prior, ok := sourceVersions[selected.Path]; ok && prior != selected.FileVersion {
+			return fileError("code_project_source_version_conflict", "conflict", errors.New("one project batch requires a consistent version for each source"))
+		}
+		sourceVersions[selected.Path] = selected.FileVersion
+		querySources[i] = selected
+		if q.Method == "diagnostics" {
+			diagnosticSources[selected.Path] = true
+		}
 	}
-	if st.FileSize == nil || *st.FileSize > codeMaxDocumentBytes {
-		return fileError("code_document_too_large", "resource", errors.New("source exceeds existing complete-document budget"))
-	}
-	check.Action, check.Limit = "workspace_read", codeMaxDocumentBytes
-	source := s.workerWorkspaceFile(ctx, check)
-	if !source.OK {
+	readSource := func(selected Request) Response {
+		selected.Action, selected.Limit = "workspace_read", codeMaxDocumentBytes
+		source := s.workerWorkspaceFile(ctx, selected)
+		if !source.OK {
+			return source
+		}
+		if source.EOF == nil || !*source.EOF {
+			return fileError("code_document_too_large", "resource", errors.New("source exceeds existing complete-document budget"))
+		}
+		if source.FileVersion != selected.FileVersion || source.OutputEncoding != "utf-8" {
+			return fileError("code_source_unstable", "conflict", errors.New("binary or changed source"))
+		}
 		return source
 	}
-	if source.FileVersion != req.FileVersion || source.EOF == nil || !*source.EOF || source.OutputEncoding != "utf-8" {
-		return fileError("code_source_unstable", "conflict", errors.New("incomplete, binary or changed source"))
+	firstSource := Response{}
+	for name, version := range sourceVersions {
+		selected := check
+		selected.Path, selected.FileVersion = name, version
+		source := readSource(selected)
+		if !source.OK {
+			return source
+		}
+		if name == querySources[0].Path {
+			firstSource = source
+		}
 	}
 	manifestReq := check
 	manifestReq.Action, manifestReq.Path, manifestReq.FileVersion, manifestReq.Limit = "workspace_stat", "Cargo.toml", "", 0
@@ -242,36 +284,57 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 	if err := wire.notify("initialized", map[string]any{}); err != nil {
 		return codeInspectionFailure(err)
 	}
-	uri := fileURI(filepath.Join(workspace, path))
-	openedContent := source.Output
-	for _, q := range spec.Queries {
-		if q.Method == "diagnostics" {
+	currentURI := ""
+	openSource := func(selected Request) Response {
+		uri := fileURI(filepath.Join(workspace, selected.Path))
+		if currentURI == uri {
+			return Response{OK: true}
+		}
+		if currentURI != "" {
+			if err := wire.closeInspectionDocument(currentURI); err != nil {
+				return codeInspectionFailure(err)
+			}
+		}
+		source := firstSource
+		if currentURI == "" && selected.Path == querySources[0].Path {
+			firstSource = Response{}
+		} else {
+			source = readSource(selected)
+		}
+		if !source.OK {
+			return source
+		}
+		openedContent := source.Output
+		if diagnosticSources[selected.Path] {
 			openedContent = "\n"
-			break
 		}
-	}
-	if err := wire.notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
-		"uri": uri, "languageId": "rust", "version": 1, "text": openedContent}}); err != nil {
-		return codeInspectionFailure(err)
-	}
-	if err := wire.waitRustProjectReady(ctx); err != nil {
-		r := fileError("rust_project_graph_unverified", "runtime", err)
-		r.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
-		return r
-	}
-	if openedContent != source.Output {
-		// Use the existing version-correlated diagnostic replay, but only
-		// after the real project graph is ready. Early loading diagnostics
-		// cannot be returned as current project diagnostics.
-		if _, err := wire.call(ctx, "textDocument/documentSymbol", map[string]any{"textDocument": map[string]string{"uri": uri}}); err != nil {
-			return codeInspectionFailure(err)
-		}
-		if err := wire.replaceSyntheticDiagnosticSource(uri, source.Output); err != nil {
+		if err := wire.openInspectionDocument(uri, "rust", openedContent); err != nil {
 			return codeInspectionFailure(err)
 		}
 		if err := wire.waitRustProjectReady(ctx); err != nil {
-			return codeInspectionFailure(err)
+			r := fileError("rust_project_graph_unverified", "runtime", err)
+			r.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+			return r
 		}
+		if diagnosticSources[selected.Path] {
+			if _, err := wire.call(ctx, "textDocument/documentSymbol", map[string]any{"textDocument": map[string]string{"uri": uri}}); err != nil {
+				return codeInspectionFailure(err)
+			}
+			if err := wire.replaceSyntheticDiagnosticSource(uri, source.Output); err != nil {
+				return codeInspectionFailure(err)
+			}
+			if err := wire.waitRustProjectReady(ctx); err != nil {
+				return codeInspectionFailure(err)
+			}
+		}
+		currentURI = uri
+		return Response{OK: true}
+	}
+	// The initial source is the first actual query (legacy callers select the
+	// top-level path). Keep only the current source and transient target
+	// overlays open, rather than accumulating complete source text in memory.
+	if result := openSource(querySources[0]); !result.OK {
+		return result
 	}
 	// Cargo may create/update its lock during authorized initialization.
 	// Pin the observed post-initialization version, not a false preflight
@@ -280,13 +343,16 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 	lockReq.Path = "Cargo.lock"
 	rootInputs["Cargo.lock"] = s.workerWorkspaceFile(ctx, lockReq)
 	report := projectCodeReport{Mode: "project_execution", GraphStatus: "native_ready",
-		ContextConsistency: "source_and_returned_targets_version_checked; external project graph is not an atomic snapshot",
+		ContextConsistency: "selected_sources_and_returned_targets_version_checked; external project graph is not an atomic snapshot",
 		Analyzer:           binary, ServerInfo: wire.serverInfo, ManifestVersion: manifest.FileVersion,
-		FileVersion: req.FileVersion, RequestedQueries: len(spec.Queries),
+		FileVersion: req.FileVersion, SourceVersions: sourceVersions, RequestedQueries: len(spec.Queries),
 		Results: make([]projectCodeResult, 0), InitializationMS: time.Since(started).Milliseconds(),
 		RequestedCargo:    map[string]any{"features": spec.Features, "all_features": spec.AllFeatures, "no_default_features": spec.NoDefaultFeatures, "target": spec.Target},
 		RootInputVersions: map[string]string{}, DiagnosticsScope: "native_lsp_only; not a Cargo check or test result"}
-	observed := map[string]string{path: req.FileVersion}
+	observed := make(map[string]string, len(sourceVersions))
+	for name, version := range sourceVersions {
+		observed[name] = version
+	}
 	for name, state := range rootInputs {
 		if state.OK && state.FileVersion != "" {
 			report.RootInputVersions[name] = state.FileVersion
@@ -307,16 +373,25 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 	protocolUncertain := false
 	// Each new batch owns a fresh native session; source and reported target
 	// snapshots are verified again before returning.
-	for _, q := range spec.Queries {
+	for i, q := range spec.Queries {
 		t := time.Now()
 		item := projectCodeResult{Query: q}
+		if q.Path != "" {
+			item.Query.Path = querySources[i].Path
+		}
 		if !caps.supports(q.Method) {
 			item.ErrorCode, item.Error = "code_capability_unsupported", "native adapter does not advertise this method"
 		} else {
 			// Push diagnostics in an executing project can be incomplete
 			// (especially compiler diagnostics with checkOnSave disabled).
 			// Return native LSP diagnostics only; Cargo remains build truth.
-			data, err := s.queryInspection(ctx, req, profile, wire, caps, workspace, uri, q.Method, q.Line, q.Character, observed)
+			selected := querySources[i]
+			if result := openSource(selected); !result.OK {
+				return result
+			}
+			queryReq := req
+			queryReq.Path, queryReq.FileVersion = selected.Path, selected.FileVersion
+			data, err := s.queryInspection(ctx, queryReq, profile, wire, caps, workspace, currentURI, q.Method, q.Line, q.Character, observed)
 			if err != nil {
 				r := codeInspectionFailure(err)
 				item.ErrorCode, item.Error = r.ErrorCode, r.Error
@@ -345,14 +420,12 @@ func (s *Server) codeProjectInspect(parent context.Context, req Request) (resp R
 		// Release target overlays between queries. The source remains open;
 		// observed target versions survive for batch-end conflict detection.
 		for targetURI := range wire.opened {
-			if targetURI == uri {
+			if targetURI == currentURI {
 				continue
 			}
-			if err := wire.notify("textDocument/didClose", map[string]any{"textDocument": map[string]string{"uri": targetURI}}); err != nil {
+			if err := wire.closeInspectionDocument(targetURI); err != nil {
 				return codeInspectionFailure(err)
 			}
-			delete(wire.opened, targetURI)
-			delete(wire.published, targetURI)
 		}
 	}
 	if ctx.Err() != nil {

@@ -736,13 +736,29 @@ AGENT_RUST_PROJECT_PROOF_TOOLCHAIN=/absolute/worker/toolchain/directory \
 go test ./internal/executor ./internal/mcp -run 'TestCodeInspectRealRustProjectBatch|TestDirectMCPRustProjectAcceptance' -count=1 -v
 ```
 
+The isolated authenticated native Rust fixture also exercises a real Cargo
+failure with 1,800 warnings and a compiler error above the inline output
+budget. It checks the native exit/build-finished truth and reconstructs every
+original JSONL diagnostic via the existing byte-offset output reader, rather
+than trusting a truncated preview. The fixture-owned affected-validation
+example derives reverse dependencies from actual selected Cargo metadata and
+Git changes, checks a CLI-only test, native C input consumer closure, and
+whole-workspace escalation for an unclassified manifest change. It does not
+claim a universal Rust change classifier or cover arbitrary build-script
+inputs, target/feature matrices or external dependencies. Each consumer must
+prove those inputs or widen validation.
+
 The project fixture covers cross-crate navigation, selected feature types,
 trait implementation, generated source, proc macros, native diagnostics,
-source/target version conflicts, cancellation, session cleanup and actual
+multi-source switch/reopen with monotonic document generations, stale secondary
+source and target version conflicts, cancellation, session cleanup and actual
 authenticated MCP transport. Require the named PASS results, not SKIP;
 this is not proof of installed Stable behavior. The existing real passive
-Rust test independently verifies that project build scripts and wrapper
-configuration do not execute implicitly.
+Rust test independently verifies source-only Edition 2024, declaration
+version invalidation, and that project build scripts and wrapper configuration
+do not execute implicitly. Static declaration tests cover Cargo's omitted
+edition default, member overrides, inheritance, future declarations and honest
+fallback for unresolved/invalid/out-of-scope manifests.
 
 For cross-worktree cache evaluation, add `--worktree-cache-only` to the native
 baseline command. It creates two disposable Git worktrees, compares independent
