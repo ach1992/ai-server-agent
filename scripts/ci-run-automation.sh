@@ -44,11 +44,12 @@ if [ "${selected[install_docs_checks]}" = true ]; then python3 -B tests/install_
 if [ "${selected[manual_fixture_checks]}" = true ]; then
   bash -n tests/browser_cli_acceptance.sh
   python3 -B - <<'PYTHON'
-import ast
 from pathlib import Path
 for name in ("scripts/optional-adapter-smoke.py", "tests/integrated_data_path.py",
              "tests/rust_native_acceptance.py", "tests/rust_native_baseline.py"):
-    ast.parse(Path(name).read_text(), filename=name)
+    # Compile in memory, including scope checks absent from AST-only parsing.
+    # Do not execute the fixture or write bytecode.
+    compile(Path(name).read_bytes(), name, "exec")
 PYTHON
 fi
 if [ "${selected[workflow_checks]}" = true ]; then

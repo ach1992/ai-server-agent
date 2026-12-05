@@ -61,15 +61,21 @@ The native AST analysis has no module-resolution or product-build cost;
 unavailable/incomplete analysis retains the affected package's hosted proofs.
 The inventory regression checks actual workflow/Browser proof names and gate
 registration, including the structured program, Local MCP and Cargo root
-proof group; an unfamiliar test selector cannot silently escape the inventory.
-The graph reader batches exact tree blobs through Git and falls back
-conservatively on invalid or incomplete evidence. Explicitly authorized
+proof group. The inventory checks literal and grouped Go test selectors
+(including whitespace and equals forms) in hosted workflows and the Browser
+runner. Unknown selectors fail the lightweight contract rather than being
+silently omitted. The installed Local MCP acceptance directly launches a
+compiled Executor test binary; its TestMain entrypoint and transitive test
+helpers also select installed runtime acceptance. The graph reader batches
+exact tree blobs through Git and falls back conservatively on invalid or
+incomplete evidence. Explicitly authorized
 host-only/manual proofs remain separate.
 Both hosted and local lightweight checks consume the same emitted plan;
 an unhandled check flag is an error. Manual Python and shell fixture edits
 receive syntax checks in that same lightweight consumer, including both
-Rust native fixtures. They do not allocate a product build or a separate
-core acceptance runner. The optional resource JSON manifests retain
+Rust native fixtures. Python is compiled in memory (not executed); scope-level
+compilation errors fail without bytecode files. These checks do not allocate
+a product build or a separate core acceptance runner. The optional resource JSON manifests retain
 their affected-package validation. The worker Local MCP client uses
 affected Go packages, the real root worker-identity proof and installed
 Local MCP runtime acceptance. Changes confined to public Local MCP

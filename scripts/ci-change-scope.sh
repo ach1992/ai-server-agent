@@ -169,7 +169,7 @@ select_test_fixtures(){
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       case "$line" in
-        browser_flow_changed=true|terminal_changed=true|transfer_changed=true|lsp_changed=true|sql_changed=true|shell_dap_changed=true|installed_lifecycle_changed=true|root_execution_changed=true|root_workspace_changed=true|root_probe_changed=true)
+        browser_flow_changed=true|terminal_changed=true|transfer_changed=true|lsp_changed=true|sql_changed=true|shell_dap_changed=true|installed_lifecycle_changed=true|installed_runtime_changed=true|root_execution_changed=true|root_workspace_changed=true|root_probe_changed=true)
           printf -v "${line%=*}" true ;;
         *) echo 'invalid Go fixture scope output' >&2; return 1 ;;
       esac
@@ -184,8 +184,8 @@ select_test_fixtures(){
       internal/executor/*)
         browser_flow_changed=true; terminal_changed=true; transfer_changed=true
         lsp_changed=true; sql_changed=true; shell_dap_changed=true
-        installed_lifecycle_changed=true; root_execution_changed=true
-        root_workspace_changed=true; root_probe_changed=true ;;
+        installed_lifecycle_changed=true; installed_runtime_changed=true
+        root_execution_changed=true; root_workspace_changed=true; root_probe_changed=true ;;
     esac
   done
 }

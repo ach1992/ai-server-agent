@@ -23,9 +23,9 @@ import (
 	"strings"
 )
 
-// These are the named hosted proof entrypoints, not all optional/manual
-// acceptance tests. The routing regression checks this inventory against
-// the actual workflow and Browser runner selections.
+// These are hosted proof entrypoints, not all optional/manual acceptance
+// tests. The inventory checks named Go selectors and the directly launched
+// installed test binary against their actual consumers.
 type suite struct {
 	dir, gates, names string
 }
@@ -43,6 +43,10 @@ var suites = []suite{
 	{"internal/executor", "root_execution_changed", "TestRootCommandIgnoresWorkerStartupFiles TestStructuredProgramArgvJSONAndStderr TestStructuredProgramBinaryAndValidation TestStructuredProgramSignal TestStructuredProgramObservedExitOnCleanupFailure TestStructuredRootProgramIdentity TestStructuredRootProgramCredentialRedaction TestLocalMCPWorkerIdentity TestWorkerCargoPathThroughExecutor"},
 	{"internal/executor", "root_workspace_changed", "TestWorkerWorkspaceRootDelegation"},
 	{"internal/executor", "root_probe_changed", "TestEnvironmentToolVersionGoRootDelegatesTelemetryFreeProbe"},
+	// Installed acceptance launches the compiled test executable with
+	// local-mcp-fixture, not -run. TestMain and its reachable test helpers
+	// are inputs to this independent proof as well as ordinary Go tests.
+	{"internal/executor", "installed_runtime_changed", "TestMain"},
 }
 
 type declaration struct {
@@ -93,12 +97,18 @@ func sources(ref, dir string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(list) == 0 {
+		return out, nil
+	}
+	if list[len(list)-1] != 0 {
+		return nil, fmt.Errorf("incomplete tree framing in %s", ref)
+	}
 	type entry struct{ path, oid string }
 	var entries []entry
 	var input strings.Builder
-	for _, line := range strings.Split(string(list), "\x00") {
+	for _, line := range strings.Split(string(list[:len(list)-1]), "\x00") {
 		if line == "" {
-			continue
+			return nil, fmt.Errorf("empty tree entry in %s", ref)
 		}
 		meta, p, ok := strings.Cut(line, "\t")
 		if !ok {

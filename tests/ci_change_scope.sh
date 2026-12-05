@@ -72,6 +72,11 @@ for path in tests/integrated_data_path.py tests/rust_native_acceptance.py tests/
   check 'manual_fixture_checks=true runtime_changed=false core_changed=false go_changed=false shell_changed=false root_trust_security_changed=false' "$path"
 done
 check 'go_targets=test:internal/executor root_execution_changed=true root_trust_security_changed=true core_changed=false' internal/executor/program_test.go
+# The external installed consumer launches the Executor test executable
+# through TestMain, including its Local MCP fixture and reachable helpers.
+for path in internal/executor/local_mcp_test.go internal/executor/dap_php_http_root_acceptance_test.go; do
+  check 'go_targets=test:internal/executor installed_runtime_changed=true installed_acceptance=true root_execution_changed=true root_trust_security_changed=true core_changed=true root_install_changed=false credential_changed=false platform_changed=false stable_provenance_changed=false' "$path"
+done
 for path in internal/localmcp/client.go internal/executor/local_mcp.go; do
   check "go_targets=source:${path%/*} binary_changed=true installed_runtime_changed=true root_execution_changed=true root_trust_security_changed=true browser_flow_changed=false lsp_changed=false sql_changed=false terminal_changed=false transfer_changed=false installed_lifecycle_changed=false credential_changed=false root_install_changed=false platform_changed=false" "$path"
 done
@@ -85,7 +90,7 @@ done
 
 # Scope independence: each bounded fixture selects its own evidence.
 check 'go_targets=test:internal/browser browser_flow_changed=false core_changed=false' internal/browser/browser_test.go
-check 'go_targets=test:internal/executor browser_flow_changed=false terminal_changed=false lsp_changed=false sql_changed=false core_changed=false' internal/executor/capacity_regression_test.go
+check 'go_targets=test:internal/executor installed_runtime_changed=false installed_acceptance=false browser_flow_changed=false terminal_changed=false lsp_changed=false sql_changed=false core_changed=false' internal/executor/capacity_regression_test.go
 check 'go_targets=test:internal/mcp lsp_changed=true sql_changed=true browser_flow_changed=false core_changed=false' internal/mcp/server_test.go
 check 'go_targets=test:internal/browser browser_flow_changed=true' internal/browser/session_runner_test.go
 check 'root_workspace_changed=true root_install_changed=false root_runtime_changed=false installed_acceptance=false' internal/executor/workspace_root_acceptance_test.go
@@ -291,6 +296,7 @@ git -C "$graph_repo" commit -qm complete-graph
 graph_base="$(git -C "$graph_repo" rev-parse HEAD)"
 sed -i 's/_ = 1/_ = 2/' "$graph_repo/internal/browser/ordinary_test.go"
 git -C "$graph_repo" commit -qam ordinary-test
+ordinary_head="$(git -C "$graph_repo" rev-parse HEAD)"
 graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$graph_base" HEAD)"
 grep -qx 'go_changed=true' <<< "$graph_output"
 grep -qx 'browser_flow_changed=false' <<< "$graph_output"
@@ -305,6 +311,113 @@ sed -i 's/leaf()/_ = 2/' "$graph_repo/internal/browser/method_test.go"
 git -C "$graph_repo" commit -qam removed-leaf
 graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$leaf_head" HEAD)"
 grep -qx 'browser_flow_changed=true' <<< "$graph_output"
+
+# Exercise the actual batched reader's failure paths through the classifier.
+# Only this disposable repository's Git subprocess is mocked; all other
+# commands delegate to the installed Git. An ordinary change with valid
+# framing is narrow (above); every malformed response must retain the
+# affected Browser proof without selecting unrelated Root/installation.
+frame_bin="$range_tmp/frame-bin"
+mkdir "$frame_bin"
+real_git="$(command -v git)"
+cat > "$frame_bin/git" <<'PYTHON'
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+git = os.environ["REAL_GIT"]
+args = sys.argv[1:]
+mode = os.environ["FRAME_FAULT"]
+tree = args[:3] == ["ls-tree", "-r", "-z"]
+batch = args == ["cat-file", "--batch"]
+if (mode.startswith("tree-") and tree) or (not mode.startswith("tree-") and batch):
+    data = subprocess.check_output([git, *args], input=sys.stdin.buffer.read() if batch else None)
+    assert data
+    if tree:
+        assert data.endswith(b"\x00")
+        data = data[:-1] if mode == "tree-nul" else b"\x00" + data
+    else:
+        header, payload = data.split(b"\n", 1)
+        oid, kind, length = header.split()
+        size = int(length)
+        assert payload[size:size+1] == b"\n"
+        if mode == "identity":
+            oid = (b"1" if oid[:1] == b"0" else b"0") + oid[1:]
+            data = b" ".join((oid, kind, length)) + b"\n" + payload
+        elif mode == "truncated":
+            # Keep the declared size valid relative to the complete
+            # response length but leave the actual payload incomplete.
+            data = header + b"\n" + payload[:max(0, size-1)]
+        elif mode == "separator":
+            data = header + b"\n" + payload[:size] + b"x" + payload[size+1:]
+        elif mode == "trailing":
+            data += b"x"
+        else:
+            raise AssertionError(mode)
+    with open(os.environ["FRAME_WITNESS"], "a") as witness:
+        witness.write(mode + "\n")
+    sys.stdout.buffer.write(data)
+else:
+    os.execv(git, [git, *args])
+PYTHON
+chmod +x "$frame_bin/git"
+for fault in tree-nul tree-empty identity truncated separator trailing; do
+  witness="$range_tmp/frame-$fault"
+  graph_output="$(cd "$graph_repo" && PATH="$frame_bin:$PATH" REAL_GIT="$real_git" FRAME_FAULT="$fault" FRAME_WITNESS="$witness" bash "$SCOPE" --range "$graph_base" "$ordinary_head")"
+  grep -qx "$fault" "$witness"
+  grep -qx 'go_targets=test:internal/browser' <<< "$graph_output"
+  grep -qx 'browser_flow_changed=true' <<< "$graph_output"
+  grep -qx 'root_trust_security_changed=false' <<< "$graph_output"
+  grep -qx 'installed_runtime_changed=false' <<< "$graph_output"
+done
+echo 'Batched Git proof framing: 6 malformed-response fallbacks PASS'
+
+# The external TestMain fixture root must follow transitive helpers on
+# either side of a committed range, without selecting an ordinary test.
+mkdir -p "$graph_repo/internal/executor"
+{
+  printf 'package executor\n'
+  GO111MODULE=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off go run "$ROOT/scripts/ci-go-test-scope.go" --inventory |
+    awk '$1=="internal/executor" && $2!="TestMain" { print $2 }' | sort -u |
+    awk '{ printf "func %s() {}\n", $1 }'
+} > "$graph_repo/internal/executor/hosted_test.go"
+printf 'package executor\nfunc TestMain() { runLocalMCPFixture() }\n' > "$graph_repo/internal/executor/entry_test.go"
+printf 'package executor\nfunc runLocalMCPFixture() { helper() }\n' > "$graph_repo/internal/executor/fixture_test.go"
+printf 'package executor\nfunc helper() { _ = 1 }\n' > "$graph_repo/internal/executor/helper_test.go"
+printf 'package executor\nfunc TestOrdinary() { _ = 1 }\n' > "$graph_repo/internal/executor/ordinary_test.go"
+git -C "$graph_repo" add internal/executor
+git -C "$graph_repo" commit -qm installed-executable-graph
+installed_base="$(git -C "$graph_repo" rev-parse HEAD)"
+sed -i 's/_ = 1/_ = 2/' "$graph_repo/internal/executor/ordinary_test.go"
+git -C "$graph_repo" commit -qam unrelated-executor-test
+graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$installed_base" HEAD)"
+grep -qx 'installed_runtime_changed=false' <<< "$graph_output"
+grep -qx 'root_execution_changed=false' <<< "$graph_output"
+sed -i 's/_ = 1/_ = 2/' "$graph_repo/internal/executor/helper_test.go"
+git -C "$graph_repo" commit -qam installed-helper
+graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$installed_base" HEAD)"
+grep -qx 'installed_runtime_changed=true' <<< "$graph_output"
+grep -qx 'root_execution_changed=true' <<< "$graph_output"
+grep -qx 'go_targets=test:internal/executor' <<< "$graph_output"
+grep -qx 'root_install_changed=false' <<< "$graph_output"
+grep -qx 'credential_changed=false' <<< "$graph_output"
+grep -qx 'platform_changed=false' <<< "$graph_output"
+installed_helper_head="$(git -C "$graph_repo" rev-parse HEAD)"
+git -C "$graph_repo" rm -q internal/executor/helper_test.go
+sed -i 's/helper()/_ = 2/' "$graph_repo/internal/executor/fixture_test.go"
+git -C "$graph_repo" commit -qam installed-removed-helper
+graph_output="$(cd "$graph_repo" && bash "$SCOPE" --range "$installed_helper_head" HEAD)"
+grep -qx 'installed_runtime_changed=true' <<< "$graph_output"
+grep -qx 'root_execution_changed=true' <<< "$graph_output"
+# A missing native proof tool cannot omit the installed external consumer.
+mkdir "$range_tmp/no-go"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$range_tmp/no-go/go"
+chmod +x "$range_tmp/no-go/go"
+graph_output="$(cd "$graph_repo" && PATH="$range_tmp/no-go:$PATH" bash "$SCOPE" --files internal/executor/ordinary_test.go)"
+grep -qx 'installed_runtime_changed=true' <<< "$graph_output"
+grep -qx 'root_execution_changed=true' <<< "$graph_output"
+echo 'Installed executable entrypoint dependency: transitive, removed and fallback cases PASS'
 
 # The local validator must not report no runtime checks if uncommitted
 # work exists. A tiny isolated operator fixture proves actual execution.
@@ -370,7 +483,7 @@ fi
 grep -Fq 'tests/untracked-broken.sh:' <<< "$broken"
 grep -Fq 'syntax error' <<< "$broken"
 rm "$local_repo/tests/untracked-broken.sh"
-# Every real manual fixture is parsed by the common consumer; changing only
+# Every real manual fixture is syntax-checked by the common consumer; changing only
 # a fixture must not require a product build or a hosted behavioral suite.
 for fixture in tests/browser_cli_acceptance.sh scripts/optional-adapter-smoke.py tests/integrated_data_path.py tests/rust_native_acceptance.py tests/rust_native_baseline.py; do
   cp "$ROOT/$fixture" "$local_repo/$fixture"
@@ -384,12 +497,22 @@ fi
 grep -Fq 'tests/rust_native_acceptance.py' <<< "$broken"
 grep -Fq 'SyntaxError' <<< "$broken"
 cp "$ROOT/tests/rust_native_acceptance.py" "$local_repo/tests/rust_native_acceptance.py"
+# ast.parse accepts this, but Python compilation must reject it.
+printf '\nreturn\n' >> "$local_repo/tests/rust_native_acceptance.py"
+if broken="$(cd "$local_repo" && printf '%s\n' "$manual_plan" | bash scripts/ci-run-automation.sh 2>&1)"; then
+  echo 'Manual Rust compilation-level syntax error was silently ignored' >&2; exit 1
+fi
+grep -Fq 'tests/rust_native_acceptance.py' <<< "$broken"
+grep -Fq "'return' outside function" <<< "$broken"
+cp "$ROOT/tests/rust_native_acceptance.py" "$local_repo/tests/rust_native_acceptance.py"
+test -z "$(find "$local_repo" -type f -name '*.pyc' -print)"
 printf 'if then\n' >> "$local_repo/tests/browser_cli_acceptance.sh"
 if broken="$(cd "$local_repo" && printf '%s\n' "$manual_plan" | bash scripts/ci-run-automation.sh 2>&1)"; then
   echo 'Manual shell syntax error was silently ignored' >&2; exit 1
 fi
 grep -Fq 'tests/browser_cli_acceptance.sh' <<< "$broken"
 grep -Fq 'syntax error' <<< "$broken"
+echo 'Manual fixture validation: valid, parser-level, compilation-level and shell syntax cases PASS'
 
 # The common lightweight consumer rejects newly emitted unhandled checks.
 if { bash "$SCOPE" --files AGENTS.md; echo 'unknown_future_checks=false'; } |
