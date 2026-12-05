@@ -556,6 +556,9 @@ jobs:
       - name: Operator interactive menu navigation
         if: needs.change-scope.outputs.operator_menu_changed == 'true'
         run: bash tests/operator_menu.sh
+      - name: Managed OpenAI Tunnel lifecycle fixture
+        if: needs.change-scope.outputs.operator_menu_changed == 'true'
+        run: sudo bash tests/openai_tunnel.sh
       - name: Operator presentation and terminal width
         if: needs.change-scope.outputs.operator_presentation_changed == 'true'
         run: bash tests/operator_presentation.sh
@@ -735,6 +738,7 @@ jobs:
             grep -qF "  ai-server-agent_${version}_linux_${arch}.tar.gz" dist/SHA256SUMS
             tar -tzf "$archive" | grep -qF "$root/ai-server-agent"
             tar -tzf "$archive" | grep -qF "$root/manage.sh"
+            tar -tzf "$archive" | grep -qF "$root/tunnel.sh"
             tar -tzf "$archive" | grep -qF "$root/update.sh"
             tar -tzf "$archive" | grep -qF "$root/uninstall.sh"
             tar -tzf "$archive" | grep -qF "$root/ensure-lifecycle-lock.sh"

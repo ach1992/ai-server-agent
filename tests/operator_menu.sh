@@ -51,6 +51,7 @@ runtime_apply(){
   fi
   echo 'RUNTIME_CHANGED_UNEXPECTEDLY'; exit 1
 }
+configure_openai_tunnel(){ echo 'TUNNEL_CHANGED_UNEXPECTEDLY'; exit 1; }
 configure_cloudflare(){
   if [ "${ASA_SIMULATE_FAILED_CLOUDFLARE:-0}" = 1 ]; then
     echo 'BEGIN_CLOUDFLARE_FAILED_SETUP'
@@ -139,6 +140,8 @@ first_screen_lines="$(awk '/^AI Server Agent/ {seen=1} seen {count++} /^Choose:/
 grep -Fq '0123456789ab' "$TMP/menu.out"
 grep -Fq 'QA Console (validation)' "$TMP/menu.out"
 grep -Fq 'Local/private' "$TMP/menu.out"
+grep -Eq '[[:space:]]1\) OpenAI Secure MCP Tunnel' "$TMP/menu.out"
+! grep -iE 'OpenAI Secure MCP Tunnel.*recommended' "$TMP/menu.out"
 grep -Fq 'Unknown option' "$TMP/menu.out"
 grep -Fq 'BEFORE_SIMULATED_FAILURE' "$TMP/menu.out"
 grep -Fq 'Action failed (exit 1)' "$TMP/menu.out"
@@ -166,9 +169,9 @@ fi
 # A failed connection attempt must remain in the child menu so an operator
 # can choose a different method without losing the recovery context.
 cat > "$TMP/connection-retry.in" <<'INPUT'
-1
-
 2
+
+3
 
 INPUT
 ASA_MANAGE_SOURCE="$ROOT/manage.sh" script -q -e -c "bash '$TMP/console.sh' connection-retry" /dev/null < "$TMP/connection-retry.in" > "$TMP/connection-retry.out"
@@ -192,7 +195,7 @@ grep -Fq 'FIRST_RUN_EXIT_CODE=20' "$TMP/first.out"
 ! grep -Fq 'CLOUDFLARE_CHANGED_UNEXPECTEDLY' "$TMP/first.out"
 
 cat > "$TMP/first-failed.in" <<'INPUT'
-1
+2
 
 0
 INPUT
@@ -204,7 +207,7 @@ grep -Fq 'FIRST_RUN_EXIT_CODE=20' "$TMP/first-failed.out"
 ! grep -Fq 'AFTER_CLOUDFLARE_FAILURE' "$TMP/first-failed.out"
 
 cat > "$TMP/first-success.in" <<'INPUT'
-2
+3
 INPUT
 ASA_MANAGE_SOURCE="$ROOT/manage.sh" script -q -e -c "bash '$TMP/console.sh' first-run-success" /dev/null < "$TMP/first-success.in" > "$TMP/first-success.out"
 grep -Fq 'SIMULATED_LOCAL_CONFIG_SUCCESS' "$TMP/first-success.out"
@@ -215,7 +218,7 @@ grep -Fq 'FIRST_RUN_EXIT_CODE=0' "$TMP/first-success.out"
 # without exiting the enclosing main menu.
 cat > "$TMP/precommit.in" <<'INPUT'
 3
-2
+3
 b
 
 0
@@ -271,9 +274,9 @@ grep -Fq 'MENU_EXITED_CLEANLY' "$TMP/sigint-write.out"
 # Initial setup handoff is one-use even if Cloudflare fails. A later retry
 # must use a new hidden prompt, never the inherited FD3 or its env marker.
 cat > "$TMP/retry-fd3.in" <<'INPUT'
-1
-
 2
+
+3
 INPUT
 ASA_REQUIRE_USED_FD3_CLOSED=1 AI_SERVER_AGENT_MCP_AUTH_FD=3 ASA_MANAGE_SOURCE="$ROOT/manage.sh" script -q -e -c "bash '$TMP/console.sh' first-run-retry-fd3" /dev/null < "$TMP/retry-fd3.in" 3<<<'one-use-placeholder' > "$TMP/retry-fd3.out"
 grep -Fq 'BEGIN_CLOUDFLARE_FAILED_SETUP' "$TMP/retry-fd3.out"

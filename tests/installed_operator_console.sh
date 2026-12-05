@@ -43,7 +43,7 @@ cat > "$tmp/navigation.in" <<'INPUT'
 3
 88
 
-2
+3
 b
 
 0
@@ -58,7 +58,7 @@ NO_COLOR=1 TERM=dumb COLUMNS=50 LINES=24 timeout 55 script -qefc \
   /dev/null < "$tmp/navigation.in" > "$tmp/navigation.out" ||
   fail 'Installed nested menu did not exit successfully'
 grep -Fq 'Management console' "$tmp/navigation.out" || fail 'Installed menu header missing'
-grep -Fq 'Choose 1, 2, 3 or 0.' "$tmp/navigation.out" || fail 'Invalid-choice retry missing'
+grep -Fq 'Choose 1, 2, 3, 4 or 0.' "$tmp/navigation.out" || fail 'Invalid-choice retry missing'
 grep -Fq 'Cancelled at input prompt; no operation committed.' "$tmp/navigation.out" ||
   fail 'Real connection input b did not cancel before commit'
 grep -Fq 'Connection setup was not verified' "$tmp/navigation.out" || fail 'Connection recovery guidance missing'

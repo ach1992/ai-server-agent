@@ -9,7 +9,7 @@ mkdir -p "$repo/scripts" "$repo/internal/mcp" "$fixture/bin"
 cp "$ROOT/scripts/build-release.sh" "$repo/scripts/"
 printf 'amd64\n' > "$repo/scripts/release-arches.txt"
 printf 'package mcp\nconst version = "0.0.1-dev"\n' > "$repo/internal/mcp/server.go"
-for name in README.md LICENSE manage.sh update.sh uninstall.sh ensure-lifecycle-lock.sh; do
+for name in README.md LICENSE manage.sh tunnel.sh update.sh uninstall.sh ensure-lifecycle-lock.sh; do
   printf 'committed %s\n' "$name" > "$repo/$name"
 done
 printf '#!/usr/bin/env bash\necho committed-installer\n' > "$repo/install.sh"

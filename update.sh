@@ -85,7 +85,13 @@ load_install_state(){
 load_install_state "$INSTALL_STATE"
 CHANNEL="${AI_SERVER_AGENT_UPDATE_CHANNEL:-${CHANNEL:-source}}"
 case "$CHANNEL" in stable|source) ;; *) cli_error "Invalid update channel: $CHANNEL"; exit 1 ;; esac
-if [ "$PLAN_ONLY" -eq 0 ]; then acquire_lifecycle_lock; fi
+if [ "$PLAN_ONLY" -eq 0 ]; then
+  acquire_lifecycle_lock
+  if [ -e /etc/ai-server-agent/control/openai-tunnel-transaction ] || [ -L /etc/ai-server-agent/control/openai-tunnel-transaction ]; then
+    cli_error "Resolve the protected Tunnel transaction with Repair before updating."
+    exit 1
+  fi
+fi
 
 urlencode_ref(){
   local input="$1" output="" ch hex i
@@ -226,6 +232,43 @@ verify_downloaded_installer_job_storage_compatibility(){
   }
 }
 
+# A historical target cannot remove or recover the new service. Suspend
+# only the exact owned unit after target trust/credential/storage checks.
+# Save the currently trusted manager in root-private staging because the
+# target may replace installed management helpers before returning failure.
+prepare_tunnel_legacy_target(){
+  local candidate="$1" state=/etc/ai-server-agent/managed.json
+  grep -Fq 'OPENAI_TUNNEL_LIFECYCLE_V1:' "$candidate" && return 0
+  if [ "$(jq -r '.active_provider // empty' "$state" 2>/dev/null || true)" != openai-tunnel ]; then
+    [ -f /etc/systemd/system/ai-server-agent-tunnel.service ] &&
+      [ ! -L /etc/systemd/system/ai-server-agent-tunnel.service ] &&
+      grep -Fxq '# AI Server Agent managed OpenAI Secure MCP Tunnel v1' /etc/systemd/system/ai-server-agent-tunnel.service || return 0
+  fi
+  install -m 0700 /usr/local/lib/ai-server-agent/manage.sh "$TMP/manage.sh"
+  install -m 0700 /usr/local/lib/ai-server-agent/tunnel.sh "$TMP/tunnel.sh"
+  /usr/local/sbin/ai-server-agent-manage tunnel-legacy-prepare
+  LEGACY_TUNNEL=1
+}
+run_target_installer(){
+  local rc=0
+  if "$@"; then
+    if [ "$LEGACY_TUNNEL" = 1 ]; then
+      /bin/bash -p "$TMP/manage.sh" tunnel-legacy-commit
+      cli_message INFO "Older Agent installed; Tunnel service removed locally, configuration retained for a compatible reinstall."
+    fi
+  else
+    rc=$?
+    if [ "$LEGACY_TUNNEL" = 1 ]; then
+      if /bin/bash -p "$TMP/manage.sh" tunnel-recover; then
+        cli_message WARNING "Target install failed; previous local Tunnel configuration and readiness were recovered where applicable."
+      else
+        cli_error "Target install failed and Tunnel recovery is unverified. The root-only snapshot and recovery implementation remain under /etc/ai-server-agent/control/openai-tunnel-transaction; see the operator guide."
+      fi
+    fi
+    return "$rc"
+  fi
+}
+LEGACY_TUNNEL=0
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 if [ "$CHANNEL" = "stable" ]; then
   release_json="$(verified_stable_release_json "$TARGET_VERSION")"
@@ -276,9 +319,10 @@ if [ "$CHANNEL" = "stable" ]; then
   chmod +x "$TMP/install.sh"
   verify_downloaded_installer_credential_compatibility "$TMP/install.sh"
   verify_downloaded_installer_job_storage_compatibility "$TMP/install.sh"
+  prepare_tunnel_legacy_target "$TMP/install.sh"
   AI_SERVER_AGENT_NONINTERACTIVE=1 \
   AI_SERVER_AGENT_SETUP_MODE=keep \
-    bash "$TMP/install.sh"
+    run_target_installer bash "$TMP/install.sh"
 else
   curl -fsSLG \
     -H 'Accept: application/vnd.github.raw+json' \
@@ -289,12 +333,13 @@ else
   chmod +x "$TMP/install.sh"
   verify_downloaded_installer_credential_compatibility "$TMP/install.sh"
   verify_downloaded_installer_job_storage_compatibility "$TMP/install.sh"
+  prepare_tunnel_legacy_target "$TMP/install.sh"
   AI_SERVER_AGENT_VERSION="$TARGET_VERSION" \
   AI_SERVER_AGENT_REF="$TARGET_REF" \
   AI_SERVER_AGENT_TRACK_REF="$TARGET_TRACK_REF" \
   AI_SERVER_AGENT_NONINTERACTIVE=1 \
   AI_SERVER_AGENT_SETUP_MODE=keep \
-    bash "$TMP/install.sh"
+    run_target_installer bash "$TMP/install.sh"
 fi
 
 sleep 1

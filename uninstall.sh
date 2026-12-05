@@ -70,6 +70,46 @@ if [ -n "$(printf '%s\n' "$active_jobs" | sed '/^[[:space:]]*$/d')" ]; then
   exit 1
 fi
 
+# Do not orphan the optional integration or touch an externally managed
+# same-name service. The remote OpenAI object is never deleted.
+tunnel_unit=/etc/systemd/system/ai-server-agent-tunnel.service
+if [ "$PURGE" -eq 0 ] &&
+   { [ -e /etc/ai-server-agent/control/openai-tunnel-transaction ] ||
+     [ -L /etc/ai-server-agent/control/openai-tunnel-transaction ]; }; then
+  cli_error "Resolve the protected Tunnel transaction with Repair before safe uninstall."
+  exit 1
+fi
+tunnel_selected="$(jq -r '.active_provider // empty' /etc/ai-server-agent/managed.json 2>/dev/null || true)"
+# A foreign unit must not interfere with ordinary removal if no managed
+# binding selected it. An inconsistent selected binding needs reconciliation.
+if [ "$tunnel_selected" = openai-tunnel ] || {
+  [ -f "$tunnel_unit" ] && [ ! -L "$tunnel_unit" ] &&
+    grep -Fxq '# AI Server Agent managed OpenAI Secure MCP Tunnel v1' "$tunnel_unit";
+}; then
+  if [ ! -e "$tunnel_unit" ] && [ ! -L "$tunnel_unit" ]; then
+    # A failed/partial setup or safe-uninstalled configuration may have no
+    # unit. Do not silently leave a loaded service behind.
+    [ -z "$(systemctl show -p FragmentPath --value ai-server-agent-tunnel.service)" ] &&
+      [ "$(systemctl show -p MainPID --value ai-server-agent-tunnel.service)" = 0 ] ||
+      { cli_error "Managed Tunnel service has no owned unit file; reconcile before uninstall."; exit 1; }
+  else
+  [ -f "$tunnel_unit" ] && [ ! -L "$tunnel_unit" ] &&
+    [ "$(stat -c '%u:%g:%a:%h' "$tunnel_unit")" = 0:0:644:1 ] &&
+    grep -Fxq '# AI Server Agent managed OpenAI Secure MCP Tunnel v1' "$tunnel_unit" ||
+    { cli_error "Unowned or unsafe Tunnel unit; left untouched. Reconcile the service before uninstall."; exit 1; }
+  fragment="$(systemctl show -p FragmentPath --value ai-server-agent-tunnel.service)"
+  [ -z "$fragment" ] || [ "$fragment" = "$tunnel_unit" ] ||
+    { cli_error "Tunnel service resolves to a different unit; left untouched."; exit 1; }
+  systemctl disable --now ai-server-agent-tunnel.service
+  case "$(systemctl is-active ai-server-agent-tunnel.service 2>/dev/null || true)" in inactive|failed) ;; *) cli_error "Tunnel shutdown was not verified."; exit 1;; esac
+  [ "$(systemctl show -p MainPID --value ai-server-agent-tunnel.service)" = 0 ] ||
+    { cli_error "Tunnel process is still present."; exit 1; }
+  case "$(systemctl is-enabled ai-server-agent-tunnel.service 2>/dev/null || true)" in disabled|static) ;; *) cli_error "Tunnel disable was not verified."; exit 1;; esac
+  rm -f -- "$tunnel_unit"
+  cli_message INFO "Owned OpenAI Tunnel service removed locally; remote Tunnel unchanged."
+  fi
+fi
+
 systemctl disable --now ai-server-agent.service ai-server-agent-executor.service 2>/dev/null || true
 rm -f /etc/systemd/system/ai-server-agent.service /etc/systemd/system/ai-server-agent-executor.service
 rm -f /usr/local/bin/ai-server-agent /usr/local/sbin/ai-server-agent-manage

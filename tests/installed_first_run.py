@@ -18,7 +18,7 @@ import time
 
 STAGES = (
     ("purpose", b"SERVER PURPOSE", b"Choose [1]: ", b"2\n"),
-    ("connection", b"Initial connection setup", b"Choose [1]: ", b"0\n"),
+    ("connection", b"Initial connection setup", b"Choose [2]: ", b"0\n"),
     ("credential-decline", b"Reveal the new Authorization value once in this terminal?",
      b"[y/N] ", b"n\n"),
 )
