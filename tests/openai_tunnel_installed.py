@@ -175,7 +175,7 @@ def wait_native_ready():
         subprocess.check_output(args + ["http://localhost/readyz"], stderr=subprocess.DEVNULL)
         health = json.loads(subprocess.check_output(args + ["http://localhost/health/control-plane"],
                                                    stderr=subprocess.DEVNULL))
-        return bool(health["details"].get("last_success"))
+        return bool(health["details"].get("last_success")) and health["details"].get("consecutive_failures") == 0
     fixture.wait_for(ready, "native Runtime readiness after core lifecycle", seconds=60)
 
 def direct_probe(auth, port):
@@ -437,7 +437,15 @@ def main():
             assert STORE.read_bytes() == store_bytes
             assert (SECRETS / "local-authorization").read_bytes().strip() == auth
             direct_probe(auth, port)
+            old_agent = pid(CORE[0])
             execute(["systemctl", "restart", CORE[0]])
+            # Type=simple may report start before the HTTP listener binds.
+            # Verify readiness, not merely systemctl's command completion.
+            fixture.wait_for(lambda: subprocess.check_output(
+                ["curl", "-q", "--noproxy", "*", "-fsS", "--max-time", "2",
+                 f"http://127.0.0.1:{port}/healthz"], stderr=subprocess.DEVNULL),
+                "local HTTP readiness after explicit Agent restart")
+            assert pid(CORE[0]) not in (0, old_agent)
             assert_tunnel_disabled()
             direct_probe(auth, port)
             print("PASS same-listener Local switch preserves config/store/core PIDs; disabled Tunnel stays stopped after core restart", flush=True)
