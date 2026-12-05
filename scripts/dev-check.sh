@@ -150,6 +150,8 @@ if [ "$(flag operator_runtime_changed)" = true ] || [ "$(flag operator_profile_c
 fi
 if [ "$(flag operator_menu_changed)" = true ]; then
   bash tests/operator_menu.sh
+fi
+if [ "$(flag tunnel_lifecycle_changed)" = true ]; then
   if [ "$(id -u)" = 0 ]; then
     bash tests/openai_tunnel.sh
   elif command -v unshare >/dev/null && unshare -Ur true 2>/dev/null; then

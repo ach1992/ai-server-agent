@@ -62,6 +62,7 @@ jobs:
       installed_go_changed: ${{ steps.scope.outputs.installed_go_changed }}
       operator_profile_changed: ${{ steps.scope.outputs.operator_profile_changed }}
       operator_runtime_changed: ${{ steps.scope.outputs.operator_runtime_changed }}
+      tunnel_lifecycle_changed: ${{ steps.scope.outputs.tunnel_lifecycle_changed }}
       operator_menu_changed: ${{ steps.scope.outputs.operator_menu_changed }}
       operator_presentation_changed: ${{ steps.scope.outputs.operator_presentation_changed }}
       root_install_changed: ${{ steps.scope.outputs.root_install_changed }}
@@ -557,7 +558,7 @@ jobs:
         if: needs.change-scope.outputs.operator_menu_changed == 'true'
         run: bash tests/operator_menu.sh
       - name: Managed OpenAI Tunnel lifecycle fixture
-        if: needs.change-scope.outputs.operator_menu_changed == 'true'
+        if: needs.change-scope.outputs.tunnel_lifecycle_changed == 'true'
         run: sudo bash tests/openai_tunnel.sh
       - name: Operator presentation and terminal width
         if: needs.change-scope.outputs.operator_presentation_changed == 'true'
@@ -777,7 +778,7 @@ jobs:
           sudo test -x /usr/local/lib/ai-server-agent/update.sh
           sudo test -x /usr/local/lib/ai-server-agent/ensure-lifecycle-lock.sh
           sudo jq -e '.channel == "source" and .version == "source"' /etc/ai-server-agent/control/install-state.json >/dev/null
-          if [ "${{ needs.change-scope.outputs.operator_menu_changed }}" = true ]; then
+          if [ "${{ needs.change-scope.outputs.tunnel_lifecycle_changed }}" = true ]; then
             sudo env ASA_DISPOSABLE_TUNNEL_ACCEPTANCE=1 ASA_TUNNEL_LEGACY_ACCEPTANCE=1 python3 -B tests/openai_tunnel_installed.py
             sudo env AI_SERVER_AGENT_BINARY=/run/asa-trusted-source-bin/ai-server-agent AI_SERVER_AGENT_NONINTERACTIVE=1 bash install.sh
           fi
@@ -1527,7 +1528,7 @@ jobs:
           sudo systemctl is-active --quiet ai-server-agent-executor.service
           sudo jq -e '.channel == "source" and .version == "source"' /etc/ai-server-agent/control/install-state.json >/dev/null
           sudo bash tests/root_trust_boundary.sh
-          if [ "${{ needs.change-scope.outputs.operator_menu_changed }}" = true ]; then
+          if [ "${{ needs.change-scope.outputs.tunnel_lifecycle_changed }}" = true ]; then
             sudo env ASA_DISPOSABLE_TUNNEL_ACCEPTANCE=1 python3 -B tests/openai_tunnel_installed.py
           fi
       - name: Cleanup arm64 test installation

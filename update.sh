@@ -234,8 +234,8 @@ verify_downloaded_installer_job_storage_compatibility(){
 
 # A historical target cannot remove or recover the new service. Suspend
 # only the exact owned unit after target trust/credential/storage checks.
-# Save the currently trusted manager in root-private staging because the
-# target may replace installed management helpers before returning failure.
+# The manager durably snapshots the exact prior installed lifecycle before
+# suspension. Its retained recovery implementation survives helper replacement.
 prepare_tunnel_legacy_target(){
   local candidate="$1" state=/etc/ai-server-agent/managed.json
   grep -Fq 'OPENAI_TUNNEL_LIFECYCLE_V1:' "$candidate" && return 0
@@ -244,23 +244,34 @@ prepare_tunnel_legacy_target(){
       [ ! -L /etc/systemd/system/ai-server-agent-tunnel.service ] &&
       grep -Fxq '# AI Server Agent managed OpenAI Secure MCP Tunnel v1' /etc/systemd/system/ai-server-agent-tunnel.service || return 0
   fi
-  install -m 0700 /usr/local/lib/ai-server-agent/manage.sh "$TMP/manage.sh"
-  install -m 0700 /usr/local/lib/ai-server-agent/tunnel.sh "$TMP/tunnel.sh"
   /usr/local/sbin/ai-server-agent-manage tunnel-legacy-prepare
   LEGACY_TUNNEL=1
+}
+run_legacy_tunnel_recovery(){
+  local journal=/etc/ai-server-agent/control/openai-tunnel-transaction file mode
+  [ "$(readlink -f -- "$journal")" = "$journal" ] &&
+    [ -d "$journal" ] && [ ! -L "$journal" ] &&
+    [ "$(stat -c '%u:%g:%a' "$journal")" = 0:0:700 ] || return 1
+  for file in "$journal/recovery-manage.sh" "$journal/tunnel.sh"; do
+    [ -f "$file" ] && [ ! -L "$file" ] &&
+      [ "$(stat -c '%u:%g:%h' "$file")" = 0:0:1 ] || return 1
+    mode="$(stat -c '%a' "$file")" || return 1
+    [[ "$mode" =~ ^[0-7]{3}$ ]] && (( (8#$mode & 0022) == 0 )) || return 1
+  done
+  /bin/bash -p "$journal/recovery-manage.sh" "$@"
 }
 run_target_installer(){
   local rc=0
   if "$@"; then
     if [ "$LEGACY_TUNNEL" = 1 ]; then
-      /bin/bash -p "$TMP/manage.sh" tunnel-legacy-commit
+      run_legacy_tunnel_recovery tunnel-legacy-commit || return 1
       cli_message INFO "Older Agent installed; Tunnel service removed locally, configuration retained for a compatible reinstall."
     fi
   else
     rc=$?
     if [ "$LEGACY_TUNNEL" = 1 ]; then
-      if /bin/bash -p "$TMP/manage.sh" tunnel-recover; then
-        cli_message WARNING "Target install failed; previous local Tunnel configuration and readiness were recovered where applicable."
+      if run_legacy_tunnel_recovery tunnel-recover; then
+        cli_message WARNING "Target install failed; previous installed lifecycle and local Tunnel configuration were recovered; inspect status for upstream readiness."
       else
         cli_error "Target install failed and Tunnel recovery is unverified. The root-only snapshot and recovery implementation remain under /etc/ai-server-agent/control/openai-tunnel-transaction; see the operator guide."
       fi

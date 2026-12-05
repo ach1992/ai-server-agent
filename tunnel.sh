@@ -10,6 +10,7 @@ TUNNEL_DIR="$CONTROL_DIR/openai-tunnel"
 TUNNEL_TXN="$CONTROL_DIR/openai-tunnel-transaction"
 TUNNEL_LIB="$LIB_DIR/openai-tunnel"
 TUNNEL_SOCKET=/run/ai-server-agent-tunnel/health.sock
+TUNNEL_MANAGER=/usr/local/sbin/ai-server-agent-manage
 
 tunnel_active(){ [ "$(managed_get '.active_provider')" = openai-tunnel ]; }
 tunnel_pending(){ [ -e "$TUNNEL_TXN" ] || [ -L "$TUNNEL_TXN" ]; }
@@ -284,7 +285,7 @@ Restart=always
 RestartSec=2
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=multi-user.target ai-server-agent.service
 EOF_UNIT
   atomic_install_file "$stage" "$TUNNEL_UNIT" root root 0644 || { rm -f "$stage"; return 1; }
   rm -f "$stage"
@@ -328,12 +329,100 @@ tunnel_save_state(){
   rm -f "$tmp"
 }
 
+# The historical installer can replace the core, units, wrapper and helpers
+# independently before returning failure. Capture the small, exact installed
+# lifecycle set together with the existing connection snapshot (no workspace
+# or runtime-data backup). Recovery must not mix different installed versions.
+tunnel_legacy_files(){
+  printf '%s|%s\n' \
+    agent "$RUNTIME_BINARY" \
+    wrapper "$TUNNEL_MANAGER" \
+    recovery-manage.sh "$LIB_DIR/manage.sh" \
+    tunnel.sh "$LIB_DIR/tunnel.sh" \
+    update.sh "$LIB_DIR/update.sh" \
+    uninstall.sh "$LIB_DIR/uninstall.sh" \
+    ensure-lifecycle-lock.sh "$LIB_DIR/ensure-lifecycle-lock.sh" \
+    agent.service "$(dirname -- "$TUNNEL_UNIT")/ai-server-agent.service" \
+    executor.service "$(dirname -- "$TUNNEL_UNIT")/ai-server-agent-executor.service" \
+    install-state "$INSTALL_STATE"
+}
+tunnel_legacy_leaf_safe(){
+  local path="$1" mode
+  [ ! -L "$path" ] || return 1
+  [ -e "$path" ] || return 0
+  [ -f "$path" ] && [ "$(stat -c '%u:%g:%h' "$path")" = 0:0:1 ] || return 1
+  mode="$(stat -c '%a' "$path")" || return 1
+  [[ "$mode" =~ ^[0-7]{3}$ ]] && (( (8#$mode & 0022) == 0 ))
+}
+tunnel_legacy_path_safe(){
+  local path="$1" parent
+  [[ "$path" = /* ]] && [ "$(readlink -m -- "$path")" = "$path" ] || return 1
+  parent="$(dirname -- "$path")"
+  while [ "$parent" != / ]; do
+    [ -d "$parent" ] && [ ! -L "$parent" ] &&
+      [ "$(stat -c '%u' "$parent")" = 0 ] &&
+      [ -z "$(find "$parent" -maxdepth 0 -perm /022 -print)" ] || return 1
+    parent="$(dirname -- "$parent")"
+  done
+  tunnel_legacy_leaf_safe "$path"
+}
+tunnel_legacy_capture(){
+  local stage="$1" name path
+  while IFS='|' read -r name path; do
+    tunnel_legacy_path_safe "$path" && [ -f "$path" ] || return 1
+    # The journal directory is root-only. Preserve the actual safe file
+    # modes, including operator-customized core unit permissions.
+    cp -p -- "$path" "$stage/$name" || return 1
+    cmp -s "$path" "$stage/$name" || return 1
+  done < <(tunnel_legacy_files)
+}
+tunnel_legacy_snapshot_valid(){
+  local name path
+  while IFS='|' read -r name path; do
+    [ -f "$TUNNEL_TXN/$name" ] && tunnel_legacy_leaf_safe "$TUNNEL_TXN/$name" || return 1
+  done < <(tunnel_legacy_files)
+}
+tunnel_legacy_installation_matches(){
+  local name path
+  while IFS='|' read -r name path; do
+    tunnel_legacy_path_safe "$path" &&
+      cmp -s "$TUNNEL_TXN/$name" "$path" &&
+      [ "$(stat -c '%a' "$path")" = "$(stat -c '%a' "$TUNNEL_TXN/$name")" ] || return 1
+  done < <(tunnel_legacy_files)
+}
+tunnel_legacy_restore_installation(){
+  local name path mode
+  tunnel_legacy_snapshot_valid || return 1
+  # Check every fixed destination before any replacement. Never follow or
+  # take ownership of a foreign/symlinked installation path.
+  while IFS='|' read -r name path; do
+    tunnel_legacy_path_safe "$path" || return 1
+  done < <(tunnel_legacy_files)
+  while IFS='|' read -r name path; do
+    mode="$(stat -c '%a' "$TUNNEL_TXN/$name")" || return 1
+    if ! cmp -s "$TUNNEL_TXN/$name" "$path" || [ "$(stat -c '%a' "$path" 2>/dev/null)" != "$mode" ]; then
+      atomic_install_file "$TUNNEL_TXN/$name" "$path" root root "0$mode" || return 1
+      sync -f "$(dirname -- "$path")" || return 1
+    fi
+  done < <(tunnel_legacy_files)
+  tunnel_legacy_installation_matches
+}
+
+tunnel_legacy_running_core(){
+  local service pid
+  for service in ai-server-agent.service ai-server-agent-executor.service; do
+    pid="$(systemctl show -p MainPID --value "$service")" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && cmp -s "$RUNTIME_BINARY" "/proc/$pid/exe" || return 1
+  done
+}
+
 # Local-only durable rollback snapshot. No remote OpenAI object is changed.
 # Capture fixed paths only. A committed phase can be finalized after a crash.
 tunnel_snapshot(){ (
   set -Eeuo pipefail
   local stage name source active=no enabled=no
   tunnel_pending && die "An unfinished Tunnel transaction exists. Run Repair first."
+  tunnel_cleanup_finalized || die "Could not remove the prior finalized Tunnel snapshot."
   tunnel_unit_available || die "The Tunnel service name is already occupied."
   runtime_config_safe; runtime_binary_safe; validate_credential_store_file
   [ -f "$MANAGED_STATE" ] && [ ! -L "$MANAGED_STATE" ] &&
@@ -360,6 +449,9 @@ tunnel_snapshot(){ (
   printf '%s\n' "$1" > "$stage/kind"
   printf 'prepared\n' > "$stage/phase"
   chmod 0600 "$stage/"*
+  if [ "$1" = legacy ]; then
+    tunnel_legacy_capture "$stage" || die "Could not snapshot the exact prior installed lifecycle; no downgrade started."
+  fi
   sync -f "$stage"
   mv -T "$stage" "$TUNNEL_TXN"
   sync -f "$CONTROL_DIR"
@@ -379,11 +471,24 @@ tunnel_snapshot_valid(){
   case "$(cat "$TUNNEL_TXN/kind")" in configure|resume|switch|legacy) ;; *) return 1;; esac
   case "$(cat "$TUNNEL_TXN/was-active"):$(cat "$TUNNEL_TXN/was-enabled")" in yes:yes|yes:no|no:yes|no:no) ;; *) return 1;; esac
   if [ -e "$TUNNEL_TXN/unit" ]; then grep -Fxq "$TUNNEL_MARKER" "$TUNNEL_TXN/unit" || return 1; fi
+  if [ "$(cat "$TUNNEL_TXN/kind")" = legacy ]; then tunnel_legacy_snapshot_valid || return 1; fi
+}
+tunnel_cleanup_finalized(){
+  local retired="$CONTROL_DIR/.openai-tunnel-finalized"
+  if [ -e "$retired" ] || [ -L "$retired" ]; then
+    [ -d "$retired" ] && [ ! -L "$retired" ] &&
+      [ "$(stat -c '%u:%g:%a' "$retired")" = 0:0:700 ] || return 1
+    rm -rf -- "$retired" || return 1
+    sync -f "$CONTROL_DIR" || return 1
+  fi
 }
 tunnel_finalize(){
-  tunnel_snapshot_valid || return 1
-  rm -rf -- "$TUNNEL_TXN" || return 1
-  sync -f "$CONTROL_DIR"
+  tunnel_snapshot_valid && tunnel_cleanup_finalized || return 1
+  # Rename is the transaction's finalization boundary. A crash during
+  # cleanup cannot leave a half-deleted active journal.
+  mv -T "$TUNNEL_TXN" "$CONTROL_DIR/.openai-tunnel-finalized" || return 1
+  sync -f "$CONTROL_DIR" || return 1
+  tunnel_cleanup_finalized || warn "Finalized Tunnel snapshot cleanup remains pending; its root-only contents will be removed at the next reconciliation."
 }
 tunnel_commit(){
   local stage
@@ -400,13 +505,19 @@ tunnel_restore(){
   if [ -e "$CF_TXN_STATE" ] || [ -L "$CF_TXN_STATE" ]; then
     warn "Reconcile the Cloudflare transaction before recovering Tunnel connection state."; return 1
   fi
-  local name dest group mode changed=no token
-  # A failed downgrade may have replaced the core. Never restore a
-  # configuration/credential snapshot that the actual target rejects.
+  local name dest group mode changed=no token kind
+  kind="$(cat "$TUNNEL_TXN/kind")"
+  tunnel_stop_owned || return 1
+  # A failed historical install may have changed both the executable and
+  # its lifecycle owner. Restore the exact prior installation BEFORE
+  # validating its configuration or allowing the Tunnel to run again.
+  if [ "$kind" = legacy ]; then
+    tunnel_legacy_restore_installation ||
+      { warn "Prior installed lifecycle was not restored; Tunnel remains suspended and the recovery journal is retained."; return 1; }
+  fi
   "$RUNTIME_BINARY" -config "$TUNNEL_TXN/config" validate-config >/dev/null &&
     "$RUNTIME_BINARY" -config "$TUNNEL_TXN/config" validate-credential-store "$TUNNEL_TXN/credentials" >/dev/null ||
     { warn "Current core cannot validate prior Tunnel configuration/credentials."; return 1; }
-  tunnel_stop_owned || return 1
   for name in config credentials managed; do
     case "$name" in config) dest="$CONFIG_FILE";; credentials) dest="$CREDENTIAL_STORE";; managed) dest="$MANAGED_STATE";; esac
     if ! cmp -s "$TUNNEL_TXN/$name" "$dest"; then
@@ -429,10 +540,17 @@ tunnel_restore(){
     fi
   done
   systemctl daemon-reload || return 1
-  if [ "$changed" = yes ] || ! systemctl is-active --quiet ai-server-agent.service || ! credential_health; then
+  if [ "$kind" = legacy ]; then
+    # The historical installer may have started another binary or changed
+    # the loaded units even if a previous recovery already restored files.
+    # Restart both core services against the exact restored installation.
+    restart_and_verify_local && tunnel_legacy_installation_matches || return 1
+    tunnel_legacy_running_core || return 1
+  elif [ "$changed" = yes ] || ! systemctl is-active --quiet ai-server-agent.service || ! credential_health; then
     credential_restart_and_wait || return 1
   fi
-  systemctl is-active --quiet ai-server-agent.service && credential_health || return 1
+  systemctl is-active --quiet ai-server-agent.service &&
+    systemctl is-active --quiet ai-server-agent-executor.service && credential_health || return 1
   if [ "$(cat "$TUNNEL_TXN/was-enabled")" = yes ]; then systemctl enable "$TUNNEL_SERVICE" || return 1; fi
   if [ "$(cat "$TUNNEL_TXN/was-active")" = yes ]; then
     if token="$(tunnel_local_token)" && tunnel_verify_local "$token"; then
@@ -619,11 +737,6 @@ tunnel_legacy_prepare(){
   if ! tunnel_active && [ ! -e "$TUNNEL_UNIT" ] && [ ! -L "$TUNNEL_UNIT" ]; then return 0; fi
   tunnel_safe_paths
   tunnel_snapshot legacy
-  # A historical installer can replace manage.sh. Preserve the current
-  # recovery implementation in the protected transaction until commit.
-  install -o root -g root -m 0700 "$(dirname -- "${BASH_SOURCE[0]}")/manage.sh" "$TUNNEL_TXN/recovery-manage.sh"
-  install -o root -g root -m 0700 "$(dirname -- "${BASH_SOURCE[0]}")/tunnel.sh" "$TUNNEL_TXN/tunnel.sh"
-  sync -f "$TUNNEL_TXN"
   if ! tunnel_stop_owned; then tunnel_restore || true; die "Could not stop Tunnel before downgrade."; fi
   rm -f -- "$TUNNEL_UNIT"
   systemctl daemon-reload
@@ -636,6 +749,7 @@ tunnel_legacy_commit(){
 }
 tunnel_recover(){
   acquire_management_lock
+  tunnel_cleanup_finalized || return 1
   if tunnel_pending; then
     tunnel_safe_paths
     tunnel_snapshot_valid || die "Unsafe Tunnel recovery snapshot."

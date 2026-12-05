@@ -2578,15 +2578,28 @@ configure_local(){ (
   port="${AI_SERVER_AGENT_PORT:-$(current_port)}"
   if ui_has_interactive_tty; then
     port="$(prompt_value 'Local MCP port' "$port")"
-    if ! confirm "Switch Agent to local/private port $port and restart services?" no; then
+    if ! confirm "Switch Agent to local/private port $port (restart services if needed)?" no; then
       ui_notice info 'Cancelled before local connection changes.'
       return 20
     fi
   fi
+  local unchanged_tunnel=no
+  if tunnel_active && [ "$(config_get listen_address)" = "127.0.0.1:$port" ] &&
+     [ -z "$(config_get tls_cert_file)" ] && [ -z "$(config_get tls_key_file)" ] &&
+     systemctl is-active --quiet ai-server-agent.service &&
+     systemctl is-active --quiet ai-server-agent-executor.service && credential_health; then
+    unchanged_tunnel=yes
+  fi
   tunnel_switch_begin
   trap tunnel_switch_exit EXIT
-  write_config local "$port" "" ""
-  restart_and_verify_local || die "Local-mode activation failed. Inspect current config and Agent/Executor health before retrying; no automatic rollback was verified."
+  if [ "$unchanged_tunnel" = yes ]; then
+    systemctl is-active --quiet ai-server-agent.service &&
+      systemctl is-active --quiet ai-server-agent-executor.service && credential_health ||
+      die "Existing local MCP became unhealthy during Tunnel switch."
+  else
+    write_config local "$port" "" ""
+    restart_and_verify_local || die "Local-mode activation failed. Inspect current config and Agent/Executor health before retrying; no automatic rollback was verified."
+  fi
   save_local_state "$port"
   tunnel_switch_finish
   trap - EXIT
@@ -2639,13 +2652,21 @@ cloudflare_cleanup(){ (
     if [ "$phase" = committed ] || [ "$phase" = rolled_back ]; then
       recover_cloudflare_transaction || die "Could not finalize the completed Cloudflare transaction journal."
       log "Completed Cloudflare transaction journal finalized without remote rollback."
+      if tunnel_pending; then tunnel_recover || die "Cloudflare recovery finalized; Tunnel switch recovery remains incomplete."; fi
       return 0
     fi
     confirm "Retry the recorded rollback/recovery now?" no || { ui_notice info 'Cancelled; recovery journal left unchanged.'; return 20; }
     print_cf_token_guidance "$host"; load_cf_token
-    if recover_cloudflare_transaction; then CF_TOKEN=""; log "Recorded Cloudflare recovery completed."; return 0; fi
+    if recover_cloudflare_transaction; then
+      CF_TOKEN=""; log "Recorded Cloudflare recovery completed."
+      if tunnel_pending; then tunnel_recover || die "Cloudflare recovery completed; Tunnel switch recovery remains incomplete."; fi
+      return 0
+    fi
     CF_TOKEN=""; die "Cloudflare recovery is still incomplete. Recovery state remains in $CF_TXN_STATE."
   fi
+  # A retained Tunnel snapshot includes the Cloudflare ownership record.
+  # Reconcile it before unrelated remote cleanup can invalidate that record.
+  if tunnel_pending; then tunnel_recover || die "Reconcile the unfinished Tunnel transaction before Cloudflare cleanup."; fi
   previous_cert="$(managed_get '.cloudflare_previous_certificate.origin_certificate_id')"
   if [ -n "$previous_cert" ]; then
     host="$(managed_get '.cloudflare_previous_certificate.hostname')"
@@ -2685,7 +2706,7 @@ update_agent(){ [ -x "$UPDATE_HELPER" ] || die "Update helper is missing: $UPDAT
 
 repair(){
   acquire_management_lock
-  if tunnel_pending; then tunnel_recover || die "Tunnel recovery remains incomplete."; fi
+  tunnel_recover || die "Tunnel recovery remains incomplete."
   if tunnel_active; then
     if systemctl is-active --quiet ai-server-agent.service &&
        systemctl is-active --quiet ai-server-agent-executor.service &&

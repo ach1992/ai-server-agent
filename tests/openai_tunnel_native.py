@@ -24,6 +24,9 @@ headers = []
 errors = []
 commands = []
 polls = 0
+# Synthetic upstream delivery is deliberately withheld for selected request
+# IDs; the accepted response is a test oracle, not caller-visible output.
+interrupted_uploads = {}
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -88,7 +91,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(401)
                 return
             with LOCK:
-                responses[data.get("request_id")] = data
+                hold = interrupted_uploads.get(data.get("request_id"))
+                if hold is None:
+                    responses[data.get("request_id")] = data
+                else:
+                    hold.setdefault("receipt", data)
+                    hold["seen"].set()
+            if hold is not None:
+                # No upstream acknowledgment or client-visible result. A
+                # test-controlled Runtime restart interrupts the real upload.
+                hold["release"].wait(120)
+                self.close_connection = True
+                return
             self.reply(200, {})
         else:
             self.reply(404)
@@ -104,6 +118,20 @@ def server():
         srv.shutdown()
         srv.server_close()
         thread.join()
+
+@contextlib.contextmanager
+def interrupt_response(request_id):
+    hold = {"seen": threading.Event(), "release": threading.Event()}
+    with LOCK:
+        assert request_id not in interrupted_uploads
+        interrupted_uploads[request_id] = hold
+    try:
+        yield hold
+    finally:
+        # Keep the ID suppressed even if the old upload is retried; release
+        # the fixture handler and let the connection close without a reply.
+        hold["release"].set()
+
 
 def wait_for(predicate, description, seconds=20):
     end = time.monotonic() + seconds

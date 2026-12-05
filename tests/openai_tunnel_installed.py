@@ -4,12 +4,16 @@ The fixture substitutes only the upstream URL via an isolated systemd drop-in.
 No OpenAI account or remote tunnel is used.
 """
 import base64
+import hashlib
+import http.client
 import json
 import os
 import pathlib
 import re
 import stat
 import shutil
+import shlex
+import socket
 import subprocess
 import tempfile
 import time
@@ -26,9 +30,19 @@ DROPIN = UNIT.with_name(UNIT.name + ".d")
 RUNTIME = pathlib.Path("/usr/local/lib/ai-server-agent/openai-tunnel")
 MANAGER = "/usr/local/sbin/ai-server-agent-manage"
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BINARY = "/run/asa-trusted-source-bin/ai-server-agent"
+BINARY = os.environ.get("ASA_TUNNEL_TEST_BINARY", "/run/asa-trusted-source-bin/ai-server-agent")
 TUNNEL = "ai-server-agent-tunnel.service"
 CORE = ("ai-server-agent.service", "ai-server-agent-executor.service")
+CORE_FILES = (
+    pathlib.Path("/usr/local/bin/ai-server-agent"),
+    pathlib.Path(MANAGER),
+    *(pathlib.Path("/usr/local/lib/ai-server-agent") / name for name in
+      ("manage.sh", "tunnel.sh", "update.sh", "uninstall.sh", "ensure-lifecycle-lock.sh")),
+    *(UNIT.parent / name for name in CORE),
+    CONFIG / "control/install-state.json",
+)
+WANTS = tuple(UNIT.parent / (target + ".wants") / TUNNEL
+              for target in ("multi-user.target", CORE[0]))
 WRAPPER = r"""
 set -Eeuo pipefail
 export AI_SERVER_AGENT_MANAGE_LIBRARY_ONLY=1
@@ -136,6 +150,99 @@ def inspect_runtime(auth):
     assert auth not in journal
     core_healthy()
 
+def installation_state():
+    return {str(path): (hashlib.sha256(path.read_bytes()).hexdigest(),
+                        stat.S_IMODE(path.stat().st_mode)) for path in CORE_FILES}
+
+def assert_live_core():
+    expected = hashlib.sha256(CORE_FILES[0].read_bytes()).digest()
+    for service in CORE:
+        assert pid(service) > 0
+        assert hashlib.sha256(pathlib.Path(f"/proc/{pid(service)}/exe").read_bytes()).digest() == expected
+
+def assert_tunnel_disabled():
+    assert pid(TUNNEL) == 0
+    assert not any(os.path.lexists(path) for path in WANTS)
+    result = subprocess.run(["systemctl", "is-enabled", TUNNEL], capture_output=True)
+    assert result.returncode != 0
+
+def wait_native_ready():
+    def ready():
+        if not pid(TUNNEL):
+            return False
+        args = ["curl", "-fsS", "--noproxy", "*", "--max-time", "2",
+                "--unix-socket", "/run/ai-server-agent-tunnel/health.sock"]
+        subprocess.check_output(args + ["http://localhost/readyz"], stderr=subprocess.DEVNULL)
+        health = json.loads(subprocess.check_output(args + ["http://localhost/health/control-plane"],
+                                                   stderr=subprocess.DEVNULL))
+        return bool(health["details"].get("last_success"))
+    fixture.wait_for(ready, "native Runtime readiness after core lifecycle", seconds=60)
+
+def direct_probe(auth, port):
+    payload = json.dumps(fixture.command("direct", "initialize")["jsonrpc"])
+    headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+    for authorization, expected in ((None, 401), (auth, 200)):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            if authorization is not None:
+                headers["Authorization"] = authorization.decode()
+            connection.request("POST", "/mcp", payload, headers)
+            response = connection.getresponse()
+            assert response.status == expected
+            if expected == 200:
+                assert b"ai-server-agent" in response.read(65536)
+        finally:
+            connection.close()
+
+def local_port():
+    return int(json.loads((CONFIG / "config.json").read_text())["listen_address"].rsplit(":", 1)[1])
+
+def legacy_environment(env):
+    result = dict(env, AI_SERVER_AGENT_UPDATE_CHANNEL="stable",
+                  AI_SERVER_AGENT_VERSION="v0.1.33", AI_SERVER_AGENT_REF="v0.1.33")
+    result.pop("AI_SERVER_AGENT_BINARY", None)
+    return result
+
+def reject_late_historical_install(env, tmp, snapshot, auth):
+    # Inject exactly one native activation failure AFTER the immutable
+    # historical installer has replaced the core and lifecycle helpers.
+    # Never substitute historical installer bytes or the trust checks.
+    shim = pathlib.Path(tmp) / "late-failure-bin"
+    shim.mkdir(mode=0o700)
+    marker = pathlib.Path(tmp) / "historical-install-observed"
+    script = shim / "systemctl"
+    script.write_text("""#!/bin/bash
+set -eu
+if [ "${1:-}" = daemon-reload ] && [ ! -e MARKER ] &&
+   jq -e '.channel=="stable" and .version=="v0.1.33"' /etc/ai-server-agent/control/install-state.json >/dev/null &&
+   ! grep -Fq 'tunnel-legacy-prepare)' /usr/local/lib/ai-server-agent/manage.sh; then
+    sha256sum /usr/local/lib/ai-server-agent/manage.sh /usr/local/lib/ai-server-agent/update.sh /usr/local/lib/ai-server-agent/uninstall.sh /usr/local/sbin/ai-server-agent-manage /usr/local/bin/ai-server-agent > MARKER
+    exit 19
+fi
+exec /usr/bin/systemctl "$@"
+""".replace("MARKER", shlex.quote(str(marker))))
+    script.chmod(0o755)
+    before = installation_state()
+    legacy_env = dict(legacy_environment(env), PATH=str(shim) + ":/usr/sbin:/usr/bin:/sbin:/bin")
+    pace()
+    output = execute([MANAGER, "update"], env=legacy_env, expect=1, timeout=300)
+    assert marker.is_file(), "historical install did not reach late failure boundary"
+    observed = dict((path, digest) for digest, path in
+                    (line.split(None, 1) for line in marker.read_text().splitlines()))
+    assert all(observed[path] != before[path][0] for path in observed), "historical file replacement not proved"
+    assert b"previous installed lifecycle" in output.lower(), redact(output)[-2000:]
+    assert installation_state() == before
+    assert private_state() == snapshot
+    assert_live_core()
+    inspect_runtime(auth)
+    assert all(path.is_symlink() for path in WANTS)
+    assert probe("after-late-historical-failure")["serverInfo"]["name"] == "ai-server-agent"
+    before_pids = tuple(pid(service) for service in CORE)
+    execute([MANAGER, "repair"], env=env)
+    assert before_pids == tuple(pid(service) for service in CORE)
+    assert probe("after-late-failure-repair")["serverInfo"]["name"] == "ai-server-agent"
+    print("PASS late historical install failure restores exact executable, manager/helpers, install state, live binding and repair", flush=True)
+
 def pace():
     # This is fixture-only pacing: don't modify real systemd start limits.
     # Read the effective policy and allow a fresh window before a group
@@ -161,7 +268,7 @@ def main():
     assert os.geteuid() == 0 and os.environ.get("ASA_DISPOSABLE_TUNNEL_ACCEPTANCE") == "1"
     assert not UNIT.exists() and not DROPIN.exists(), "requires fresh local installation"
     assert provider() != "openai-tunnel"
-    assert pathlib.Path(BINARY).is_file(), "exact prebuilt candidate required"
+    assert pathlib.Path(BINARY).is_file() and os.access(BINARY, os.X_OK), "exact executable prebuilt candidate required"
     core_healthy()
     before_default = next(c for c in json.loads(STORE.read_text())["credentials"]
                           if c["principal"]["id"] == "direct-default")
@@ -176,6 +283,7 @@ def main():
         workspace = pathlib.Path(tempfile.mkdtemp(prefix="asa35-job-", dir="/srv/ai-workspace"))
         shutil.chown(workspace, user="aiworker", group="aiworker")
         job = None
+        operation_started = False
         try:
             pace()
             execute(["/bin/bash", "-c", WRAPPER], env=env)
@@ -187,20 +295,56 @@ def main():
             assert before_default in json.loads(STORE.read_text())["credentials"]
             print("PASS installed Agent/native Runtime: poll, authenticated MCP, rejection, nonroot, no TCP listener, default credential preserved", flush=True)
 
-            # A genuine worker job stays alive while the transport restarts.
-            # Use a bounded test-only gate; never replay an uncertain call.
-            job = tool("start-job", "start_job", {
+            # The enabled Tunnel is pulled in again when its core starts.
+            # Explicit and automatic core recovery are distinct boundaries.
+            assert all(path.is_symlink() for path in WANTS)
+            pace()
+            executor_pid = pid(CORE[1])
+            execute(["systemctl", "stop", CORE[0]])
+            assert pid(TUNNEL) == 0 and pid(CORE[0]) == 0
+            execute(["systemctl", "start", CORE[0]])
+            wait_native_ready()
+            assert pid(CORE[1]) == executor_pid
+            assert probe("after-core-start")["serverInfo"]["name"] == "ai-server-agent"
+            pace()
+            old_agent = pid(CORE[0])
+            execute(["systemctl", "kill", "--kill-who=main", "--signal=SIGKILL", CORE[0]])
+            fixture.wait_for(lambda: pid(CORE[0]) not in (0, old_agent), "automatic core restart", seconds=60)
+            wait_native_ready()
+            assert pid(CORE[1]) == executor_pid
+            assert probe("after-core-crash")["serverInfo"]["name"] == "ai-server-agent"
+            print("PASS enabled Tunnel recovers after explicit Agent stop/start and unexpected core exit", flush=True)
+
+            # Hold the actual accepted response upload until the Runtime
+            # is restarted. The caller never receives the first job ID.
+            # Reconcile the same operation ID and identical arguments.
+            args = {
                 "workspace": str(workspace), "operation_id": "asa35-fixture-persistent",
                 "program": {"executable": "/bin/bash", "args": ["-c",
-                    "touch ready; while test ! -e release && test $SECONDS -lt 100; do sleep 0.1; done; test -e release || exit 9; head -c 300000 /dev/zero | tr '\\000' x"]},
-            })["job_id"]
-            assert job.isdigit()
-            fixture.wait_for(lambda: (workspace / "ready").exists(), "worker started")
+                    "printf 'once\\n' >> effects; touch ready; while test ! -e release && test $SECONDS -lt 100; do sleep 0.1; done; test -e release || exit 9; head -c 300000 /dev/zero | tr '\\000' x"]},
+            }
             before = tuple(pid(service) for service in CORE)
-            execute([MANAGER, "repair"], env=env)
+            old_tunnel = pid(TUNNEL)
+            with fixture.interrupt_response("lost-start") as hold:
+                cmd = fixture.command("lost-start", "tools/call")
+                cmd["jsonrpc"]["params"] = {"name": "start_job", "arguments": args}
+                operation_started = True
+                with fixture.LOCK:
+                    fixture.commands.append(cmd)
+                assert hold["seen"].wait(30), "initial response upload not observed"
+                fixture.wait_for(lambda: (workspace / "ready").exists(), "worker started")
+                assert "lost-start" not in fixture.responses
+                execute([MANAGER, "repair"], env=env)
+                assert pid(TUNNEL) != old_tunnel and pid(TUNNEL) > 0
             assert before == tuple(pid(service) for service in CORE)
             inspect_runtime(auth)
-            print("PASS repair preserves core PIDs and protected credential", flush=True)
+            job = tool("reconcile-job", "start_job", args)["job_id"]
+            assert job.isdigit()
+            original = hold["receipt"]["resp_json"]["result"]["structuredContent"]
+            assert original["ok"] and job == original["job_id"]
+            assert "lost-start" not in fixture.responses
+            assert (workspace / "effects").read_text() == "once\n"
+            print("PASS lost initial response reconciles original persistent operation, repair preserves core PIDs", flush=True)
             (workspace / "release").touch()
             for attempt in range(50):
                 outcome = tool(f"job-status-{attempt}", "job_status", {"job_id": job})
@@ -221,7 +365,9 @@ def main():
                     break
                 assert chunk
             assert recovered == b"x" * 300000 and result["eof"]
+            assert (workspace / "effects").read_text() == "once\n"
             job = None
+            operation_started = False
             print("PASS persistent worker job survives Tunnel restart; exact 300000-byte output recovered", flush=True)
 
             snapshot = private_state()
@@ -234,6 +380,8 @@ def main():
             inspect_runtime(auth)
             assert probe("after-rejected-key")["serverInfo"]["name"] == "ai-server-agent"
             print("PASS rejected upstream key restores prior live binding", flush=True)
+            if os.environ.get("ASA_TUNNEL_LEGACY_ACCEPTANCE") == "1":
+                reject_late_historical_install(env, tmp, snapshot, auth)
             # Same-version state-preserving reinstall exercises the real
             # installer with the exact already-built binary and no code shim.
             pace()
@@ -263,9 +411,7 @@ def main():
             # the retained binding on the exact current source candidate.
             if os.environ.get("ASA_TUNNEL_LEGACY_ACCEPTANCE") == "1":
                 pace()
-                legacy_env = dict(env, AI_SERVER_AGENT_UPDATE_CHANNEL="stable",
-                                  AI_SERVER_AGENT_VERSION="v0.1.33", AI_SERVER_AGENT_REF="v0.1.33")
-                legacy_env.pop("AI_SERVER_AGENT_BINARY", None)
+                legacy_env = legacy_environment(env)
                 execute([MANAGER, "update"], env=legacy_env, timeout=300)
                 assert provider() == "local" and not UNIT.exists() and not JOURNAL.exists()
                 assert pid(TUNNEL) == 0
@@ -279,11 +425,38 @@ def main():
                 assert private_state() == snapshot
                 print("PASS immutable pre-Tunnel Stable rollback and explicit compatible reactivation", flush=True)
             pace()
+            before = tuple(pid(service) for service in CORE)
+            config_bytes = (CONFIG / "config.json").read_bytes()
+            store_bytes = STORE.read_bytes()
+            port = local_port()
             execute([MANAGER, "configure-local"], env=env)
-            assert pid(TUNNEL) == 0 and provider() == "local"
+            assert_tunnel_disabled()
+            assert provider() == "local"
+            assert tuple(pid(service) for service in CORE) == before
+            assert (CONFIG / "config.json").read_bytes() == config_bytes
+            assert STORE.read_bytes() == store_bytes
             assert (SECRETS / "local-authorization").read_bytes().strip() == auth
+            direct_probe(auth, port)
+            execute(["systemctl", "restart", CORE[0]])
+            assert_tunnel_disabled()
+            direct_probe(auth, port)
+            print("PASS same-listener Local switch preserves config/store/core PIDs; disabled Tunnel stays stopped after core restart", flush=True)
+            execute(["/bin/bash", "-c", WRAPPER], env=env)
+            wait_native_ready()
+            before = tuple(pid(service) for service in CORE)
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                new_port = listener.getsockname()[1]
+            assert new_port != port
+            pace()
+            execute([MANAGER, "configure-local"], env=dict(env, AI_SERVER_AGENT_PORT=str(new_port)))
+            assert_tunnel_disabled()
+            assert provider() == "local" and local_port() == new_port
+            assert all(old != pid(service) for old, service in zip(before, CORE))
+            assert STORE.read_bytes() == store_bytes
+            direct_probe(auth, new_port)
             core_healthy()
-            print("PASS switch to Local stops Runtime, retains configuration", flush=True)
+            print("PASS changed Local port activates new listener and restarts core only when needed", flush=True)
             # Verify actual local purge instead of relying on the outer CI
             # cleanup's best-effort path. The remote fixture receives no CRUD.
             execute(["/usr/local/lib/ai-server-agent/uninstall.sh", "--purge"], env=env)
@@ -294,11 +467,12 @@ def main():
         finally:
             # Preserve original failure, and do not attempt --now on a
             # never-loaded unit. CI's outer cleanup handles core state.
-            if job is not None:
+            if operation_started:
                 (workspace / "release").touch()
                 # The worker command has its own bounded termination path.
                 try:
-                    tool("job-stop-cleanup", "job_stop", {"job_id": job})
+                    if job is not None:
+                        tool("job-stop-cleanup", "job_stop", {"job_id": job})
                 except Exception:
                     print("Fixture job cleanup not verified; disposable runner owns remaining state.", flush=True)
             else:

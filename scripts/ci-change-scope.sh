@@ -4,7 +4,7 @@ set -Eeuo pipefail
 # One plan for local and hosted validation. Unknown/shared inputs stay conservative.
 flags=(runtime_changed go_changed binary_changed native_test_changed lsp_changed browser_flow_changed
   terminal_changed transfer_changed sql_changed shell_changed platform_changed platform_policy_changed debian_changed
-  arm64_lifecycle_changed cloudflare_security_changed root_trust_security_changed
+  arm64_lifecycle_changed tunnel_lifecycle_changed cloudflare_security_changed root_trust_security_changed
   stable_provenance_changed stable_update_trust_changed operator_changed
   credential_changed credential_compatibility_changed credential_rollback_changed credential_activation_changed shell_dap_changed browser_client_changed
   installed_profile_changed installed_runtime_changed installed_console_changed installed_go_changed
@@ -53,6 +53,11 @@ set_operator(){
   root_runtime_changed=true
 }
 
+set_tunnel_lifecycle(){
+  tunnel_lifecycle_changed=true
+  arm64_lifecycle_changed=true
+  installed_lifecycle_changed=true
+}
 set_installation(){
   root_install_changed=true
   root_cloudflare_handoff_changed=true
@@ -337,26 +342,32 @@ classify_paths(){
       internal/executor/*|internal/mcp/*|internal/systemexec/*|cmd/*)
         set_shared_control ;;
       install.sh)
+        set_tunnel_lifecycle
         runtime_changed=true; shell_changed=true; platform_changed=true; platform_policy_changed=true; debian_changed=true
         arm64_lifecycle_changed=true; stable_installer_changed=true
         stable_update_trust_changed=true; source_ref_changed=true
         release_artifact_changed=true
         set_installation ;;
-      manage.sh|tunnel.sh|tests/openai_tunnel.sh|tests/openai_tunnel_native.py|tests/openai_tunnel_installed.py)
+      manage.sh|tunnel.sh)
         runtime_changed=true; shell_changed=true
         if [ "$menu_labels_only" = true ]; then
           operator_presentation_changed=true
         else
-          arm64_lifecycle_changed=true
+          set_tunnel_lifecycle
           cloudflare_security_changed=true; cloudflare_guidance_changed=true; cloudflare_pagination_changed=true; stable_update_trust_changed=true
           set_installation
         fi ;;
+      tests/openai_tunnel.sh|tests/openai_tunnel_native.py|tests/openai_tunnel_installed.py)
+        runtime_changed=true; shell_changed=true
+        set_tunnel_lifecycle ;;
       update.sh)
+        set_tunnel_lifecycle
         runtime_changed=true; shell_changed=true
         stable_update_trust_changed=true; source_ref_changed=true
         root_install_changed=true; credential_changed=true
         credential_activation_changed=true ;;
       uninstall.sh|ensure-lifecycle-lock.sh)
+        set_tunnel_lifecycle
         runtime_changed=true; shell_changed=true; arm64_lifecycle_changed=true
         root_install_changed=true
         installed_lifecycle_changed=true ;;
