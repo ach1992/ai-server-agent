@@ -83,7 +83,7 @@ func TestSemanticReportRetentionFailurePreservesEvidence(t *testing.T) {
 	checked := false
 	s.syncSpoolReserveCheckTestHook = func(_ string, reserve int64) (bool, int64, error) {
 		checked = true
-		if want := jobAuditSafetyReserveAtStartup(s.cfg) + int64(len(raw)); reserve != want {
+		if want := requireJobStorageReserve(t, s.cfg) + int64(len(raw)); reserve != want {
 			t.Fatalf("known report reserved %d; want %d", reserve, want)
 		}
 		return false, 12345, nil
@@ -276,4 +276,16 @@ func TestInspectionReportRetentionReusesBoundedCancelableAdmission(t *testing.T)
 		t.Fatalf("unexpected retained artifacts: %d", logs)
 	}
 	t.Log("REPORT_RETENTION_ADMISSION_PASS active=2 waiters=2 excess_refused=true canceled=2 recovered=2 leaked=0")
+}
+
+func TestRepositoryDeliveryFailureKeepsUnconsumedCursor(t *testing.T) {
+	next := "next"
+	resp := Response{OK: true, Status: "partial", RepositoryScanRoot: "/work", RepositoryAfter: "before", RepositoryNextAfter: &next, Repositories: []RepositoryState{{Root: "/work/repo"}}}
+	got := responseDeliveryFailure(resp, "response_too_large", "oversized")
+	if got.OK || got.RepositoryNextAfter == nil || *got.RepositoryNextAfter != "before" || !got.DiscoveryTruncated || !strings.Contains(got.OperatorHint, "Do not advance") {
+		t.Fatalf("lost continuation: %+v", got)
+	}
+	if *resp.RepositoryNextAfter != "next" {
+		t.Fatal("original response mutated")
+	}
 }

@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -24,9 +27,7 @@ const (
 	repositoryOperationTimeout = 30 * time.Second
 	maxGitMetadataBytes        = 1 << 20
 	maxGitStderrBytes          = 4096
-	maxRepositoryResults       = 64
-	maxRepositoryMarkers       = 128
-	maxRepositoryScanDepth     = 4
+	defaultRepositoryPageSize  = 64
 	maxStatusEntries           = 10000
 )
 
@@ -757,61 +758,73 @@ func repositoryIdentityMatches(state RepositoryState, requested string) bool {
 	return false
 }
 
-func repositoryDepth(root, path string) int {
-	rel, err := filepath.Rel(root, path)
-	if err != nil || rel == "." {
+// Discovery is an ordered, resumable observation, not a workspace snapshot.
+// Compare directory components in WalkDir order, not whole path strings:
+// e.g. a/x precedes a- even though '/' sorts after '-'.
+func discoveryOrder(a, b string) int {
+	if a == b {
 		return 0
 	}
-	return len(strings.Split(rel, string(filepath.Separator)))
+	if a == "." {
+		return -1
+	}
+	if b == "." {
+		return 1
+	}
+	aa, bb := strings.Split(a, string(filepath.Separator)), strings.Split(b, string(filepath.Separator))
+	for i := 0; i < min(len(aa), len(bb)); i++ {
+		if c := strings.Compare(aa[i], bb[i]); c != 0 {
+			return c
+		}
+	}
+	return len(aa) - len(bb)
 }
 
-func (s *Server) repositoryMarkers() ([]string, bool, error) {
-	root, err := s.workspaceRoot()
-	if err != nil {
-		return nil, false, err
-	}
-	var markers []string
-	truncated := false
-	if _, markerErr := os.Lstat(filepath.Join(root, ".git")); markerErr == nil {
-		markers = append(markers, root)
-	}
-	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if !entry.IsDir() {
-			return nil
-		}
-		if path != root {
-			depth := repositoryDepth(root, path)
-			if depth > maxRepositoryScanDepth {
-				return filepath.SkipDir
-			}
-			switch entry.Name() {
-			case ".git", "node_modules", "vendor", ".cache", ".config", ".local", ".toolchains":
-				return filepath.SkipDir
-			}
-			if strings.HasPrefix(entry.Name(), ".") {
-				return filepath.SkipDir
-			}
-			if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
-				if len(markers) >= maxRepositoryMarkers {
-					truncated = true
-					return filepath.SkipDir
-				}
-				markers = append(markers, path)
-				return filepath.SkipDir
-			}
-		}
-		return nil
-	})
-	sort.Strings(markers)
-	return markers, truncated, err
+func discoveryCursorPrefix(root, filter string) string {
+	return fmt.Sprintf("v1.%x.", sha256.Sum256([]byte(root+"\x00"+filter)))
 }
+func discoveryCursor(root, filter, path string) string {
+	return discoveryCursorPrefix(root, filter) + base64.RawURLEncoding.EncodeToString([]byte(path))
+}
+func decodeDiscoveryCursor(root, filter, cursor string) (string, error) {
+	if cursor == "" {
+		return "", nil
+	}
+	prefix := discoveryCursorPrefix(root, filter)
+	if !strings.HasPrefix(cursor, prefix) {
+		return "", errors.New("repository discovery cursor does not match scope or filter")
+	}
+	b, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(cursor, prefix))
+	path := string(b)
+	if err != nil || path == "" || filepath.IsAbs(path) || filepath.Clean(path) != path || !withinPath(".", path) || strings.ContainsRune(path, 0) {
+		return "", errors.New("invalid repository discovery cursor")
+	}
+	return path, nil
+}
+
+var errDiscoveryPage = errors.New("repository discovery page complete")
 
 func (s *Server) repositoryDiscoverContext(parent context.Context, req Request) Response {
 	if _, err := exec.LookPath("git"); err != nil {
 		return repositoryError("git_unavailable", "environment", errGitUnavailable.Error(), false)
+	}
+	root, err := s.workspaceRoot()
+	if err == nil && req.RepositoryPath != "" {
+		root, err = s.workspacePath(req.RepositoryPath, true)
+	}
+	if err != nil {
+		return repositoryError("invalid_repository_path", "validation", err.Error(), false)
+	}
+	after, err := decodeDiscoveryCursor(root, req.RemoteIdentity, req.RepositoryAfter)
+	if err != nil {
+		return repositoryError("invalid_discovery_page", "validation", err.Error(), false)
+	}
+	if req.Limit < 0 {
+		return repositoryError("invalid_discovery_page", "validation", "negative limit", false)
+	}
+	limit := req.Limit
+	if limit == 0 {
+		limit = defaultRepositoryPageSize
 	}
 	release, blocked := s.admitWorker(parent)
 	if blocked != nil {
@@ -821,49 +834,159 @@ func (s *Server) repositoryDiscoverContext(parent context.Context, req Request) 
 	ctx, cancel := context.WithTimeout(parent, repositoryOperationTimeout)
 	defer cancel()
 
-	markers, truncated, err := s.repositoryMarkers()
-	if err != nil {
-		return repositoryError("workspace_scan_failed", "state", "workspace repository scan failed", true)
-	}
+	resp := Response{OK: true, Status: "complete", RepositoryScanRoot: root, RepositoryAfter: req.RepositoryAfter}
+	last := req.RepositoryAfter
 	seen := map[string]bool{}
-	var repositories []RepositoryState
-	var discoveryErrors []RepositoryDiscoveryError
-	for _, marker := range markers {
-		state, code, err := s.inspectRepository(ctx, marker, false)
+	// The configured text response budget is a target for a usable page,
+	// not a maximum repository size. Always allow one item so a large
+	// repository can be inspected through the existing retained artifact.
+	budget := max(1, min(s.cfg.EffectiveRuntime().TextFallbackBytes, maxExecutorResponseBytes)-2048)
+	used := 0
+	full := func() bool { return len(resp.Repositories)+len(resp.RepositoryErrors) >= limit }
+	addError := func(path, code string, cause error) error {
+		item := RepositoryDiscoveryError{Path: path, ErrorCode: code}
+		if cause != nil {
+			detail, omitted := secretoutput.BoundedDiagnosticText(cause.Error(), maxGitStderrBytes)
+			item.Error = detail
+			if omitted > 0 {
+				item.Error += " [diagnostic truncated]"
+			}
+		}
+		raw, _ := json.Marshal(item)
+		if used > 0 && used+len(raw)+1 > budget {
+			return errDiscoveryPage
+		}
+		resp.RepositoryErrors = append(resp.RepositoryErrors, item)
+		used += len(raw) + 1
+		return nil
+	}
+	walkErr := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
 		if err != nil {
-			discoveryErrors = append(discoveryErrors, RepositoryDiscoveryError{Path: marker, ErrorCode: code})
-			continue
+			return err
 		}
-		if state.LinkedWorktree && state.MainWorktree != "" {
+		// Skip previously consumed subtrees but still traverse ancestors of the
+		// cursor. A deleted cursor does not cause a restart or skip later siblings.
+		previous := after != "" && discoveryOrder(rel, after) <= 0
+		ancestor := after != "" && withinPath(rel, after)
+		if previous && !ancestor {
+			if entry != nil && entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if walkErr != nil {
+			if full() {
+				return errDiscoveryPage
+			}
+			if err := addError(path, "workspace_scan_failed", walkErr); err != nil {
+				return err
+			}
+			// A read error on an already visited ancestor must not move the cursor
+			// backwards. The caller has explicit evidence of incomplete coverage.
+			if !previous {
+				last = discoveryCursor(root, req.RemoteIdentity, rel)
+			}
+			return nil
+		}
+		if !entry.IsDir() {
+			return nil
+		}
+		if path != root {
+			switch entry.Name() {
+			case "node_modules", "vendor":
+				return filepath.SkipDir
+			}
+			if strings.HasPrefix(entry.Name(), ".") {
+				return filepath.SkipDir
+			}
+		}
+		if previous {
+			// The original scan never descends into a non-root repository.
+			if path != root {
+				if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if full() {
+			return errDiscoveryPage
+		}
+		_, markerErr := os.Lstat(filepath.Join(path, ".git"))
+		if markerErr != nil {
+			if !os.IsNotExist(markerErr) {
+				if err := addError(path, "repository_marker_unreadable", markerErr); err != nil {
+					return err
+				}
+			}
+			last = discoveryCursor(root, req.RemoteIdentity, rel)
+			return nil
+		}
+		state, code, inspectErr := s.inspectRepository(ctx, path, false)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if inspectErr == nil && state.Root != path {
+			code, inspectErr = "repository_marker_mismatch", errors.New("Git marker resolves to a different worktree")
+		}
+		if inspectErr == nil && state.LinkedWorktree && state.MainWorktree != "" {
 			mainState, mainCode, mainErr := s.inspectRepository(ctx, state.MainWorktree, false)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if mainErr != nil {
-				discoveryErrors = append(discoveryErrors, RepositoryDiscoveryError{Path: state.MainWorktree, ErrorCode: mainCode})
-				continue
+				code, inspectErr = mainCode, mainErr
+			} else if mainState.CommonGitDir != state.CommonGitDir {
+				code, inspectErr = "repository_identity_mismatch", errors.New("worktree identity changed")
+			} else {
+				state = mainState
 			}
-			if mainState.CommonGitDir != state.CommonGitDir {
-				discoveryErrors = append(discoveryErrors, RepositoryDiscoveryError{Path: marker, ErrorCode: "repository_identity_mismatch"})
-				continue
+		}
+		if inspectErr != nil {
+			if err := addError(path, code, inspectErr); err != nil {
+				return err
 			}
-			state = mainState
+		} else if !seen[state.CommonGitDir] && repositoryIdentityMatches(state, req.RemoteIdentity) {
+			raw, err := json.Marshal(state)
+			if err != nil {
+				return err
+			}
+			if used > 0 && used+len(raw)+1 > budget {
+				return errDiscoveryPage
+			}
+			resp.Repositories = append(resp.Repositories, state)
+			used += len(raw) + 1
+			seen[state.CommonGitDir] = true
 		}
-		if seen[state.CommonGitDir] || !repositoryIdentityMatches(state, req.RemoteIdentity) {
-			continue
+		last = discoveryCursor(root, req.RemoteIdentity, rel)
+		if path != root {
+			return filepath.SkipDir
 		}
-		seen[state.CommonGitDir] = true
-		if len(repositories) >= maxRepositoryResults {
-			truncated = true
-			break
+		return nil
+	})
+	sort.Slice(resp.Repositories, func(i, j int) bool { return resp.Repositories[i].Root < resp.Repositories[j].Root })
+	if walkErr != nil {
+		resp.RepositoryNextAfter = &last
+		resp.DiscoveryTruncated = true
+		resp.Status = "partial"
+		if !errors.Is(walkErr, errDiscoveryPage) {
+			resp.OperatorHint = "Discovery stopped before completing the scope. Continue with next_after and the same path/filter; if the cursor did not advance, retry or select a narrower path."
+			resp.TimedOut = errors.Is(walkErr, context.DeadlineExceeded)
 		}
-		repositories = append(repositories, state)
 	}
-	sort.Slice(repositories, func(i, j int) bool { return repositories[i].Root < repositories[j].Root })
-	return Response{
-		OK:                 true,
-		Status:             "complete",
-		Repositories:       repositories,
-		RepositoryErrors:   discoveryErrors,
-		DiscoveryTruncated: truncated,
+	if len(resp.RepositoryErrors) > 0 {
+		resp.DiscoveryTruncated = true
+		resp.Status = "partial"
 	}
+	// A single legitimate record (or cursor/path metadata) may exceed the
+	// text budget. Retain the exact serialized page, including both cursors,
+	// scope and errors. Do not advertise the forward cursor outside that
+	// artifact: the client must consume its data before advancing.
+	return s.retainInventoryPage(parent, resp, "repository", true)
 }
 
 func (s *Server) repositoryInspectContext(parent context.Context, req Request) Response {

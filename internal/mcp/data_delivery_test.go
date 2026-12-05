@@ -201,3 +201,12 @@ func TestCompactTextResponsePreservesJSON(t *testing.T) {
 	}
 	t.Logf("fixture pretty=%d compact=%d bytes; semantic equality", len(pretty), len(body))
 }
+
+func TestRepositoryTextFallbackDoesNotAdvertiseUnconsumedCursor(t *testing.T) {
+	next := "unconsumed-next"
+	resp := executor.Response{OK: true, Status: "partial", RepositoryScanRoot: "/work", RepositoryAfter: "before", RepositoryNextAfter: &next, Repositories: []executor.RepositoryState{{Root: strings.Repeat("x", 60000)}}}
+	text, structured := fallbackText(t, resp)
+	if !strings.Contains(text, "retry the same path, filter and after") || strings.Contains(text, next) || structured.RepositoryNextAfter == nil || *structured.RepositoryNextAfter != next {
+		t.Fatalf("unsafe repository projection: %s", text)
+	}
+}

@@ -195,7 +195,7 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, field := range []string{"workspace", "kind"} {
+			for _, field := range []string{"workspace", "kind", "after", "limit"} {
 				if !strings.Contains(string(in), `"`+field+`"`) {
 					t.Fatalf("runtime_list schema missing %s: %s", field, in)
 				}
@@ -207,7 +207,7 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, field := range []string{"runtime_entries", "runtime_capacity", "truncated", "generated_at"} {
+			for _, field := range []string{"runtime_entries", "runtime_capacity", "truncated", "generated_at", "runtime_next_after"} {
 				if !strings.Contains(string(out), `"`+field+`"`) {
 					t.Fatalf("runtime_list output missing %s: %s", field, out)
 				}
@@ -371,8 +371,16 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 				t.Fatal("repository_discover must remain local-only")
 			}
 			in, _ := json.Marshal(tool.InputSchema)
-			if !strings.Contains(string(in), "\"remote_identity\"") {
-				t.Fatalf("repository_discover input schema missing remote_identity: %s", in)
+			for _, field := range []string{"remote_identity", "path", "after", "limit"} {
+				if !strings.Contains(string(in), `"`+field+`"`) {
+					t.Fatalf("repository_discover input schema missing %q: %s", field, in)
+				}
+			}
+			out, _ := json.Marshal(tool.OutputSchema)
+			for _, field := range []string{"repository_scan_root", "repository_after", "repository_next_after", "discovery_truncated", "repository_errors"} {
+				if !strings.Contains(string(out), `"`+field+`"`) {
+					t.Fatalf("repository_discover output schema missing %q: %s", field, out)
+				}
 			}
 		case "repository_inspect":
 			foundRepositoryInspect = true

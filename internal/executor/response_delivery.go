@@ -69,6 +69,8 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	omit("approval", resp.Approval != nil)
 	outputOmitted := resp.Output != "" || resp.BytesReturned > 0
 	eventsOmitted := len(resp.TerminalEvents) != 0
+	runtimeOmitted := len(resp.RuntimeEntries) > 0
+	repositoriesOmitted := len(resp.Repositories)+len(resp.RepositoryErrors) > 0
 	if resp.Output != "" {
 		resp.Truncated = true
 	}
@@ -112,6 +114,15 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	}
 	if resp.Stderr != nil && resp.Stderr.JobID != "" {
 		hint += " Retrieve the separately retained stderr using stderr.job_id."
+	}
+	if resp.RuntimeCapacity != nil && runtimeOmitted {
+		resp.RuntimeNextAfter = &resp.RuntimeAfter
+		hint += " Runtime page omitted; retry the same filters and after with a smaller limit. Do not advance over undelivered items."
+	}
+	if resp.RepositoryScanRoot != "" && repositoriesOmitted {
+		resp.RepositoryNextAfter = &resp.RepositoryAfter
+		resp.DiscoveryTruncated = true
+		hint += " Repository page omitted; retry the same path, filter and after with a smaller limit. Do not advance over undelivered items."
 	}
 	if resp.RequestedCursor != nil && eventsOmitted {
 		resp.NextCursor = *resp.RequestedCursor
@@ -216,4 +227,37 @@ func (s *Server) spoolWorkerReport(ctx context.Context, resp Response, budget in
 	}
 	resp.JobID = artifact.JobID
 	return resp
+}
+
+// Retain the exact typed inventory page only when its text representation
+// cannot fit. The artifact includes scope, input and forward cursor. The
+// compact envelope never advances an unconsumed cursor.
+func (s *Server) retainInventoryPage(ctx context.Context, resp Response, kind string, workerHeld bool) Response {
+	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return workerReportRetentionFailure(resp, err)
+	}
+	if len(raw)+512 <= budget {
+		return resp
+	}
+	report := Response{OK: resp.OK, Status: resp.Status, Output: string(raw), OutputEncoding: "json"}
+	if workerHeld {
+		report = s.spoolWorkerReport(ctx, report, budget)
+	} else {
+		report = s.retainInspectionReport(ctx, report)
+	}
+	if report.JobID == "" {
+		resp.OutputRecoveryError = report.OutputRecoveryError
+		return resp
+	}
+	return Response{
+		OK: resp.OK, Status: "output_incomplete", JobID: report.JobID,
+		ExitCode: -1, OutputEncoding: "json", JSONStatus: "incomplete",
+		BytesSeen: int64(len(raw)), OmittedBytes: int64(len(raw)), Truncated: true,
+		Delivery: &ResponseDelivery{OriginalOK: resp.OK, OriginalStatus: resp.Status,
+			OriginalErrorCode: resp.ErrorCode, OriginalErrorClass: resp.ErrorClass,
+			OriginalReasonCode: resp.ReasonCode, OmittedFields: []string{kind + "_page"}},
+		OperatorHint: "Complete " + kind + " inventory page retained as JSON. Read job_output from offset=0 through EOF; the artifact contains exact identities, input and forward cursor. Consume it before continuing discovery.",
+	}
 }

@@ -374,10 +374,7 @@ func TestPersistentConfigured64TaskServiceInventoryAndDownscale(t *testing.T) {
 		after.RuntimeCapacity.TasksActive != 64 || after.RuntimeCapacity.ServicesActive != 64 {
 		t.Fatalf("downscale hid surviving jobs: %+v", after)
 	}
-	want := jobStateSafetyReserveBytesForLimits(64, 64)
-	if want != 1600<<20 {
-		t.Fatalf("unexpected max-slot disk reserve: %d", want)
-	}
+	want := jobStateOverheadBytes + 128*(maxJobLogBytes+jobLogHeaderSize)
 	for _, kind := range []string{"task", "service"} {
 		var reserve int64
 		blocked := persistentJobAdmissionResponseWithReserveCheckAndLimits(jobs, 1, 1, kind,
@@ -388,7 +385,7 @@ func TestPersistentConfigured64TaskServiceInventoryAndDownscale(t *testing.T) {
 			t.Fatalf("downscaled %s admission did not fail early: %+v reserve=%d", kind, blocked, reserve)
 		}
 	}
-	if audit := jobAuditSafetyReserveAtStartup(s.cfg); audit != want {
+	if audit := requireJobStorageReserve(t, s.cfg); audit != want {
 		t.Fatalf("downscale audit reserve %d must include surviving 128 jobs (%d)", audit, want)
 	}
 }
@@ -406,7 +403,7 @@ func TestPersistentServiceConfiguredAdmissionDiskAndAuditFallback(t *testing.T) 
 	s.cfg.Runtime = &runtime
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	mockActiveUnits(t)
-	if got := jobAuditSafetyReserveAtStartup(s.cfg); got != jobStateSafetyReserveBytesForLimits(6, 3) {
+	if got := requireJobStorageReserve(t, s.cfg); got != jobStateOverheadBytes {
 		t.Fatalf("healthy default audit reserve %d ignored low configured capacity", got)
 	}
 	ids := []string{"1", "2"}
@@ -418,7 +415,7 @@ func TestPersistentServiceConfiguredAdmissionDiskAndAuditFallback(t *testing.T) 
 	var gotReserve int64
 	canAdmit := persistentJobAdmissionResponseWithReserveCheckAndLimits(jobs, 6, 3, "service",
 		func(_ string, required int64) (bool, int64, error) { gotReserve = required; return true, required, nil })
-	if canAdmit != nil || gotReserve != jobStateSafetyReserveBytesForLimits(6, 3) {
+	if canAdmit != nil || gotReserve != jobStateOverheadBytes+3*(maxJobLogBytes+jobLogHeaderSize) {
 		t.Fatalf("third service refused or reservation wrong: %+v reserve=%d", canAdmit, gotReserve)
 	}
 	fixtureRuntimeClaim(t, claims, "3", "owner", "service", workspace, now)
@@ -428,7 +425,7 @@ func TestPersistentServiceConfiguredAdmissionDiskAndAuditFallback(t *testing.T) 
 		t.Fatalf("fourth service admitted: %+v", blocked)
 	}
 	runtime.PersistentServiceSlots = 1
-	if got := jobAuditSafetyReserveAtStartup(s.cfg); got != jobStateSafetyReserveBytesForLimits(6, 3) {
+	if got := requireJobStorageReserve(t, s.cfg); got != jobStateOverheadBytes+3*(maxJobLogBytes+jobLogHeaderSize) {
 		t.Fatalf("audit reserve lost service high-water after downscale: %d", got)
 	}
 	mockBin := t.TempDir()
@@ -438,7 +435,7 @@ exit 9
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", mockBin+":"+os.Getenv("PATH"))
-	if got := jobAuditSafetyReserveAtStartup(s.cfg); got != jobStateSafetyReserveBytesForLimits(64, 64) {
+	if got := requireJobStorageReserve(t, s.cfg); got != legacyUnknownJobReserve() {
 		t.Fatalf("unknown systemd inventory lowered audit safety reserve: %d", got)
 	}
 }
@@ -483,14 +480,10 @@ func TestPersistentTaskDownscalePreservesIndependentServicesAndReserve(t *testin
 		got.ErrorCode != "resource_limit" || got.Status != "busy" {
 		t.Fatalf("new task admitted after downscale: %+v", got)
 	}
-	// Sixty-four bounded logs can survive a downscale, but a small host with
-	// the default limits must not reserve storage for 128 unrequested jobs.
-	full := jobStateSafetyReserveBytesFor(maxActivePersistentJobs)
-	if full != 1112<<20 || jobStateSafetyReserveBytesFor(1) != 608<<20 ||
-		jobStateSafetyReserveBytesForActive(1, maxActivePersistentJobs) != full ||
-		jobStateSafetyReserveBytesForActive(maxActivePersistentJobs, 1) != full {
-		t.Fatalf("reserve fell below old running task exposure: %d", jobStateSafetyReserveBytesForActive(1, maxActivePersistentJobs))
-	}
+	// All 64 existing unallocated legacy stdout rings remain accounted for,
+	// but completed history and unused slots are not reserved twice.
+	full := jobStateOverheadBytes + int64(maxActivePersistentJobs+1)*(maxJobLogBytes+jobLogHeaderSize)
+
 	var pressureReserve int64
 	pressure := persistentJobAdmissionResponseWithReserveCheck(jobs, 1, "service", func(_ string, required int64) (bool, int64, error) {
 		pressureReserve = required
@@ -505,8 +498,8 @@ func TestPersistentTaskDownscalePreservesIndependentServicesAndReserve(t *testin
 		if got := persistentAdmissionWithTestDisk(jobs, 1, "service", &required); got != nil {
 			t.Fatalf("service %d blocked by old active tasks: %+v", service, got)
 		}
-		if required != full {
-			t.Fatalf("service %d reserve %d ignores 64 active tasks, want %d", service, required, full)
+		if want := full + int64(service-1)*(maxJobLogBytes+jobLogHeaderSize); required != want {
+			t.Fatalf("service %d reserve %d ignores live legacy rings, want %d", service, required, want)
 		}
 		id := fmt.Sprint(maxActivePersistentJobs + service)
 		fixtureRuntimeClaim(t, claims, id, "owner", "service", workspace, now)

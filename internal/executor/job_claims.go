@@ -47,8 +47,7 @@ func (s *Server) cleanupStalePrelaunchClaims(jobsDir, claimsDir string, now time
 			return err
 		}
 		if evidence {
-			claim.State = "started"
-			if err := updateJobClaim(path, claim); err != nil {
+			if err := s.publishStartedJobClaim(path, claim); err != nil {
 				return err
 			}
 			if !active {

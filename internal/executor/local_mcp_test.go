@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ach1992/ai-server-agent/internal/config"
 	"github.com/ach1992/ai-server-agent/internal/localmcp"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -33,6 +35,14 @@ func runLocalMCPFixture() int {
 		addEcho("new_tool")
 		return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
 	})
+	server.AddTool(&mcp.Tool{Name: "add_large_catalog", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		for i := 0; i < 362; i++ {
+			server.AddTool(&mcp.Tool{Name: "catalog_" + strconv.Itoa(i), Description: strings.Repeat("fixture contract ", 142), InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
+			})
+		}
+		return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
+	})
 	server.AddTool(&mcp.Tool{Name: "identity", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]any{"uid": os.Geteuid(), "home": os.Getenv("HOME")}}, nil
 	})
@@ -42,6 +52,18 @@ func runLocalMCPFixture() int {
 	server.AddTool(&mcp.Tool{Name: "large", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]any{"payload": strings.Repeat("x", maxSyncOutputBytes+1000)}}, nil
 	})
+	for _, name := range []string{"overspool", "large_tool_error"} {
+		server.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			n := maxSyncOutputBytes + 8192
+			if name == "overspool" {
+				n = 8 << 20
+			}
+			if err := os.WriteFile("local-mcp-"+name+"-executed", []byte("once"), 0600); err != nil {
+				return nil, err
+			}
+			return &mcp.CallToolResult{IsError: name == "large_tool_error", StructuredContent: map[string]any{"payload": strings.Repeat("x", n)}}, nil
+		})
+	}
 	server.AddTool(&mcp.Tool{Name: "diagnostic", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		_, _ = io.WriteString(os.Stderr, "fixture dependency warning; token=fixture-diagnostic-value\n")
 		return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
@@ -70,6 +92,87 @@ func localMCPRequest(t *testing.T, s *Server, owner Request, op string, target *
 	owner.LocalMCP = &LocalMCPSpec{Operation: op, Target: target, Tool: tool, Arguments: args}
 	owner.TimeoutMS = 8000
 	return s.localMCPAction(context.Background(), owner)
+}
+
+func recoverLocalMCPJSON(t *testing.T, s *Server, r Response) []byte {
+	t.Helper()
+	if len(r.JSONOutput) > 0 {
+		return r.JSONOutput
+	}
+	if r.JobID == "" {
+		t.Fatalf("missing recovery ID: %s", r.Error)
+	}
+	var raw []byte
+	for offset := int64(0); ; {
+		page := s.jobOutputBounded(Request{JobID: r.JobID, Offset: offset, Limit: 16384})
+		if !page.OK || page.NextOffset == nil || page.EOF == nil {
+			t.Fatalf("invalid recovery page: offset=%d ok=%t error=%q", offset, page.OK, page.Error)
+		}
+		switch page.OutputEncoding {
+		case "utf-8":
+			raw = append(raw, page.Output...)
+		case "base64":
+			b, err := base64.StdEncoding.DecodeString(page.Output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = append(raw, b...)
+		default:
+			t.Fatalf("unexpected output encoding %q", page.OutputEncoding)
+		}
+		if *page.EOF {
+			break
+		}
+		if *page.NextOffset <= offset {
+			t.Fatal("recovery did not advance")
+		}
+		offset = *page.NextOffset
+	}
+	if !json.Valid(raw) || int64(len(raw)) != r.BytesSeen {
+		t.Fatalf("retained JSON incomplete: recovered=%d declared=%d", len(raw), r.BytesSeen)
+	}
+	return raw
+}
+
+func TestLocalMCPLargeCatalogCompactRecovery(t *testing.T) {
+	s, owner, _ := testStdioBroker(t)
+	if err := os.Mkdir(filepath.Join(s.cfg.StateDir, "jobs"), 0711); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := localMCPRequest(t, s, owner, "open", &localmcp.Target{Executable: exe, Args: []string{"local-mcp-fixture"}}, "", nil)
+	if !open.OK {
+		t.Fatalf("open: %s", open.Error)
+	}
+	owner.SessionID = open.SessionID
+	defer localMCPRequest(t, s, owner, "close", nil, "", nil)
+	if r := localMCPRequest(t, s, owner, "call", nil, "add_large_catalog", json.RawMessage("{}")); !r.OK {
+		t.Fatalf("populate: %s", r.Error)
+	}
+	r := localMCPRequest(t, s, owner, "list_tools", nil, "", nil)
+	wire, err := json.Marshal(r)
+	if err != nil || !r.OK || r.JobID == "" || !r.Truncated || r.BytesSeen < 700000 || len(wire) > s.cfg.EffectiveRuntime().TextFallbackBytes || r.BytesReturned != 0 {
+		t.Fatalf("large catalog not compact: ok=%t bytes=%d wire=%d id=%q returned=%d error=%s", r.OK, r.BytesSeen, len(wire), r.JobID, r.BytesReturned, r.Error)
+	}
+	var catalog struct {
+		Tools      []struct{ Name string }
+		NextCursor string
+	}
+	if err := json.Unmarshal(recoverLocalMCPJSON(t, s, r), &catalog); err != nil || len(catalog.Tools) < 362 {
+		t.Fatalf("catalog recovery: %v tools=%d", err, len(catalog.Tools))
+	}
+	status := s.jobStatus(Request{JobID: r.JobID})
+	if !status.OK || status.Status != "artifact_available" || status.ExitCode != -1 {
+		t.Fatalf("catalog became process evidence: %+v", status)
+	}
+	r2 := localMCPRequest(t, s, owner, "call", nil, "catalog_361", json.RawMessage("{}"))
+	if !r2.OK || !strings.Contains(r2.Output, "ok") {
+		t.Fatalf("session reuse: %+v", r2)
+	}
+	t.Logf("LOCAL_MCP_CATALOG_RECOVERY_PASS tools=%d raw=%d envelope=%d", len(catalog.Tools), r.BytesSeen, len(wire))
 }
 
 func waitLocalMCPMarker(t *testing.T, path string) {
@@ -561,10 +664,11 @@ func TestLocalMCPInstalledTelyx(t *testing.T) {
 			Tools      []struct{ Name string }
 			NextCursor string
 		}
-		if !r.OK || json.Unmarshal(r.JSONOutput, &page) != nil {
+		if !r.OK || json.Unmarshal(recoverLocalMCPJSON(t, s, r), &page) != nil {
 			t.Fatalf("list: %s", r.Error)
 		}
-		t.Logf("Telyx worker session tools=%d cursor=%q", len(page.Tools), page.NextCursor)
+		wire, _ := json.Marshal(r)
+		t.Logf("TELYX_CATALOG_PASS tools=%d cursor=%q raw=%d envelope=%d retained=%t", len(page.Tools), page.NextCursor, r.BytesSeen, len(wire), r.JobID != "")
 		r = localMCPRequest(t, s, owner, "call", nil, "telyx_status", json.RawMessage("{}"))
 		if !strings.Contains(r.Output, "core_transport_unavailable") {
 			t.Fatalf("actual no-core result: %+v", r)
@@ -594,4 +698,102 @@ func TestLocalMCPInstalledTelyx(t *testing.T) {
 		}
 		check(t, localmcp.Target{Endpoint: "http://localhost:80/mcp", UnixSocket: socket})
 	})
+}
+
+func TestLocalMCPObservedOutcomeSurvivesCaptureFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, status, code string
+		lock, deny               bool
+	}{
+		{"over_limit", "overspool", "completed", "output_limit_exceeded", false, false},
+		{"disk_refusal", "large_tool_error", "tool_error", "output_capture_unavailable", false, true},
+		{"cancel_spool_wait", "large_tool_error", "tool_error", "output_capture_unavailable", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, owner, workspace := testStdioBroker(t)
+			jobs := filepath.Join(s.cfg.StateDir, "jobs")
+			if err := os.Mkdir(jobs, 0711); err != nil {
+				t.Fatal(err)
+			}
+			mockActiveUnits(t)
+			rt := config.DefaultRuntimeSettings()
+			rt.SyncOutputSpoolMiB = 8
+			s.cfg.Runtime = &rt
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := localMCPRequest(t, s, owner, "open", &localmcp.Target{Executable: exe, Args: []string{"local-mcp-fixture"}}, "", nil)
+			if !open.OK {
+				t.Fatalf("open: %+v", open)
+			}
+			owner.SessionID = open.SessionID
+			defer localMCPRequest(t, s, owner, "close", nil, "", nil)
+			if tc.deny {
+				s.syncSpoolReserveCheckTestHook = func(string, int64) (bool, int64, error) { return false, 0, nil }
+			}
+			waiting := make(chan struct{}, 1)
+			if tc.lock {
+				s.syncSpoolWaitTestHook = func() {
+					select {
+					case waiting <- struct{}{}:
+					default:
+					}
+				}
+				s.syncSpoolMu.Lock()
+			}
+			owner.Action = "local_mcp"
+			owner.LocalMCP = &LocalMCPSpec{Operation: "call", Tool: tc.tool, Arguments: json.RawMessage("{}")}
+			owner.TimeoutMS = 8000
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan Response, 1)
+			start := time.Now()
+			go func() { done <- s.localMCPAction(ctx, owner) }()
+			if tc.lock {
+				select {
+				case <-waiting:
+					cancel()
+				case <-time.After(5 * time.Second):
+					s.syncSpoolMu.Unlock()
+					t.Fatal("capture did not reach contended spool lock")
+				}
+			}
+			var r Response
+			select {
+			case r = <-done:
+			case <-time.After(6 * time.Second):
+				if tc.lock {
+					s.syncSpoolMu.Unlock()
+				}
+				t.Fatal("capture did not respect request cancellation")
+			}
+			if tc.lock {
+				s.syncSpoolMu.Unlock()
+			}
+			if r.OK || r.Status != "output_incomplete" || r.ErrorCode != tc.code || r.Delivery == nil || r.Delivery.OriginalStatus != tc.status || r.Delivery.OriginalOK != (tc.status == "completed") || r.SessionID != owner.SessionID || r.LocalMCPIdentity == nil || r.JobID != "" || r.BytesSeen <= 0 || r.BytesSeen != r.BytesReturned+r.OmittedBytes || r.OutputRecoveryError == "" {
+				t.Fatalf("downstream outcome or accounting lost: status=%s code=%s delivery=%+v session=%s bytes=%d/%d/%d error=%q", r.Status, r.ErrorCode, r.Delivery, r.SessionID, r.BytesSeen, r.BytesReturned, r.OmittedBytes, r.Error)
+			}
+			if tc.deny && !strings.Contains(r.OutputRecoveryError, "disk capacity is insufficient") {
+				t.Fatal("disk cause lost")
+			}
+			if tc.lock && !strings.Contains(r.OutputRecoveryError, "context canceled") {
+				t.Fatalf("cancel cause lost: %q", r.OutputRecoveryError)
+			}
+			if _, err := os.Stat(filepath.Join(workspace, "local-mcp-"+tc.tool+"-executed")); err != nil {
+				t.Fatal("downstream execution evidence missing")
+			}
+			if len(syncSpoolMarkerIDs(t, jobs)) != 0 {
+				t.Fatal("partial spool leaked")
+			}
+			status := localMCPRequest(t, s, owner, "status", nil, "", nil)
+			if status.Status != "outcome_uncertain" {
+				t.Fatalf("incomplete framing reused: %+v", status)
+			}
+			if again := localMCPRequest(t, s, owner, "call", nil, tc.tool, json.RawMessage("{}")); again.OK || again.ErrorCode != "local_mcp_session_unavailable" {
+				t.Fatal("unsafe replay")
+			}
+			t.Logf("LOCAL_MCP_CAPTURE_FAILURE_PASS case=%s observed=%s declared=%d returned=%d duration=%s", tc.name, tc.status, r.BytesSeen, r.BytesReturned, time.Since(start))
+		})
+	}
 }

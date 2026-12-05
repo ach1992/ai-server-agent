@@ -521,31 +521,13 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 	if reply.PayloadBytes < 0 {
 		return failure(errors.New("invalid helper payload length"))
 	}
-	capture := newSyncOutputCapture(s)
-	// Preserve the raw reply, including typed content encoded by the SDK.
-	// The same Job output path recovers large payloads.
-	if reply.PayloadBytes > capture.max {
-		r := failure(fmt.Errorf("downstream reply (%d bytes) exceeds configured synchronous retention (%d bytes); downstream status=%s; do not repeat a completed effect", reply.PayloadBytes, capture.max, reply.Status))
-		r.Status = "output_incomplete"
-		r.ErrorCode = "output_limit_exceeded"
-		r.ErrorClass = "data"
-		r.BytesSeen = reply.PayloadBytes
-		r.Truncated = true
-		r.OmittedBytes = reply.PayloadBytes
-		r.JSONStatus = "incomplete"
-		return r
-	}
-	if _, err := io.CopyN(capture, e.localMCPOutput, reply.PayloadBytes); err != nil {
-		r := failure(err)
-		applyOutputResult(&r, capture.preview.Result())
-		r.Truncated = true
-		r.OmittedBytes = max(r.OmittedBytes, reply.PayloadBytes-r.BytesReturned)
-		r.JSONStatus = "incomplete"
-		capture.failure = err
-		_ = capture.Finish(&r, s.cfg.EffectiveRuntime().TextFallbackBytes)
-		return r
-	}
 	r := Response{OK: reply.Status == "completed", Status: reply.Status, SessionID: e.id, Error: reply.Error}
+	e.mu.Lock()
+	identity := e.localMCP.identity
+	e.mu.Unlock()
+	if identity.Transport != "" {
+		r.LocalMCPIdentity = &identity
+	}
 	if request.Spec.Operation == "open" && r.OK {
 		r.LocalMCPIdentity = &LocalMCPIdentity{
 			Transport:           localMCPTransport(request.Spec.Target),
@@ -580,18 +562,81 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 		r.ErrorClass = "data"
 	}
 	r.ReasonCode = r.ErrorCode
+	capture := newSyncOutputCapture(s)
+	capture.ctx = ctx
+	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	// The helper has already obtained the downstream outcome. A storage or
+	// framing error cannot retroactively erase that observation. Only a
+	// fully consumed body leaves the session framing reusable.
+	incomplete := func(cause error, code string, copied int64, framingLost bool) Response {
+		if framingLost {
+			aborted = true
+			e.mu.Lock()
+			e.localMCP.uncertain = true
+			e.mu.Unlock()
+		}
+		applyOutputResult(&r, capture.preview.Result())
+		r.Delivery = &ResponseDelivery{
+			OriginalOK: r.OK, OriginalStatus: r.Status, OriginalErrorCode: r.ErrorCode,
+			OriginalErrorClass: r.ErrorClass, OriginalReasonCode: r.ReasonCode,
+			OmittedFields: []string{"complete_downstream_payload"},
+		}
+		r.OK = false
+		r.Status = "output_incomplete"
+		r.ErrorCode, r.ReasonCode, r.ErrorClass = code, code, "data"
+		r.Error = fmt.Sprintf("downstream reply delivery: %v (captured %d of %d declared bytes)", cause, copied, reply.PayloadBytes)
+		r.OutputRecoveryError = cause.Error()
+		r.BytesSeen = reply.PayloadBytes
+		r.OmittedBytes = max(0, reply.PayloadBytes-r.BytesReturned)
+		r.Truncated = true
+		r.JSONOutput = nil
+		r.JSONStatus = "incomplete"
+		r.OperatorHint = "The downstream reply header was observed. Inspect original outcome and incomplete payload; do not repeat an uncertain or completed effect."
+		if framingLost {
+			r.OperatorHint += " Session framing is incomplete; close this exact session and reopen explicitly if needed."
+		}
+		return r
+	}
+	if reply.PayloadBytes > capture.max {
+		return incomplete(fmt.Errorf("downstream reply exceeds configured synchronous retention (%d bytes)", capture.max), "output_limit_exceeded", 0, true)
+	}
+	// For a known payload size, reserve only its actual declared bytes.
+	capture.max = reply.PayloadBytes
+	copied, err := io.CopyN(capture, e.localMCPOutput, reply.PayloadBytes)
+	if err != nil {
+		capture.failure = err
+		if finishErr := capture.Finish(&r, budget); finishErr != nil {
+			err = finishErr
+		}
+		return incomplete(err, "output_capture_unavailable", copied, true)
+	}
 	applyOutputResult(&r, capture.preview.Result())
 	if reply.PayloadBytes > 0 {
 		setProgramJSONResult(&r)
 	}
-	if err := capture.Finish(&r, s.cfg.EffectiveRuntime().TextFallbackBytes); err != nil {
-		r.OK = false
-		r.Status = "output_incomplete"
-		r.ErrorCode = "output_capture_unavailable"
-		r.ErrorClass = "data"
-		r.Error = err.Error()
-		r.JSONOutput = nil
-		r.JSONStatus = "incomplete"
+	// A downstream response is data, not a process exit. Keep the
+	// existing spool identity, but publish it as a non-process artifact.
+	// The preview was already captured while reading the helper pipe.
+	capture.artifact = reply.PayloadBytes > 0
+	if err := capture.Finish(&r, budget); err != nil {
+		return incomplete(err, "output_capture_unavailable", copied, false)
+	} else if r.JobID != "" {
+		// The exact complete JSON is already durable. A large duplicated
+		// head/tail preview + typed result can exceed an upstream client
+		// envelope even when the Executor frame accepts it. Project only
+		// after successful retention; small results remain inline.
+		wire, marshalErr := json.Marshal(r)
+		if marshalErr != nil || len(wire) > budget {
+			r.Output = ""
+			r.JSONOutput = nil
+			r.JSONStatus = "incomplete"
+			r.Truncated = true
+			r.BytesReturned = 0
+			r.OmittedBytes = r.BytesSeen
+			r.HeadBytes = 0
+			r.TailBytes = 0
+			r.OperatorHint = "Complete downstream JSON retained as a non-process artifact. Use job_output with job_id, offset=0 and a bounded limit; continue using next_offset. Do not repeat the downstream call to recover its result."
+		}
 	}
 	return r
 }

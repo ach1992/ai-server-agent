@@ -2,7 +2,9 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -687,5 +689,138 @@ func TestRepositoryMutationAuditIncludesServerDerivedPrincipal(t *testing.T) {
 	}
 	if strings.Contains(string(b), req.WorktreePath) || strings.Contains(string(b), req.Branch) {
 		t.Fatalf("raw repository mutation identity leaked instead of keyed fingerprint: %s", b)
+	}
+}
+
+func TestRepositoryDiscoveryPagedDeepAndScoped(t *testing.T) {
+	s, root := repositoryTestServer(t)
+	repos := []string{"a/x", "a-", "deep/one/two/three/four/five/six/repo", "z"}
+	for _, p := range repos {
+		initFixtureRepo(t, filepath.Join(root, p))
+	}
+	initFixtureRepo(t, filepath.Join(root, ".hidden", "repo"))
+	initFixtureRepo(t, filepath.Join(root, "a/x", "nested"))
+	var paths []string
+	req := Request{Limit: 1}
+	for i := 0; i < 10; i++ {
+		resp := s.repositoryDiscoverContext(context.Background(), req)
+		if !resp.OK || len(resp.RepositoryErrors) != 0 {
+			t.Fatalf("page %d: %+v", i, resp)
+		}
+		for _, r := range resp.Repositories {
+			rel, _ := filepath.Rel(root, r.Root)
+			paths = append(paths, rel)
+		}
+		if resp.RepositoryNextAfter == nil {
+			break
+		}
+		if !resp.DiscoveryTruncated || *resp.RepositoryNextAfter == req.RepositoryAfter {
+			t.Fatalf("no continuation progress: %+v", resp)
+		}
+		req.RepositoryAfter = *resp.RepositoryNextAfter
+	}
+	if strings.Join(paths, ",") != strings.Join(repos, ",") {
+		t.Fatalf("ordered discovery: %v; want %v", paths, repos)
+	}
+	for _, path := range []string{".hidden", "a/x/nested"} {
+		resp := s.repositoryDiscoverContext(context.Background(), Request{RepositoryPath: path})
+		if !resp.OK || len(resp.Repositories) != 1 {
+			t.Fatalf("scope %s: %+v", path, resp)
+		}
+	}
+	for _, req := range []Request{{RepositoryPath: ".."}, {RepositoryAfter: discoveryCursor(root, "", "../outside")}, {RepositoryAfter: "%bad"}, {RepositoryAfter: discoveryCursor(root, "wrong-filter", "a/x")}, {RepositoryPath: "a", RepositoryAfter: discoveryCursor(root, "", "a/x")}, {Limit: -1}} {
+		if resp := s.repositoryDiscoverContext(context.Background(), req); resp.OK {
+			t.Fatalf("accepted invalid scope/cursor: %+v", req)
+		}
+	}
+}
+
+func TestRepositoryDiscoveryContinuesPastOldMarkerLimit(t *testing.T) {
+	s, root := repositoryTestServer(t)
+	for i := 0; i < 130; i++ {
+		if err := os.MkdirAll(filepath.Join(root, fmt.Sprintf("invalid-%03d", i), ".git"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := filepath.Join(root, "z-valid")
+	initFixtureRepo(t, want)
+	req := Request{}
+	errorsSeen, found := 0, false
+	for i := 0; i < 10; i++ {
+		resp := s.repositoryDiscoverContext(context.Background(), req)
+		if !resp.OK {
+			t.Fatalf("page: %+v", resp)
+		}
+		errorsSeen += len(resp.RepositoryErrors)
+		if len(resp.RepositoryErrors) > 0 && !resp.DiscoveryTruncated {
+			t.Fatal("errors concealed partial coverage")
+		}
+		for _, r := range resp.Repositories {
+			if r.Root == want {
+				found = true
+			}
+		}
+		if resp.RepositoryNextAfter == nil {
+			break
+		}
+		if *resp.RepositoryNextAfter == req.RepositoryAfter {
+			t.Fatal("cursor failed to advance")
+		}
+		req.RepositoryAfter = *resp.RepositoryNextAfter
+	}
+	if errorsSeen != 130 || !found {
+		t.Fatalf("errors=%d found=%t", errorsSeen, found)
+	}
+}
+
+func TestRepositoryDiscoveryCancelledDoesNotClaimComplete(t *testing.T) {
+	s, root := repositoryTestServer(t)
+	initFixtureRepo(t, filepath.Join(root, "repo"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resp := s.repositoryDiscoverContext(ctx, Request{})
+	if resp.OK && !resp.DiscoveryTruncated {
+		t.Fatalf("cancelled scan claimed completeness: %+v", resp)
+	}
+}
+
+func TestRepositoryDiscoveryOversizedRecordRecovery(t *testing.T) {
+	s, root := repositoryTestServer(t)
+	s.cfg.StateDir = t.TempDir()
+	if err := os.Mkdir(filepath.Join(s.cfg.StateDir, "jobs"), 0711); err != nil {
+		t.Fatal(err)
+	}
+	mockActiveUnits(t)
+	rt := config.DefaultRuntimeSettings()
+	rt.TextFallbackBytes = 4096
+	s.cfg.Runtime = &rt
+	first, last := filepath.Join(root, "a-large"), filepath.Join(root, "z-small")
+	head := initFixtureRepo(t, first)
+	initFixtureRepo(t, last)
+	for i := 0; i < 40; i++ {
+		fixtureGit(t, first, "remote", "add", fmt.Sprintf("remote-%02d", i), fmt.Sprintf("https://example.invalid/organization/%s-%02d.git", strings.Repeat("project-", 12), i))
+	}
+	r := s.repositoryDiscoverContext(context.Background(), Request{Limit: 1})
+	wire, _ := json.Marshal(r)
+	if !r.OK || r.JobID == "" || len(wire) > 4096 || r.RepositoryNextAfter != nil || r.Delivery == nil || !r.Truncated {
+		t.Fatalf("no bounded retained page: %+v", r)
+	}
+	var page Response
+	if err := json.Unmarshal(recoverLocalMCPJSON(t, s, r), &page); err != nil || len(page.Repositories) != 1 || page.Repositories[0].Root != first || page.Repositories[0].Head != head || len(page.Repositories[0].Remotes) != 40 || page.RepositoryNextAfter == nil || page.RepositoryScanRoot != root {
+		t.Fatalf("incomplete record recovery: err=%v records=%d", err, len(page.Repositories))
+	}
+	next := s.repositoryDiscoverContext(context.Background(), Request{Limit: 1, RepositoryAfter: *page.RepositoryNextAfter})
+	if !next.OK || len(next.Repositories) != 1 || next.Repositories[0].Root != last || next.RepositoryNextAfter != nil {
+		t.Fatalf("continuation after artifact: %+v", next)
+	}
+	t.Logf("REPOSITORY_OVERSIZED_RECOVERY_PASS record_bytes=%d envelope=%d remotes=40 continuation=verified", r.BytesSeen, len(wire))
+	// An oversized error is a record too. It must not disappear in a
+	// fallback which tells a limit=1 caller to request a smaller page.
+	cursor := "next-error"
+	errPage := Response{OK: true, Status: "partial", RepositoryScanRoot: root, RepositoryNextAfter: &cursor, RepositoryErrors: []RepositoryDiscoveryError{{Path: first, ErrorCode: "test", Error: strings.Repeat("diagnostic ", 600)}}}
+	r = s.retainInventoryPage(context.Background(), errPage, "repository", true)
+	var recovered Response
+	if r.JobID == "" || r.RepositoryNextAfter != nil || json.Unmarshal(recoverLocalMCPJSON(t, s, r), &recovered) != nil || len(recovered.RepositoryErrors) != 1 || recovered.RepositoryErrors[0] != errPage.RepositoryErrors[0] || recovered.RepositoryNextAfter == nil || *recovered.RepositoryNextAfter != cursor {
+		t.Fatal("oversized error recovery lost evidence")
 	}
 }

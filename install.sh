@@ -980,6 +980,7 @@ build_from_source(){ (
   # adds host privileges to test fixtures. CI owns the package test suite.
   (cd "$tmp/src" && CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" "$tmp/go/bin/go" build -trimpath -ldflags="-s -w -X github.com/ach1992/ai-server-agent/internal/mcp.buildRevision=$RESOLVED_SOURCE_REF" -o "$tmp/ai-server-agent" ./cmd/ai-server-agent)
   verify_existing_runtime_compatibility "$tmp/ai-server-agent"
+  verify_existing_job_storage_compatibility "$tmp/ai-server-agent"
   install -m 0755 "$tmp/ai-server-agent" "$INSTALL_BIN"
   install_helpers "$tmp/src"
 ); }
@@ -999,9 +1000,23 @@ download_release(){ (
   [ -n "$bin" ] || die "release archive does not contain ai-server-agent"
   payload_root="$(dirname "$bin")"
   verify_existing_runtime_compatibility "$bin"
+  verify_existing_job_storage_compatibility "$bin"
   install -m 0755 "$bin" "$INSTALL_BIN"
   install_helpers "$payload_root"
 ); }
+
+# JOB_STORAGE_CAPACITY_CONTRACT_V1: validate actual retained storage before an older binary replaces this one.
+verify_existing_job_storage_compatibility(){
+  local candidate="$1" active_contract target_contract
+  [ "$FRESH_INSTALL" -eq 0 ] || return 0
+  [ -x "$INSTALL_BIN" ] || return 0
+  active_contract="$("$INSTALL_BIN" -config "$CONFIG_FILE" job-storage-contract 2>/dev/null)" || return 0
+  [ "$active_contract" = "job-storage-capacity-v1" ] || return 0
+  target_contract="$("$candidate" -config "$CONFIG_FILE" job-storage-contract 2>/dev/null)" || target_contract=""
+  [ "$target_contract" != "$active_contract" ] || return 0
+  "$INSTALL_BIN" -config "$CONFIG_FILE" validate-legacy-job-storage ||
+    die "Existing Job data is incompatible with the older target. Preserve the current version and export/reconcile retained data explicitly; resetting runtime settings alone does not convert stored rings. No executable or services were switched."
+}
 
 # CREDENTIAL_PREFLIGHT_CONTRACT_V1: verify named auth before executable replacement.
 # Before replacing the installed executable, prove that a target-version
@@ -1082,6 +1097,7 @@ verify_existing_runtime_compatibility(){
 if [ -n "${AI_SERVER_AGENT_BINARY:-}" ]; then
   [ -x "$AI_SERVER_AGENT_BINARY" ] || die "AI_SERVER_AGENT_BINARY is not executable"
   verify_existing_runtime_compatibility "$AI_SERVER_AGENT_BINARY"
+  verify_existing_job_storage_compatibility "$AI_SERVER_AGENT_BINARY"
   install -m 0755 "$AI_SERVER_AGENT_BINARY" "$INSTALL_BIN"
   if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/manage.sh" ]; then install_helpers "$SCRIPT_DIR"; else die "AI_SERVER_AGENT_BINARY installs require manage.sh/update.sh/uninstall.sh beside install.sh"; fi
   RESOLVED_SOURCE_REF="${AI_SERVER_AGENT_REF:-binary}"

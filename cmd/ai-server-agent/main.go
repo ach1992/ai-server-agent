@@ -41,7 +41,7 @@ func main() {
 	flag.Parse()
 	args := flag.Args()
 	if len(args) == 0 {
-		fatal("usage: ai-server-agent [serve|executor|print-config|validate-config|validate-credential-store|runtime-settings|service-access add|enroll|reveal]")
+		fatal("usage: ai-server-agent [serve|executor|print-config|validate-config|validate-legacy-job-storage|validate-credential-store|runtime-settings|service-access add|enroll|reveal]")
 	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -82,6 +82,13 @@ func main() {
 		fmt.Printf("%+v\n", cfg)
 	case "validate-config":
 		fmt.Println("config valid")
+	case "job-storage-contract":
+		fmt.Println("job-storage-capacity-v1")
+	case "validate-legacy-job-storage":
+		if err := executor.ValidateLegacyJobStorage(cfg); err != nil {
+			fatal("Legacy job storage incompatible: " + err.Error())
+		}
+		fmt.Println("legacy job storage compatible")
 	case "validate-credential-store":
 		// Read-only binary-specific preflight; an optional explicit path
 		// validates a staged, root-owned replacement before committing it.

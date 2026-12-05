@@ -108,6 +108,8 @@ type StartJobInput struct {
 	OperationID string                `json:"operation_id,omitempty" jsonschema:"Optional caller-generated idempotency key; retry the same material request with the same key after a lost response"`
 }
 type RuntimeListInput struct {
+	After     string `json:"after,omitempty" jsonschema:"Opaque runtime_next_after from a consumed page; reuse the same filters"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"Maximum requested records per page; response budget may yield fewer"`
 	Workspace string `json:"workspace,omitempty" jsonschema:"Optional exact canonical existing worker directory filter"`
 	Kind      string `json:"kind,omitempty" jsonschema:"Optional task, service or terminal filter"`
 }
@@ -407,9 +409,9 @@ func (s *Server) registerTools() {
 		return s.responseResult(resp)
 	})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "runtime_list", Description: "Read-only listing of this principal's tasks/services and worker Terminals, optionally by workspace/kind. Includes truncated/unknown status; use browser_status for Browser.", Annotations: annotations(true, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "runtime_list", Description: "Paged own tasks/services and worker Terminals; workspace/kind filter, partial/unknown state. Consume page (job_id: job_output JSON), then runtime_next_after as after. Browser: browser_status.", Annotations: annotations(true, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input RuntimeListInput) (*mcpsdk.CallToolResult, executor.Response, error) {
-			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "runtime_list", Workspace: input.Workspace, Kind: input.Kind})
+			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "runtime_list", Workspace: input.Workspace, Kind: input.Kind, RuntimeAfter: input.After, Limit: input.Limit})
 			if err != nil {
 				return executorTransportErrorResult(err)
 			}

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,7 +56,12 @@ type Server struct {
 	managedWatchActive                int
 	managedWatchObserveTestHook       func(context.Context, string) bool // test-only bounded observer scheduler fixture
 	jobsMu                            sync.Mutex
+	jobStartPublication               atomic.Uint64                            // even: stable; odd: publishing started under jobsMu
+	jobReserveMu                      sync.Mutex                               // serializes lazy-growth observation and publication
+	jobReserveClaims                  map[string]string                        // nil until initial observation; only outstanding growth locators thereafter
+	jobRingAllocateTestHook           func(int, int64) error                   // deterministic unsupported-fallocate fixture
 	syncSpoolMu                       sync.Mutex                               // short, shared persistent-Job/sync-spool disk admission
+	syncSpoolWaitTestHook             func()                                   // deterministic observation of a contended spool lock
 	syncSpoolReserveCheckTestHook     func(string, int64) (bool, int64, error) // private deterministic disk-pressure fixture
 	jobUnknownBeforeWriteTestHook     func()                                   // test-only deterministic status reconciliation interleaving
 	lifecycleLockPath                 string
@@ -68,38 +74,41 @@ type Server struct {
 	terminalScopeStartTestHook        func(Request, string, *tmuxTerminalState, []string) error // test-only fault
 	terminalScopeStopTestHook         func(string) error                                        // test-only exact-scope stop fault
 	terminalActivePublishTestHook     func(*tmuxTerminalState) error                            // test-only post-scope/pre-ACTIVE fault
-	runtimeListObservationTimeoutTest time.Duration                                             // test-only passive inventory deadline override
-	runtimeTerminalVerifyTestHook     func(context.Context, string) error                       // test-only passive terminal verifier
-	goplsBinary                       string                                                    // test-only Go language server fixture
-	ts7Binary                         string                                                    // test-only native TS 7 language server fixture
-	tyBinary                          string                                                    // test-only native Python ty language server fixture
-	bashNodeBinary                    string                                                    // test-only Bash LSP Node executable fixture
-	bashCLIBinary                     string                                                    // test-only Bash LSP trusted JS entrypoint fixture
-	bashShellcheckBinary              string                                                    // test-only Bash LSP ShellCheck executable fixture
-	webNodeBinary                     string                                                    // test-only HTML/CSS LSP Node executable fixture
-	webHTMLCLIBinary                  string                                                    // test-only HTML LSP entrypoint fixture
-	webCSSCLIBinary                   string                                                    // test-only CSS LSP entrypoint fixture
-	sqlNodeBinary                     string                                                    // test-only SQL LSP Node executable fixture
-	sqlCLIBinary                      string                                                    // test-only SQL LSP entrypoint fixture
-	rustAnalyzerBinary                string                                                    // test-only pinned native rust-analyzer fixture
-	rustCompilerBinary                string                                                    // test-only pinned native rustc fixture
-	rustSysrootDir                    string                                                    // test-only Rust toolchain/sysroot fixture
-	phpBinary                         string                                                    // test-only recognized system PHP fixture
-	phpActorPHAR                      string                                                    // test-only pinned Phpactor artifact fixture
-	environmentGoSystemPath           string                                                    // test-only Go discovery path; empty uses fixed safeCommandPath
-	environmentProbeRemoveAll         func(string) error                                        // test-only cleanup fault injection; nil uses os.RemoveAll
-	codeTargetSnapshotHook            func()                                                    // test-only interleaving: alter target after LSP overlay snapshot
-	dlvBinary                         string                                                    // test-only Delve DAP fixture; production uses admin-owned binary
-	pythonDebugpyBinary               string                                                    // test-only recognized Python interpreter fixture
-	pythonDebugpyModules              string                                                    // test-only unprivileged verified wheel fixture
-	javascriptDAPNode                 string                                                    // test-only JS adapter Node fixture
-	javascriptDAPCLI                  string                                                    // test-only JS adapter entrypoint fixture
-	javascriptDAPBrowserBinary        string                                                    // test-only pinned local Chromium fixture
-	rustLLDBDAPBinary                 string                                                    // test-only known LLDB-DAP executable fixture
-	phpDAPNodeBinary                  string                                                    // test-only trusted Node fixture
-	phpDAPCLIBinary                   string                                                    // test-only verified PHP adapter entrypoint
-	phpDAPNativeBinary                string                                                    // test-only recognized PHP interpreter
-	phpDAPXdebugModule                string                                                    // test-only native Xdebug extension
+	runtimeActiveMu                   sync.Mutex
+	runtimeActivePaths                map[string]string                   // revalidated locators for the bounded active PID1 set only
+	runtimeClaimReadTestHook          func(context.Context, string) error // deterministic progressive enumeration fixture
+	runtimeListObservationTimeoutTest time.Duration                       // test-only passive inventory deadline override
+	runtimeTerminalVerifyTestHook     func(context.Context, string) error // test-only passive terminal verifier
+	goplsBinary                       string                              // test-only Go language server fixture
+	ts7Binary                         string                              // test-only native TS 7 language server fixture
+	tyBinary                          string                              // test-only native Python ty language server fixture
+	bashNodeBinary                    string                              // test-only Bash LSP Node executable fixture
+	bashCLIBinary                     string                              // test-only Bash LSP trusted JS entrypoint fixture
+	bashShellcheckBinary              string                              // test-only Bash LSP ShellCheck executable fixture
+	webNodeBinary                     string                              // test-only HTML/CSS LSP Node executable fixture
+	webHTMLCLIBinary                  string                              // test-only HTML LSP entrypoint fixture
+	webCSSCLIBinary                   string                              // test-only CSS LSP entrypoint fixture
+	sqlNodeBinary                     string                              // test-only SQL LSP Node executable fixture
+	sqlCLIBinary                      string                              // test-only SQL LSP entrypoint fixture
+	rustAnalyzerBinary                string                              // test-only pinned native rust-analyzer fixture
+	rustCompilerBinary                string                              // test-only pinned native rustc fixture
+	rustSysrootDir                    string                              // test-only Rust toolchain/sysroot fixture
+	phpBinary                         string                              // test-only recognized system PHP fixture
+	phpActorPHAR                      string                              // test-only pinned Phpactor artifact fixture
+	environmentGoSystemPath           string                              // test-only Go discovery path; empty uses fixed safeCommandPath
+	environmentProbeRemoveAll         func(string) error                  // test-only cleanup fault injection; nil uses os.RemoveAll
+	codeTargetSnapshotHook            func()                              // test-only interleaving: alter target after LSP overlay snapshot
+	dlvBinary                         string                              // test-only Delve DAP fixture; production uses admin-owned binary
+	pythonDebugpyBinary               string                              // test-only recognized Python interpreter fixture
+	pythonDebugpyModules              string                              // test-only unprivileged verified wheel fixture
+	javascriptDAPNode                 string                              // test-only JS adapter Node fixture
+	javascriptDAPCLI                  string                              // test-only JS adapter entrypoint fixture
+	javascriptDAPBrowserBinary        string                              // test-only pinned local Chromium fixture
+	rustLLDBDAPBinary                 string                              // test-only known LLDB-DAP executable fixture
+	phpDAPNodeBinary                  string                              // test-only trusted Node fixture
+	phpDAPCLIBinary                   string                              // test-only verified PHP adapter entrypoint
+	phpDAPNativeBinary                string                              // test-only recognized PHP interpreter
+	phpDAPXdebugModule                string                              // test-only native Xdebug extension
 }
 
 func NewServer(cfg config.Config, token, buildVersion string) (*Server, error) {
@@ -149,14 +158,13 @@ func NewServer(cfg config.Config, token, buildVersion string) (*Server, error) {
 		}
 	}
 	protected := []string{"ai-server-agent", "/usr/local/bin/ai-server-agent", "/etc/ai-server-agent", cfg.StateDir, cfg.LogDir, cfg.ExecutorSocket, cfg.ListenAddress}
-	// Audit reserves against configured and observed surviving task/service logs
-	// across a managed restart. Unknown inventory fails to a hard-bound reserve.
-	return &Server{
+	// Reconcile surviving lazy captures on the first audit admission. Ordinary
+	// physically allocated rings consume free blocks and require no extra floor.
+	s := &Server{
 		cfg:               cfg,
 		token:             token,
 		buildVersion:      buildVersion,
 		guard:             policy.New(protected),
-		audit:             audit.NewWithKeyAndReserve(filepath.Join(cfg.LogDir, "audit.jsonl"), filepath.Join(filepath.Dir(cfg.ExecutorToken), "audit-fingerprint.key"), jobAuditSafetyReserveAtStartup(cfg)),
 		workerUID:         uint32(uid64),
 		workerGID:         uint32(gid64),
 		agentUID:          uint32(agentUID),
@@ -166,7 +174,9 @@ func NewServer(cfg config.Config, token, buildVersion string) (*Server, error) {
 		runs:              newRunLimiterForSlots(cfg.EffectiveRuntime().WorkerCommandSlots),
 		sessions:          newStdioSessionBrokerForSlots(cfg.EffectiveRuntime().StdioSessionSlots),
 		lifecycleLockPath: lifecycleManagementLockPath,
-	}, nil
+	}
+	s.audit = audit.NewWithKeyAndReserveProvider(filepath.Join(cfg.LogDir, "audit.jsonl"), filepath.Join(filepath.Dir(cfg.ExecutorToken), "audit-fingerprint.key"), s.auditJobStorageReserve)
+	return s, nil
 }
 
 func (s *Server) Serve() error {
@@ -378,7 +388,7 @@ func createJobFile(path string, uid, gid uint32) error {
 }
 
 func (s *Server) openJobFile(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

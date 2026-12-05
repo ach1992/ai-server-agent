@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,16 +24,15 @@ import (
 	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/config"
-	"golang.org/x/sys/unix"
 )
 
 const (
 	maxActivePersistentJobs           = 64 // hard bound; configured default is six
 	maxActivePersistentServices       = 64 // hard bound; configured default is three
-	maxCompletedJobArtifacts          = 32
+	maxCompletedJobArtifacts          = config.DefaultJobRetainedSets
 	maxFailedJobClaims                = maxCompletedJobArtifacts
 	maxPersistentJobClaims            = 2*maxCompletedJobArtifacts + maxActivePersistentJobs + maxActivePersistentServices
-	maxJobLogBytes              int64 = 8 << 20
+	maxJobLogBytes              int64 = config.DefaultJobCaptureMiB << 20
 	jobLogHeaderSize                  = 32
 	maxOperationIDBytes               = 128
 	systemdOutputLimit                = 64 << 10
@@ -124,7 +124,9 @@ type jobClaim struct {
 	Kind           string `json:"kind,omitempty"`
 	Label          string `json:"label,omitempty"`
 	// Root Executor proof; never sourced from a worker-writable .status file.
-	VerifiedStopped bool `json:"verified_stopped,omitempty"`
+	CaptureBytes    int64 `json:"capture_bytes,omitempty"` // Root-owned admission-time stream capacity; zero denotes a legacy claim.
+	CaptureStreams  int   `json:"capture_streams,omitempty"`
+	VerifiedStopped bool  `json:"verified_stopped,omitempty"`
 }
 
 type jobLogHeader struct {
@@ -141,8 +143,9 @@ type jobLogWriter struct {
 }
 
 type completedJobArtifact struct {
-	id      string
-	modTime time.Time
+	id           string
+	modTime      time.Time
+	retainedData bool
 }
 
 func (s *Server) startJobBounded(req Request) (resp Response) {
@@ -245,31 +248,13 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 				return s.resumeClaimedJob(req, jobsDir, legacyClaimPath, claim, fingerprint)
 			}
 		}
-		if err := cleanupFailedJobClaims(jobsDir, claimsDir); err != nil {
+		if err := cleanupFailedJobClaimsWithRetention(jobsDir, claimsDir, s.cfg.EffectiveRuntime().EffectiveJobRetainedSets()); err != nil {
 			return jobStateError("job_state_unavailable", err)
-		}
-		claimCount, err := countJobClaims(claimsDir)
-		if err != nil {
-			return jobStateError("job_state_unavailable", err)
-		}
-		if claimCount >= maxPersistentJobClaims {
-			return Response{
-				Error:      "persistent-job recovery state is at capacity; reconcile retained jobs/operation_ids before creating another",
-				ReasonCode: "resource_limit",
-				ErrorCode:  "resource_limit",
-				ErrorClass: "resource",
-				Retryable:  true,
-				Status:     "busy",
-			}
 		}
 	}
 
-	// Physical spool preallocation and Job admission must observe the same
-	// disk reserve atomically; only the short capacity check is serialized.
-	s.syncSpoolMu.Lock()
-	blocked = persistentJobAdmissionResponseWithLimits(jobsDir, s.persistentTaskCapacity(), s.persistentServiceCapacity(), req.Kind)
-	s.syncSpoolMu.Unlock()
-	if blocked != nil {
+	captureBytes := int64(s.cfg.EffectiveRuntime().EffectiveJobCaptureMiB()) << 20
+	if blocked = s.checkPersistentJobAdmission(jobsDir, req.Kind, captureBytes, req.Program != nil, ""); blocked != nil {
 		return *blocked
 	}
 
@@ -287,6 +272,8 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 		Workspace:      req.Workspace,
 		Kind:           req.Kind,
 		Label:          req.Label,
+		CaptureBytes:   captureBytes,
+		CaptureStreams: jobStreamCount(req.Program != nil),
 	}
 	if claimPath != "" {
 		if err := createJobClaim(claimPath, claim); err != nil {
@@ -302,7 +289,7 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 			return jobStateError("job_state_unavailable", err)
 		}
 	}
-	if err := s.prepareJobFiles(paths, req); err != nil {
+	if err := s.prepareJobFilesWithCapture(paths, req, captureBytes, claimPath); err != nil {
 		s.failJobClaim(claimPath, &claim)
 		cleanupJobPaths(paths)
 		return jobStateError("job_prepare_failed", err)
@@ -322,9 +309,8 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 
 	resp = s.launchPreparedJob(req, paths, id)
 	if resp.OK {
-		claim.State = "started"
 		if claimPath != "" {
-			if err := updateJobClaim(claimPath, claim); err != nil {
+			if err := s.publishStartedJobClaim(claimPath, claim); err != nil {
 				return Response{
 					Error:      "job started but idempotency state could not be finalized: " + err.Error(),
 					ReasonCode: "unknown_completion",
@@ -413,8 +399,7 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 		return jobStateError("job_state_unavailable", err)
 	}
 	if evidence {
-		claim.State = "started"
-		if err := updateJobClaim(claimPath, claim); err != nil {
+		if err := s.publishStartedJobClaim(claimPath, claim); err != nil {
 			resp := jobClaimFinalizeError(claim.JobID, err)
 			resp.IdempotentReplay = true
 			return resp
@@ -448,13 +433,22 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 	// Only "claimed" proves systemd-run was never invoked. Safely rebuild
 	// any partial handoff before rechecking resource admission.
 	cleanupJobPaths(paths)
-	if blocked := persistentJobAdmissionResponseWithLimits(jobsDir, s.persistentTaskCapacity(), s.persistentServiceCapacity(), kind); blocked != nil {
+	captureBytes := claim.CaptureBytes
+	if captureBytes == 0 {
+		captureBytes = maxJobLogBytes
+	}
+	if blocked := s.checkPersistentJobAdmission(jobsDir, kind, captureBytes, req.Program != nil, claim.JobID); blocked != nil {
 		blocked.JobID = claim.JobID
 		blocked.IdempotentReplay = true
 		return *blocked
 	}
 
-	if err := s.prepareJobFiles(paths, req); err != nil {
+	claim.CaptureBytes = captureBytes
+	claim.CaptureStreams = jobStreamCount(req.Program != nil)
+	if err := updateJobClaim(claimPath, claim); err != nil {
+		return jobStateError("job_state_unavailable", err)
+	}
+	if err := s.prepareJobFilesWithCapture(paths, req, captureBytes, claimPath); err != nil {
 		claim.State = "failed"
 		_ = updateJobClaim(claimPath, claim)
 		return jobStateError("job_prepare_failed", err)
@@ -471,8 +465,7 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 	resp := s.launchPreparedJob(req, paths, claim.JobID)
 	resp.IdempotentReplay = true
 	if resp.OK {
-		claim.State = "started"
-		if err := updateJobClaim(claimPath, claim); err != nil {
+		if err := s.publishStartedJobClaim(claimPath, claim); err != nil {
 			finalize := jobClaimFinalizeError(claim.JobID, err)
 			finalize.IdempotentReplay = true
 			return finalize
@@ -627,6 +620,10 @@ func (s *Server) ensureJobState() (string, string, error) {
 }
 
 func (s *Server) prepareJobFiles(paths jobPaths, req Request) error {
+	return s.prepareJobFilesWithCapture(paths, req, int64(s.cfg.EffectiveRuntime().EffectiveJobCaptureMiB())<<20, "")
+}
+
+func (s *Server) prepareJobFilesWithCapture(paths jobPaths, req Request, captureBytes int64, claimPath string) error {
 	fileUID, fileGID := uint32(0), uint32(0)
 	if !req.Root {
 		fileUID, fileGID = s.workerUID, s.workerGID
@@ -645,16 +642,13 @@ func (s *Server) prepareJobFiles(paths jobPaths, req Request) error {
 		}
 		created = append(created, path)
 	}
+	rings := []string{paths.log}
 	if req.Program != nil {
-		// Reserve only the additional stream for this structured job.
-		// Existing Bash jobs and configured slot counts do not change.
-		s.syncSpoolMu.Lock()
-		err := s.reserveJobStderr(paths.stderr)
-		s.syncSpoolMu.Unlock()
-		if err != nil {
-			cleanupJobPaths(paths)
-			return err
-		}
+		rings = append(rings, paths.stderr)
+	}
+	if err := s.reserveJobRings(rings, captureBytes, claimPath); err != nil {
+		cleanupJobPaths(paths)
+		return err
 	}
 	if err := os.Chmod(paths.command, 0600); err != nil {
 		cleanupJobPaths(paths)
@@ -851,31 +845,20 @@ func findJobClaimForID(dir, id string) (jobClaim, string, bool, error) {
 		}
 		return jobClaim{}, "", false, err
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return jobClaim{}, "", false, err
-	}
-	if len(entries) > maxPersistentJobClaims+maxFailedJobClaims {
-		return jobClaim{}, "", false, errors.New("job claim directory exceeds bounded recovery capacity")
-	}
 	var match jobClaim
 	var matchPath string
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		claim, found, err := readJobClaim(path)
-		if err != nil {
-			return jobClaim{}, "", false, err
-		}
-		if !found || claim.JobID != id {
-			continue
+	err := visitJobClaims(context.Background(), dir, func(path string, claim jobClaim) error {
+		if claim.JobID != id {
+			return nil
 		}
 		if matchPath != "" {
-			return jobClaim{}, "", false, errors.New("ambiguous duplicate protected claims for job")
+			return errors.New("ambiguous duplicate protected claims for job")
 		}
 		match, matchPath = claim, path
+		return nil
+	})
+	if err != nil {
+		return jobClaim{}, "", false, err
 	}
 	return match, matchPath, matchPath != "", nil
 }
@@ -904,7 +887,7 @@ func (s *Server) recordVerifiedJobStop(id string, hasStatusRecord bool) error {
 }
 
 func readJobClaim(path string) (jobClaim, bool, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return jobClaim{}, false, nil
@@ -931,7 +914,7 @@ func readJobClaim(path string) (jobClaim, bool, error) {
 	if err := json.Unmarshal(b, &claim); err != nil {
 		return jobClaim{}, false, err
 	}
-	if claim.Version != 1 || claim.JobID == "" || claim.Fingerprint == "" {
+	if claim.Version != 1 || claim.JobID == "" || claim.Fingerprint == "" || (claim.CaptureBytes != 0 && (!validJobCaptureBytes(claim.CaptureBytes) || (claim.CaptureStreams != 1 && claim.CaptureStreams != 2))) || (claim.CaptureBytes == 0 && claim.CaptureStreams != 0) {
 		return jobClaim{}, false, errors.New("invalid job claim")
 	}
 	return claim, true, nil
@@ -1200,95 +1183,56 @@ func persistentJobAdmissionResponseWithReserveCheck(jobsDir string, taskLimit in
 // configured task/service quotas. The filesystem check may be injected only
 // in tests; production always examines real disk space.
 func persistentJobAdmissionResponseWithReserveCheckAndLimits(jobsDir string, taskLimit, serviceLimit int, kind string, reserveCheck func(string, int64) (bool, int64, error)) *Response {
+	return persistentJobAdmissionForCapture(jobsDir, taskLimit, serviceLimit, kind, maxJobLogBytes, 1, "", reserveCheck)
+}
+
+func (s *Server) checkPersistentJobAdmission(jobsDir, kind string, capture int64, program bool, excludeID string) *Response {
+	return persistentJobAdmissionForCapture(jobsDir, s.persistentTaskCapacity(), s.persistentServiceCapacity(), kind, capture, jobStreamCount(program), excludeID, jobStateHasReserve)
+}
+
+func persistentJobAdmissionForCapture(jobsDir string, taskLimit, serviceLimit int, kind string, capture int64, streams int, excludeID string, reserveCheck func(string, int64) (bool, int64, error)) *Response {
 	if taskLimit < 1 || taskLimit > maxActivePersistentJobs {
 		taskLimit = config.DefaultRuntimeSettings().PersistentTaskSlots
 	}
 	if serviceLimit < 1 || serviceLimit > maxActivePersistentServices {
 		serviceLimit = config.DefaultRuntimeSettings().PersistentServiceSlots
 	}
-	counts, err := activeAgentJobKindCounts(jobsDir)
+	counts, err := observeJobStorage(context.Background(), jobsDir, excludeID)
 	if err != nil {
 		resp := jobStateError("job_state_unavailable", err)
 		return &resp
 	}
-	// After a supported capacity downscale, existing transient jobs remain
-	// alive. Enforce hard per-kind bounds but preserve independent quotas.
 	if counts.tasks > maxActivePersistentJobs || counts.services > maxActivePersistentServices {
 		resp := jobStateError("job_state_unavailable", errors.New("active persistent jobs exceed the hard per-kind bounds"))
 		return &resp
 	}
-	if (kind == "task" && counts.tasks >= taskLimit) ||
-		(kind == "service" && counts.services >= serviceLimit) {
-		return &Response{
-			Error:      "persistent task/service execution capacity is busy",
-			ReasonCode: "resource_limit",
-			ErrorCode:  "resource_limit",
-			ErrorClass: "resource",
-			Retryable:  true,
-			Status:     "busy",
-		}
+	if (kind == "task" && counts.tasks >= taskLimit) || (kind == "service" && counts.services >= serviceLimit) {
+		return &Response{Error: "persistent task/service execution capacity is busy", ReasonCode: "resource_limit", ErrorCode: "resource_limit", ErrorClass: "resource", Retryable: true, Status: "busy"}
 	}
 	if kind != "task" && kind != "service" {
 		resp := jobStateError("job_state_unavailable", errors.New("unrecognized persistent job kind"))
 		return &resp
 	}
-	// Keep space for all trusted active task AND service logs after downscale.
-	reserve := jobStateSafetyReserveBytesForLimits(max(taskLimit, counts.tasks), max(serviceLimit, counts.services))
+	if !validJobCaptureBytes(capture) || (streams != 1 && streams != 2) {
+		resp := jobStateError("job_state_unavailable", errors.New("invalid admission-time job capture capacity"))
+		return &resp
+	}
+	reserve := jobStorageAdd(counts.growthReserve(), (capture+jobLogHeaderSize)*int64(streams))
 	ok, free, err := reserveCheck(jobsDir, reserve)
 	if err != nil {
 		resp := jobStateError("job_state_unavailable", err)
 		return &resp
 	}
 	if !ok {
-		return &Response{
-			Error:      fmt.Sprintf("job state filesystem is below the %d-byte safety reserve (%d bytes available)", reserve, free),
-			ReasonCode: "resource_limit",
-			ErrorCode:  "resource_limit",
-			ErrorClass: "resource",
-			Retryable:  true,
-			Status:     "disk_pressure",
-		}
+		return &Response{Error: fmt.Sprintf("job state filesystem has %d bytes available; %d required for existing growth, the requested rings and safety overhead", free, reserve), ReasonCode: "resource_limit", ErrorCode: "resource_limit", ErrorClass: "resource", Retryable: true, Status: "disk_pressure"}
 	}
 	return nil
 }
 
-// Default-service wrappers share the production default while preserving explicit test overrides.
-func jobStateSafetyReserveBytesForActive(taskLimit, activeTasks int) int64 {
-	return jobStateSafetyReserveBytesForLimits(max(taskLimit, activeTasks), config.DefaultRuntimeSettings().PersistentServiceSlots)
-}
-
-func jobStateSafetyReserveBytesFor(taskLimit int) int64 {
-	return jobStateSafetyReserveBytesForLimits(taskLimit, config.DefaultRuntimeSettings().PersistentServiceSlots)
-}
-
-// Keep space for bounded retained logs plus every configured or still-active
-// task/service. Neither service downscaling nor task downscaling deletes units.
-func jobStateSafetyReserveBytesForLimits(taskLimit, serviceLimit int) int64 {
-	return int64(2*maxCompletedJobArtifacts+taskLimit+serviceLimit)*maxJobLogBytes + jobStateOverheadBytes
-}
-
-// Audit is a separate admission boundary: after an Executor restart it must
-// preserve the same log reserve for still-active jobs as ordinary job admission.
-// If PID1/claim inventory is untrustworthy, reserve the hard ceiling rather
-// than silently trusting a possibly downscaled configuration.
-func jobAuditSafetyReserveAtStartup(cfg config.Config) int64 {
-	return jobAuditSafetyReserveAtStartupContext(context.Background(), cfg)
-}
-
-func jobAuditSafetyReserveAtStartupContext(ctx context.Context, cfg config.Config) int64 {
-	runtime := cfg.EffectiveRuntime()
-	tasks, services := runtime.PersistentTaskSlots, runtime.PersistentServiceSlots
-	if tasks < 1 || tasks > maxActivePersistentJobs {
-		tasks = config.DefaultRuntimeSettings().PersistentTaskSlots
-	}
-	if services < 1 || services > maxActivePersistentServices {
-		services = config.DefaultRuntimeSettings().PersistentServiceSlots
-	}
-	counts, err := activeAgentJobKindCountsContext(ctx, filepath.Join(cfg.StateDir, "jobs"))
-	if err != nil {
-		return jobStateSafetyReserveBytesForLimits(maxActivePersistentJobs, maxActivePersistentServices)
-	}
-	return jobStateSafetyReserveBytesForLimits(max(tasks, counts.tasks), max(services, counts.services))
+// Kept as the pre-extension conservative fallback when the live inventory
+// cannot be established; ordinary admission uses actual ring obligations.
+func legacyUnknownJobReserve() int64 {
+	return int64(maxPersistentJobClaims)*maxJobLogBytes + jobStateOverheadBytes
 }
 
 func jobStateHasReserve(path string, reserve int64) (bool, int64, error) {
@@ -1315,7 +1259,26 @@ func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDi
 	if err := cleanupExpiredProgramExtensionsContext(ctx, jobsDir, entries); err != nil {
 		return err
 	}
+	claimPaths := map[string]string{}
+	launching := map[string]bool{}
+	err = visitJobClaims(ctx, claimsDir, func(path string, c jobClaim) error {
+		if _, exists := claimPaths[c.JobID]; exists {
+			return errors.New("ambiguous duplicate protected claims for job")
+		}
+		claimPaths[c.JobID] = path
+		if c.State == "launching" {
+			launching[c.JobID] = true
+		}
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	completed := []completedJobArtifact{}
+	// Ordinary terminal jobs have already retired their command handoffs.
+	// Collect those observations before a single PID1 inventory rather than
+	// spawning systemctl once for every retained terminal record.
+	var observedTerminal []completedJobArtifact
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -1325,6 +1288,11 @@ func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDi
 		}
 		id := strings.TrimSuffix(entry.Name(), ".status")
 		if _, err := safeID(id); err != nil {
+			continue
+		}
+		// A possibly dispatched launch must be reconciled through its
+		// protected claim; a worker-writable status alone cannot expire it.
+		if launching[id] {
 			continue
 		}
 		paths := jobPathsFor(jobsDir, id)
@@ -1343,6 +1311,16 @@ func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDi
 		artifact, err := s.hasRetainedArtifact(paths, status)
 		if err != nil {
 			return err
+		}
+		_, numericErr := strconv.Atoi(status)
+		knownTerminal := status == jobStatusUnknown || status == jobStatusStopped || numericErr == nil
+		if !artifact && knownTerminal {
+			if _, err := os.Lstat(paths.command); os.IsNotExist(err) {
+				observedTerminal = append(observedTerminal, completedJobArtifact{id: id, modTime: modTime})
+				continue
+			} else if err != nil {
+				return err
+			}
 		}
 		if !artifact {
 			active, err := jobUnitActiveContext(ctx, id)
@@ -1387,20 +1365,58 @@ func (s *Server) cleanupCompletedJobArtifactsContext(ctx context.Context, jobsDi
 		if err := removeTerminalCommandHandoff(paths.command); err != nil {
 			return err
 		}
-		completed = append(completed, completedJobArtifact{id: id, modTime: modTime})
+		completed = append(completed, completedJobArtifact{id: id, modTime: modTime, retainedData: artifact})
+	}
+	if len(observedTerminal) > 0 {
+		ids, inventoryErr := activeAgentUnitIDsContext(ctx)
+		active := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			active[id] = true
+		}
+		for _, job := range observedTerminal {
+			isActive := active[job.id]
+			// An unavailable or malformed aggregate observation cannot impose a
+			// new restriction on an otherwise valid exact-unit recovery.
+			if inventoryErr != nil {
+				var err error
+				isActive, err = jobUnitActiveContext(ctx, job.id)
+				if err != nil {
+					return err
+				}
+			}
+			if !isActive {
+				completed = append(completed, job)
+			}
+		}
 	}
 	sort.Slice(completed, func(i, j int) bool { return completed[i].modTime.After(completed[j].modTime) })
-	if len(completed) > maxCompletedJobArtifacts {
-		for _, old := range completed[maxCompletedJobArtifacts:] {
+	retained := s.cfg.EffectiveRuntime().EffectiveJobRetainedSets()
+	if len(completed) > retained {
+		for _, old := range completed[retained:] {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			paths := jobPathsFor(jobsDir, old.id)
+			// The batch is an optimization for classification, never affirmative
+			// stop evidence. Before destructive expiry, recheck this exact unit
+			// (except root-owned non-process artifacts). Preserve a unit that
+			// appeared after the earlier observation.
+			if !old.retainedData {
+				active, err := jobUnitActiveContext(ctx, old.id)
+				if err != nil {
+					return err
+				}
+				if active {
+					continue
+				}
+			}
 			if err := removeJobPaths(paths); err != nil {
 				return err
 			}
-			if err := removeClaimsForJob(claimsDir, old.id); err != nil {
-				return err
+			if path := claimPaths[old.id]; path != "" {
+				if err := removeIfExists(path); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1691,21 +1707,11 @@ func (s *Server) markJobStatusUnknownIfEmpty(path string) error {
 	return f.Sync()
 }
 
-func countJobClaims(claimsDir string) (int, error) {
-	entries, err := os.ReadDir(claimsDir)
-	if err != nil {
-		return 0, err
-	}
-	count := 0
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
-			count++
-		}
-	}
-	return count, nil
+func cleanupFailedJobClaims(jobsDir, claimsDir string) error {
+	return cleanupFailedJobClaimsWithRetention(jobsDir, claimsDir, maxFailedJobClaims)
 }
 
-func cleanupFailedJobClaims(jobsDir, claimsDir string) error {
+func cleanupFailedJobClaimsWithRetention(jobsDir, claimsDir string, retained int) error {
 	entries, err := os.ReadDir(claimsDir)
 	if err != nil {
 		return err
@@ -1741,10 +1747,10 @@ func cleanupFailedJobClaims(jobsDir, claimsDir string) error {
 		failed = append(failed, failedClaim{path: path, modTime: info.ModTime()})
 	}
 	sort.Slice(failed, func(i, j int) bool { return failed[i].modTime.After(failed[j].modTime) })
-	if len(failed) <= maxFailedJobClaims {
+	if len(failed) <= retained {
 		return nil
 	}
-	for _, old := range failed[maxFailedJobClaims:] {
+	for _, old := range failed[retained:] {
 		if err := os.Remove(old.path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -1753,49 +1759,8 @@ func cleanupFailedJobClaims(jobsDir, claimsDir string) error {
 }
 
 func jobHasStartedClaim(claimsDir, jobID string) (bool, error) {
-	entries, err := os.ReadDir(claimsDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		claim, found, err := readJobClaim(filepath.Join(claimsDir, entry.Name()))
-		if err != nil {
-			return false, err
-		}
-		if found && claim.JobID == jobID && claim.State == "started" {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func removeClaimsForJob(claimsDir, jobID string) error {
-	entries, err := os.ReadDir(claimsDir)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		path := filepath.Join(claimsDir, entry.Name())
-		claim, found, err := readJobClaim(path)
-		if err != nil {
-			return err
-		}
-		if found && claim.JobID == jobID {
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		}
-	}
-	return nil
+	c, _, found, err := findJobClaimForID(claimsDir, jobID)
+	return found && c.State == "started", err
 }
 
 func jobStateError(code string, err error) Response {
@@ -2155,33 +2120,6 @@ func writeJobStatusText(path, status string) error {
 	return f.Sync()
 }
 
-// Reserve the second ring's actual blocks before publishing a structured
-// job. This is the same filesystem reserve principle as sync output spools;
-// no global increase in the Bash admission budget or job slot count.
-func (s *Server) reserveJobStderr(path string) error {
-	bytes := int64(jobLogHeaderSize) + maxJobLogBytes
-	reserve := jobAuditSafetyReserveAtStartup(s.cfg) + bytes
-	ok, free, err := jobStateHasReserve(filepath.Dir(path), reserve)
-	if err != nil {
-		return fmt.Errorf("inspect stderr ring disk capacity: %w", err)
-	}
-	if !ok {
-		return fmt.Errorf("additional stderr ring needs %d bytes while preserving job reserve; %d available, %d required", bytes, free, reserve)
-	}
-	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := unix.Fallocate(int(f.Fd()), 0, 0, bytes); err != nil {
-		return fmt.Errorf("reserve stderr ring blocks: %w", err)
-	}
-	if err := writeJobLogHeader(f, jobLogHeader{Capacity: maxJobLogBytes}); err != nil {
-		return err
-	}
-	return f.Sync()
-}
-
 // Keep the original numeric status as the terminal commit marker, including
 // for structured jobs. The small per-job extension preserves start/signal/
 // capture evidence that older versions cannot represent. No separate journal.
@@ -2236,8 +2174,7 @@ func runJobProgram(command []byte, stdout *jobLogWriter, stderrPath string, resu
 	defer func() {
 		// Release unused preallocation on normal runner completion; a
 		// stopped/crashed unit is reconciled by ordinary job retention.
-		size := int64(jobLogHeaderSize) + min(stderr.h.CurrentEnd, stderr.h.Capacity)
-		if err := errors.Join(stderr.failure, stderr.f.Truncate(size), stderr.Close(), stdout.failure); err != nil {
+		if err := errors.Join(stderr.failure, stderr.Close(), stdout.failure); err != nil {
 			result.OutputIncomplete = true
 		}
 	}()
@@ -2332,6 +2269,9 @@ func (w *jobLogWriter) Write(p []byte) (n int, retErr error) {
 
 	n = len(p)
 	oldEnd := w.h.CurrentEnd
+	if int64(n) > math.MaxInt64-oldEnd {
+		return 0, errors.New("job output logical offset overflow")
+	}
 	newEnd := oldEnd + int64(n)
 	start := oldEnd
 	data := p
@@ -2361,7 +2301,18 @@ func (w *jobLogWriter) Close() error {
 	if w.f == nil {
 		return nil
 	}
-	err := w.f.Sync()
+	err := syscall.Flock(int(w.f.Fd()), syscall.LOCK_EX)
+	if err == nil {
+		if w.failure == nil {
+			if fi, statErr := w.f.Stat(); statErr != nil {
+				err = statErr
+			} else if size := int64(jobLogHeaderSize) + min(w.h.CurrentEnd, w.h.Capacity); fi.Size() > size {
+				err = w.f.Truncate(size)
+			}
+		}
+		err = errors.Join(err, w.f.Sync())
+		_ = syscall.Flock(int(w.f.Fd()), syscall.LOCK_UN)
+	}
 	closeErr := w.f.Close()
 	w.f = nil
 	if err != nil {
@@ -2403,8 +2354,11 @@ func readJobLogHeader(f *os.File, size int64) (jobLogHeader, bool, error) {
 	if expectedAvailable < 0 {
 		expectedAvailable = 0
 	}
-	if h.Capacity != maxJobLogBytes || h.AvailableFrom < 0 || h.CurrentEnd < h.AvailableFrom || h.CurrentEnd-h.AvailableFrom > h.Capacity || h.AvailableFrom != expectedAvailable {
+	if !validJobCaptureBytes(h.Capacity) || h.AvailableFrom < 0 || h.CurrentEnd < h.AvailableFrom || h.CurrentEnd-h.AvailableFrom > h.Capacity || h.AvailableFrom != expectedAvailable {
 		return jobLogHeader{}, false, errors.New("invalid bounded job log header")
+	}
+	if size < int64(jobLogHeaderSize)+min(h.CurrentEnd, h.Capacity) {
+		return jobLogHeader{}, false, errors.New("bounded job log is shorter than its recorded data")
 	}
 	if size > int64(jobLogHeaderSize)+h.Capacity {
 		return jobLogHeader{}, false, errors.New("bounded job log exceeds physical size limit")

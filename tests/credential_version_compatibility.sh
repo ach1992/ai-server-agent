@@ -163,3 +163,71 @@ assert_update_refuse "$baseline/old-source/install.sh"
 MODE=direct-only; write_fixture "$MODE"
 assert_update_refuse "$TMP/too-old-agent"
 echo 'Updater downloaded-installer compatibility gate PASS (new, historical named and unsupported legacy target)'
+
+# Exercise the actual retained-storage guard through both management paths.
+# No real Agent state, services, credentials or executables are changed.
+awk '/^verify_existing_job_storage_compatibility\(\)\{/ {grab=1} grab {print} grab && /^}$/ {exit}' install.sh > "$TMP/job-install-preflight.sh"
+awk '/^verify_downloaded_installer_job_storage_compatibility\(\)\{/ {grab=1} grab {print} grab && /^}$/ {exit}' update.sh > "$TMP/job-update-preflight.sh"
+source "$TMP/job-install-preflight.sh"
+source "$TMP/job-update-preflight.sh"
+INSTALL_BIN="$TMP/new-agent"
+mkdir -p "$TMP/job-state/jobs/claims"
+chmod 0700 "$TMP/job-state/jobs/claims"
+jq --arg state "$TMP/job-state" '.state_dir=$state' "$CONFIG_FILE" > "$TMP/storage-config.json"
+CONFIG_FILE="$TMP/storage-config.json"
+(verify_existing_job_storage_compatibility "$baseline/old-agent") >/dev/null
+verify_downloaded_installer_job_storage_compatibility "$baseline/old-source/install.sh" "$CONFIG_FILE" "$INSTALL_BIN" >/dev/null
+# A recorded nondefault ring survives a config reset. The preflight must
+# reject the old target while allowing a compatible binary.
+python3 - "$TMP/job-state/jobs/123.log" <<'PYJOB'
+import struct,sys
+with open(sys.argv[1],"wb") as f:
+    f.write(struct.pack("<8sQQQ",b"AISAJL01",12*1024*1024,0,4))
+    f.write(b"test")
+PYJOB
+before_ring="$(sha256sum "$TMP/job-state/jobs/123.log")"
+(verify_existing_job_storage_compatibility "$TMP/new-agent") >/dev/null
+if (verify_existing_job_storage_compatibility "$baseline/old-agent") >"$TMP/job-install-reject.out" 2>&1; then
+  echo 'Incompatible Job storage accepted by installer' >&2; exit 1
+fi
+grep -Fq 'PREFLIGHT_REFUSED:' "$TMP/job-install-reject.out"
+if verify_downloaded_installer_job_storage_compatibility "$baseline/old-source/install.sh" "$CONFIG_FILE" "$INSTALL_BIN" >"$TMP/job-update-reject.out" 2>&1; then
+  echo 'Incompatible Job storage accepted by updater' >&2; exit 1
+fi
+grep -Fq 'UPDATE_REFUSED:' "$TMP/job-update-reject.out"
+verify_downloaded_installer_job_storage_compatibility install.sh "$CONFIG_FILE" "$INSTALL_BIN"
+[ "$(sha256sum "$TMP/job-state/jobs/123.log")" = "$before_ring" ]
+echo 'Persisted Job storage installer/updater compatibility gate PASS'
+
+# The historical retention implementation can expire an unresolved launch
+# based on worker-owned terminal-looking status, even with default capacity.
+# Use the same actual installer/updater gates, with a separate fixture state.
+mkdir -p "$TMP/launch-state/jobs/claims"
+chmod 0700 "$TMP/launch-state/jobs/claims"
+jq --arg state "$TMP/launch-state" '.state_dir=$state' "$CONFIG_FILE" > "$TMP/launch-config.json"
+CONFIG_FILE="$TMP/launch-config.json"
+claim="$TMP/launch-state/jobs/claims/job-789.json"
+printf '%s\n' '{"version":1,"job_id":"789","fingerprint":"test-recovery-identity","state":"launching","workspace":"/tmp","kind":"task","capture_bytes":8388608,"capture_streams":1}' > "$claim"
+chmod 0600 "$claim"
+printf '0\n' > "$TMP/launch-state/jobs/789.status"
+before_claim="$(sha256sum "$claim")"
+before_status="$(sha256sum "$TMP/launch-state/jobs/789.status")"
+(verify_existing_job_storage_compatibility "$TMP/new-agent") >/dev/null
+if (verify_existing_job_storage_compatibility "$baseline/old-agent") >"$TMP/launch-install-reject.out" 2>&1; then
+  echo 'Unresolved launch accepted by legacy installer' >&2; exit 1
+fi
+grep -Fq 'unresolved launch' "$TMP/launch-install-reject.out"
+if verify_downloaded_installer_job_storage_compatibility "$baseline/old-source/install.sh" "$CONFIG_FILE" "$INSTALL_BIN" >"$TMP/launch-update-reject.out" 2>&1; then
+  echo 'Unresolved launch accepted by legacy updater' >&2; exit 1
+fi
+grep -Fq 'unresolved launch' "$TMP/launch-update-reject.out"
+[ "$(sha256sum "$claim")" = "$before_claim" ]
+[ "$(sha256sum "$TMP/launch-state/jobs/789.status")" = "$before_status" ]
+# Model the protected record after native launch reconciliation, rather than
+# requiring the operator to discard the operation identity.
+jq '.state="started"' "$claim" > "$claim.tmp"
+chmod 0600 "$claim.tmp"
+mv "$claim.tmp" "$claim"
+(verify_existing_job_storage_compatibility "$baseline/old-agent") >/dev/null
+verify_downloaded_installer_job_storage_compatibility "$baseline/old-source/install.sh" "$CONFIG_FILE" "$INSTALL_BIN" >/dev/null
+echo 'LEGACY_LAUNCH_PREFLIGHT_PASS unresolved=refused installer=verified updater=verified evidence=unchanged reconciled=allowed'

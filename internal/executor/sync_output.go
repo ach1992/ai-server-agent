@@ -148,6 +148,9 @@ func (s *Server) lockSyncSpool(ctx context.Context) error {
 			}
 			return nil
 		}
+		if s.syncSpoolWaitTestHook != nil {
+			s.syncSpoolWaitTestHook()
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -177,7 +180,11 @@ func (w *syncOutputCapture) spill() error {
 	}
 	defer w.server.syncSpoolMu.Unlock()
 
-	reserve := jobAuditSafetyReserveAtStartupContext(ctx, w.server.cfg) + w.max
+	growthReserve, _, err := w.server.jobStorageReserveContext(ctx, jobsDir)
+	if err != nil {
+		return fmt.Errorf("inspect output spool storage obligations: %w", err)
+	}
+	reserve := jobStorageAdd(growthReserve, w.max)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
