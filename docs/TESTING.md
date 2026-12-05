@@ -60,9 +60,28 @@ initializers and subprocess test names on both sides of the changed range.
 The native AST analysis has no module-resolution or product-build cost;
 unavailable/incomplete analysis retains the affected package's hosted proofs.
 The inventory regression checks actual workflow/Browser proof names and gate
-registration. Explicitly authorized host-only/manual proofs remain separate.
+registration, including the structured program, Local MCP and Cargo root
+proof group. The inventory checks literal and grouped Go test selectors
+(including whitespace and equals forms) in hosted workflows and the Browser
+runner. Unknown selectors fail the lightweight contract rather than being
+silently omitted. The installed Local MCP acceptance directly launches a
+compiled Executor test binary; its TestMain entrypoint and transitive test
+helpers also select installed runtime acceptance. The graph reader batches
+exact tree blobs through Git and falls back conservatively on invalid or
+incomplete evidence. Explicitly authorized
+host-only/manual proofs remain separate.
 Both hosted and local lightweight checks consume the same emitted plan;
-an unhandled check flag is an error. README/Operations edits run only a
+an unhandled check flag is an error. Manual Python and shell fixture edits
+receive syntax checks in that same lightweight consumer, including both
+Rust native fixtures. Python is compiled in memory (not executed); scope-level
+compilation errors fail without bytecode files. These checks do not allocate
+a product build or a separate core acceptance runner. The optional resource JSON manifests retain
+their affected-package validation. The worker Local MCP client uses
+affected Go packages, the real root worker-identity proof and installed
+Local MCP runtime acceptance. Changes confined to public Local MCP
+registration/forwarding use affected Go packages and installed runtime
+acceptance; shared protocol or broker changes still select their broader
+dependencies. README/Operations edits run only a
 focused literal installer-command trust check in the existing classifier,
 not Stable provisioning or product tests. Local dirty classification preserves
 staged/unstaged modes and actual file types and syntax-checks new shell inputs;
@@ -149,16 +168,22 @@ acceptance suites after every edit:
 
 The protected `test` job requires success from every selected core, Go and
 Browser acceptance job. Classification failure overrides any evidence-reuse output, even if the failure occurs after that output was written. Irrelevant protected jobs, including the three
-literal Debian check names, skip before a runner is allocated. Each classifier, exact-tree reuse and Go-package planner test runs only when its automation changes, not on ordinary commits. Manual Python fixtures and optional resource JSON receive syntax/metadata checks; actual provisioned adapter acceptance remains host-specific.
+literal Debian check names, skip before a runner is allocated. Each classifier, exact-tree reuse and Go-package planner test runs only when its automation changes, not on ordinary commits. Manual fixture syntax and optional resource metadata checks follow the selection described above; actual provisioned adapter acceptance remains host-specific.
 
 The dedicated release marker is `scripts/release-candidate-version.txt`.
-A release-preparation change builds version-matched candidate artifacts;
-ordinary code and prose changes do not produce an exact-main release artifact
-unless a packaging input is affected. If necessary, explicitly dispatch
-**CI** on the current `main` to prepare its exact SHA, rather than modifying
-workflow files just to force an artifact. Publication still requires successful
-exact-SHA main-push CI and Security, an intact matching artifact, and the
-separate operator authorization/Release workflow.
+A release-preparation change builds version-matched candidate artifacts.
+Ordinary code and prose do not request publication artifacts; the release
+marker and selected packaging inputs request them. To prepare or regenerate
+an artifact, dispatch **CI** on `main` with the default
+`full_validation=false`. The classifier verifies the latest successful
+exact-SHA main-push CI and Security runs first, then selects only the existing
+release artifact contract (no unrelated platform, Go regression, installed
+lifecycle or Browser suites). If those push proofs are missing, pending or
+failed, resolve them before preparing an artifact. Use `full_validation=true`
+only for deliberate full runtime regression. A dispatch does not replace
+main-push evidence: publication still requires both successful exact-SHA
+main-push runs, an intact matching artifact and the separate operator
+authorization/Release workflow.
 
 Installed profile, runtime, console and Go-environment acceptance are selected separately. They share an exact-candidate disposable installation when jointly selected; hermetic operator fixtures also run independently. Credential compatibility and real migration/rollback share one historical source/binary fixture, with independent scenario checks. Browser E2E runs actual pinned-runtime and root/mapped-UID proofs; ordinary broker/MCP assertions belong to scoped Go tests, not a second E2E run.
 
@@ -264,7 +289,7 @@ The deterministic Stable bootstrap fixture runs once in High Assurance Stable pr
 
 Go tests exercise root command environment isolation and the persistent-job command construction. The current persistent-job isolation test uses a fake `systemd-run` command to inspect/execute the generated invocation.
 
-CI does not currently exercise an actual privileged systemd transient job end-to-end. The opt-in `tests/integrated_data_path.py` acceptance fixture below covers real transient jobs on a dedicated Linux/systemd test host. This complements the existing command/environment tests; it is not part of every ordinary CI run.
+Selected installed-runtime CI exercises actual authenticated MCP persistent-job launch, root/worker identity, retained stdout/stderr, restart recovery and managed rollback through the production runner (`tests/installed_runtime_settings.sh`). The native lifecycle check also probes a real transient job after volatile runtime recovery. The opt-in `tests/integrated_data_path.py` fixture below adds broader concurrent resource/data-path evidence on a dedicated Linux/systemd host; it is not part of every ordinary CI run.
 
 ### Integrated resource-governance acceptance
 
@@ -469,7 +494,7 @@ A green CI/High Assurance result does not by itself prove:
 - live Cloudflare API permissions or behavior on a real user zone;
 - real public DNS/TLS propagation;
 - ChatGPT Business tool discovery and end-to-end MCP use (this proves the current ChatGPT integration only, not universal AI-client compatibility);
-- an end-to-end `start_job` MCP/executor call through the production fixed runner and a real transient `systemd-run` unit (CI does exercise a real matching transient unit for the uninstall guard, but that is not a substitute for this direct-client path);
+- the actual upgraded occupied host's retained-job, resource and connected-client behavior (selected disposable installed-runtime CI already proves real direct MCP and systemd job execution, including restart/rollback scenarios);
 - current repository Rulesets bypass configuration;
 - future release immutability settings before publication;
 - production VPS behavior outside the supported validated target.

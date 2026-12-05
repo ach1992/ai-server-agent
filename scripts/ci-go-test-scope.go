@@ -7,21 +7,25 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"os/exec"
 	"path"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
-// These are the named hosted proof entrypoints, not all optional/manual
-// acceptance tests. The routing regression checks this inventory against
-// the actual workflow and Browser runner selections.
+// These are hosted proof entrypoints, not all optional/manual acceptance
+// tests. The inventory checks named Go selectors and the directly launched
+// installed test binary against their actual consumers.
 type suite struct {
 	dir, gates, names string
 }
@@ -36,9 +40,13 @@ var suites = []suite{
 	{"internal/executor", "lsp_changed", "TestCodeGoRealWorkerReadAndGopls"},
 	{"internal/mcp", "lsp_changed", "TestDirectMCPGoSemanticClientAcceptance"},
 	{"internal/executor", "shell_dap_changed installed_lifecycle_changed", "TestShellDAPRootOwnedIPCRejectsSameUIDPeerAndPreservesActivation TestShellDAPInstalledPrivateCgroupLifecycleCI"},
-	{"internal/executor", "root_execution_changed", "TestRootCommandIgnoresWorkerStartupFiles"},
+	{"internal/executor", "root_execution_changed", "TestRootCommandIgnoresWorkerStartupFiles TestStructuredProgramArgvJSONAndStderr TestStructuredProgramBinaryAndValidation TestStructuredProgramSignal TestStructuredProgramObservedExitOnCleanupFailure TestStructuredRootProgramIdentity TestStructuredRootProgramCredentialRedaction TestLocalMCPWorkerIdentity TestWorkerCargoPathThroughExecutor"},
 	{"internal/executor", "root_workspace_changed", "TestWorkerWorkspaceRootDelegation"},
 	{"internal/executor", "root_probe_changed", "TestEnvironmentToolVersionGoRootDelegatesTelemetryFreeProbe"},
+	// Installed acceptance launches the compiled test executable with
+	// local-mcp-fixture, not -run. TestMain and its reachable test helpers
+	// are inputs to this independent proof as well as ordinary Go tests.
+	{"internal/executor", "installed_runtime_changed", "TestMain"},
 }
 
 type declaration struct {
@@ -81,19 +89,76 @@ func sources(ref, dir string) (map[string][]byte, error) {
 		}
 		return out, nil
 	}
-	list, err := git("ls-tree", "-r", "-z", "--name-only", ref, "--", dir)
+	// Resolve exact tree entries first, then read all requested blobs through
+	// one native Git batch process. No path interpolation, per-file Git
+	// startup, checkout, or product build. Validate framing and identity
+	// before accepting any dependency proof.
+	list, err := git("ls-tree", "-r", "-z", ref, "--", dir)
 	if err != nil {
 		return nil, err
 	}
-	for _, p := range strings.Split(string(list), "\x00") {
+	if len(list) == 0 {
+		return out, nil
+	}
+	if list[len(list)-1] != 0 {
+		return nil, fmt.Errorf("incomplete tree framing in %s", ref)
+	}
+	type entry struct{ path, oid string }
+	var entries []entry
+	var input strings.Builder
+	for _, line := range strings.Split(string(list[:len(list)-1]), "\x00") {
+		if line == "" {
+			return nil, fmt.Errorf("empty tree entry in %s", ref)
+		}
+		meta, p, ok := strings.Cut(line, "\t")
+		if !ok {
+			return nil, fmt.Errorf("invalid tree entry in %s", ref)
+		}
 		if path.Dir(p) != dir || !strings.HasSuffix(p, "_test.go") {
 			continue
 		}
-		data, err := git("show", ref+":"+p)
-		if err != nil {
-			return nil, err
+		fields := strings.Fields(meta)
+		if len(fields) != 3 || (fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" {
+			return nil, fmt.Errorf("nonregular test input: %s", p)
 		}
-		out[p] = data
+		oid := fields[2]
+		entries = append(entries, entry{p, oid})
+		input.WriteString(oid + "\n")
+	}
+	if len(entries) == 0 {
+		return out, nil
+	}
+	cmd := exec.Command("git", "cat-file", "--batch")
+	cmd.Stdin = strings.NewReader(input.String())
+	data, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	reader := bufio.NewReader(bytes.NewReader(data))
+	for _, e := range entries {
+		header, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, fmt.Errorf("missing blob header for %s: %w", e.path, err)
+		}
+		fields := strings.Fields(header)
+		if len(fields) != 3 || fields[0] != e.oid || fields[1] != "blob" {
+			return nil, fmt.Errorf("unexpected blob identity for %s", e.path)
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size < 0 || size >= len(data) {
+			return nil, fmt.Errorf("invalid blob length for %s", e.path)
+		}
+		src := make([]byte, size)
+		if _, err := io.ReadFull(reader, src); err != nil {
+			return nil, fmt.Errorf("incomplete blob for %s: %w", e.path, err)
+		}
+		if separator, err := reader.ReadByte(); err != nil || separator != '\n' {
+			return nil, fmt.Errorf("invalid blob separator for %s", e.path)
+		}
+		out[e.path] = src
+	}
+	if _, err := reader.ReadByte(); err != io.EOF {
+		return nil, fmt.Errorf("unexpected trailing blob data")
 	}
 	return out, nil
 }

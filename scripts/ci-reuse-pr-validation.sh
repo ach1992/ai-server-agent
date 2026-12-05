@@ -132,6 +132,12 @@ else
   # actual test dependency selection for either exact range.
   scope="$(dirname "${BASH_SOURCE[0]}")/ci-change-scope.sh"
   cumulative="$(bash "$scope" --range "$before" "$current_head" 2>/dev/null)" || refuse 'cumulative range unavailable'
+  # An optional, freshly allocated runner-local output avoids computing the
+  # already proven exact cumulative plan a third time after a reuse refusal.
+  # Do not replace it with the delta until all prior-run proofs have passed.
+  if [ -n "${CI_SCOPE_PLAN_FILE:-}" ]; then
+    printf '%s\n' "$cumulative" > "$CI_SCOPE_PLAN_FILE"
+  fi
   delta="$(bash "$scope" --range "$head" "$current_head" 2>/dev/null)" || refuse 'incremental range unavailable'
   # Only reduce work: a revert may have a larger delta than its cumulative change.
   [ "$delta" != "$cumulative" ] || refuse 'incremental scope would not reduce work'
@@ -265,6 +271,9 @@ if [ "$event" = push ]; then
   printf 'reuse_validated_pr=true\n'
   printf 'CI reuse: verified squash/merge topology, exact Git tree, merged PR base/head, and successful CI/Security runs.\n' >&2
 else
+  if [ -n "${CI_SCOPE_PLAN_FILE:-}" ]; then
+    printf '%s\n' "$delta" > "$CI_SCOPE_PLAN_FILE"
+  fi
   printf 'validated_pr_base=%s\n' "$head"
   printf 'CI reuse: verified prior exact PR head %s, unchanged base and successful CI/Security; validate only the new dependency scope.\n' "$head" >&2
 fi

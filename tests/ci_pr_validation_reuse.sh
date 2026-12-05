@@ -493,7 +493,18 @@ check_sync(){
   }
 }
 write_sync "$candidate" "$docs_head" "$base"
+# Reuse the exact plan already computed by the selector. On refusal after
+# classification the emitted plan must remain cumulative, never the delta.
+export CI_SCOPE_PLAN_FILE="$tmp/precomputed-plan"
 check_sync matching_squash "validated_pr_base=$candidate"
+[ "$(cat "$CI_SCOPE_PLAN_FILE")" = "$(bash "$ROOT/scripts/ci-change-scope.sh" --range "$candidate" "$docs_head")" ]
+rm -f -- "$CI_SCOPE_PLAN_FILE"
+check_sync latest_ci_failure reuse_validated_pr=false
+[ "$(cat "$CI_SCOPE_PLAN_FILE")" = "$(bash "$ROOT/scripts/ci-change-scope.sh" --range "$base" "$docs_head")" ]
+rm -f -- "$CI_SCOPE_PLAN_FILE"
+GITHUB_REF=refs/pull/92/merge check_sync matching_squash reuse_validated_pr=false
+[ ! -e "$CI_SCOPE_PLAN_FILE" ]
+unset CI_SCOPE_PLAN_FILE
 check_sync live_pr_head "validated_pr_base=$candidate"
 for scenario in live_pr_head_wrong_title live_pr_head_wrong_base_title live_pr_head_wrong_ref live_pr_head_wrong_base wrong_head_ci; do
   check_sync "$scenario" reuse_validated_pr=false
@@ -564,7 +575,18 @@ check_sync matching_squash reuse_validated_pr=false
 mkdir -p "$tmp/release-bin"
 cat > "$tmp/release-bin/gh" <<'GH'
 #!/usr/bin/env bash
-cat "$RELEASE_RUN_FIXTURE"
+set -Eeuo pipefail
+if [ -n "${RELEASE_DISPATCH_FIXTURES:-}" ]; then
+  case "${@: -1}" in
+    "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&head_sha=$GITHUB_SHA&event=push&per_page=100")
+      cat "$RELEASE_DISPATCH_FIXTURES/ci.json" ;;
+    "repos/$GITHUB_REPOSITORY/actions/workflows/security.yml/runs?branch=main&head_sha=$GITHUB_SHA&event=push&per_page=100")
+      cat "$RELEASE_DISPATCH_FIXTURES/security.json" ;;
+    *) exit 1 ;;
+  esac
+else
+  cat "$RELEASE_RUN_FIXTURE"
+fi
 GH
 chmod +x "$tmp/release-bin/gh"
 export RELEASE_RUN_FIXTURE="$tmp/release-runs.json"
@@ -592,5 +614,58 @@ done
 check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:2,workflow_runs:[$run]}]')"
 check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:2,workflow_runs:[$run,($run|.id=124|.run_attempt=2)]}]')"
 check_release refused "$(jq -n --argjson run "$release_run" '[{total_count:1,workflow_runs:[($run|.head_branch="other")]}]')"
+
+# Artifact regeneration must not repeat functional or installed-host
+# validation already proven by both exact-main push workflows. Test the
+# production event selector, not a hand-written mock of its scope.
+git switch -q --detach "$base"
+export RELEASE_DISPATCH_FIXTURES="$tmp/dispatch"
+mkdir -p "$RELEASE_DISPATCH_FIXTURES"
+jq -n --argjson run "$release_run" '[{total_count:1,workflow_runs:[$run]}]' > "$RELEASE_DISPATCH_FIXTURES/ci.json"
+jq '.[0].workflow_runs[0] |= (.path=".github/workflows/security.yml" | .id=456)' "$RELEASE_DISPATCH_FIXTURES/ci.json" > "$RELEASE_DISPATCH_FIXTURES/security.json"
+cp "$RELEASE_DISPATCH_FIXTURES/security.json" "$tmp/valid-security.json"
+cp "$RELEASE_DISPATCH_FIXTURES/ci.json" "$tmp/valid-ci.json"
+export GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/main GITHUB_SHA="$base"
+export GITHUB_EVENT_PATH="$tmp/dispatch-event.json"
+dispatch_plan(){
+  PATH="$tmp/release-bin:$PATH" bash "$ROOT/scripts/ci-change-scope.sh"
+}
+check_dispatch(){
+  local expected="$1" actual
+  ((cases_checked += 1))
+  if actual="$(dispatch_plan 2>"$tmp/last-stderr")"; then
+    if [ "$expected" = refused ]; then
+      echo 'Unproven artifact dispatch was accepted' >&2
+      exit 1
+    fi
+    [ "$actual" = "$expected" ] || {
+      printf 'Unexpected dispatch plan:\n%s\n' "$actual" >&2
+      exit 1
+    }
+  else
+    [ "$expected" = refused ] || { cat "$tmp/last-stderr" >&2; exit 1; }
+  fi
+}
+artifact_scope="$(bash "$ROOT/scripts/ci-change-scope.sh" --files scripts/release-candidate-version.txt)"
+printf '{"inputs":{"full_validation":"false"}}\n' > "$GITHUB_EVENT_PATH"
+check_dispatch "$artifact_scope"
+printf '{"inputs":{}}\n' > "$GITHUB_EVENT_PATH"
+check_dispatch "$artifact_scope"
+for workflow in ci security; do
+  for mutation in '.[0].workflow_runs[0].conclusion="failure"' '.[0].workflow_runs[0].status="in_progress"' '.[0].workflow_runs[0].event="workflow_dispatch"' '.[0].workflow_runs[0].head_sha="wrong"' '.[0].total_count=2' '.[0].workflow_runs=[]'; do
+    jq "$mutation" "$tmp/valid-$workflow.json" > "$RELEASE_DISPATCH_FIXTURES/$workflow.json"
+    check_dispatch refused
+  done
+  cp "$tmp/valid-$workflow.json" "$RELEASE_DISPATCH_FIXTURES/$workflow.json"
+done
+GITHUB_REF=refs/heads/other check_dispatch refused
+GITHUB_SHA="$candidate" check_dispatch refused
+printf '{"inputs":{"full_validation":"invalid"}}\n' > "$GITHUB_EVENT_PATH"
+check_dispatch refused
+# Explicit full validation remains independent of API evidence.
+printf '{"inputs":{"full_validation":"true"}}\n' > "$GITHUB_EVENT_PATH"
+printf '[]\n' > "$RELEASE_DISPATCH_FIXTURES/ci.json"
+full_scope="$(bash "$ROOT/scripts/ci-change-scope.sh" --files unknown-runtime.file)"
+check_dispatch "$full_scope"
 
 echo "CI PR evidence reuse tests passed ($cases_checked valid, adversarial and fail-closed scenarios)."

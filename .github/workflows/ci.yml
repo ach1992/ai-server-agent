@@ -4,8 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Explicit full preparation of an exact current main release candidate.
+  # Regenerate an exact-main artifact from validated source by default.
+  # A deliberate full regression remains available independently.
   workflow_dispatch:
+    inputs:
+      full_validation:
+        description: 'Run full runtime validation instead of artifact-only preparation'
+        type: boolean
+        default: false
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
@@ -48,7 +54,6 @@ jobs:
       automation_changed: ${{ steps.scope.outputs.automation_changed }}
       release_artifact_changed: ${{ steps.scope.outputs.release_artifact_changed }}
       installed_lifecycle_changed: ${{ steps.scope.outputs.installed_lifecycle_changed }}
-      fixture_changed: ${{ steps.scope.outputs.fixture_changed }}
       resource_manifest_changed: ${{ steps.scope.outputs.resource_manifest_changed }}
       installed_acceptance: ${{ steps.scope.outputs.installed_acceptance }}
       installed_profile_changed: ${{ steps.scope.outputs.installed_profile_changed }}
@@ -80,14 +85,20 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci-reuse-pr-validation.sh >> "$GITHUB_OUTPUT"
+        run: |
+          export CI_SCOPE_PLAN_FILE="$RUNNER_TEMP/asa-pr-validation-plan"
+          rm -f -- "$CI_SCOPE_PLAN_FILE"
+          bash scripts/ci-reuse-pr-validation.sh >> "$GITHUB_OUTPUT"
       - name: Classify changed paths
         id: scope
         env:
           VALIDATED_PR_BASE: ${{ steps.prior-pr.outputs.validated_pr_base }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           plan="$RUNNER_TEMP/asa-validation-plan"
-          if [ -n "$VALIDATED_PR_BASE" ]; then
+          if [ -s "$RUNNER_TEMP/asa-pr-validation-plan" ]; then
+            cat "$RUNNER_TEMP/asa-pr-validation-plan" > "$plan"
+          elif [ -n "$VALIDATED_PR_BASE" ]; then
             bash scripts/ci-change-scope.sh --range "$VALIDATED_PR_BASE" HEAD > "$plan"
           else
             bash scripts/ci-change-scope.sh > "$plan"
@@ -417,15 +428,6 @@ jobs:
       - name: Prepare trusted install destinations on disposable Ubuntu runner
         if: needs.change-scope.outputs.root_install_changed == 'true' || needs.change-scope.outputs.platform_changed == 'true' || needs.change-scope.outputs.release_artifact_changed == 'true' || needs.change-scope.outputs.binary_changed == 'true' || needs.change-scope.outputs.installed_lifecycle_changed == 'true' || needs.change-scope.outputs.installed_acceptance == 'true' || needs.change-scope.outputs.credential_rollback_changed == 'true' || needs.change-scope.outputs.source_ref_changed == 'true' || needs.change-scope.outputs.operator_runtime_changed == 'true' || needs.change-scope.outputs.operator_profile_changed == 'true'
         run: sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" bash scripts/ci-prepare-trusted-install-paths.sh
-      - name: Parse manual Python acceptance fixtures
-        if: needs.change-scope.outputs.fixture_changed == 'true'
-        run: |
-          python3 - <<'PYTHON'
-          import ast
-          from pathlib import Path
-          for name in ("scripts/optional-adapter-smoke.py", "tests/integrated_data_path.py"):
-              ast.parse(Path(name).read_text(), filename=name)
-          PYTHON
       - name: Parse optional adapter resource manifests
         if: needs.change-scope.outputs.resource_manifest_changed == 'true'
         run: |

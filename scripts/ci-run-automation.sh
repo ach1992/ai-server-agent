@@ -11,7 +11,7 @@ while IFS='=' read -r key value; do
   case "$key" in
     *_checks)
       case "$key" in
-        scope_checks|reuse_checks|package_plan_checks|workflow_checks|release_source_checks|install_docs_checks) ;;
+        scope_checks|reuse_checks|package_plan_checks|workflow_checks|release_source_checks|install_docs_checks|manual_fixture_checks) ;;
         *) echo "No lightweight validation consumer for $key" >&2; exit 1 ;;
       esac
       [[ "$value" = true || "$value" = false ]] || { echo "Invalid $key: $value" >&2; exit 1; }
@@ -23,7 +23,7 @@ while IFS='=' read -r key value; do
       selected["$key"]="$value" ;;
   esac
 done <<<"$plan"
-for key in automation_changed scope_checks reuse_checks package_plan_checks workflow_checks release_source_checks install_docs_checks; do
+for key in automation_changed scope_checks reuse_checks package_plan_checks workflow_checks release_source_checks install_docs_checks manual_fixture_checks; do
   [ -n "${selected[$key]:-}" ] || { echo "Missing plan flag $key" >&2; exit 1; }
 done
 if [ "${selected[automation_changed]}" = true ]; then
@@ -41,6 +41,17 @@ if [ "${selected[package_plan_checks]}" = true ]; then
 fi
 if [ "${selected[release_source_checks]}" = true ]; then bash tests/release_source_snapshot.sh; fi
 if [ "${selected[install_docs_checks]}" = true ]; then python3 -B tests/install_docs_contract.py; fi
+if [ "${selected[manual_fixture_checks]}" = true ]; then
+  bash -n tests/browser_cli_acceptance.sh
+  python3 -B - <<'PYTHON'
+from pathlib import Path
+for name in ("scripts/optional-adapter-smoke.py", "tests/integrated_data_path.py",
+             "tests/rust_native_acceptance.py", "tests/rust_native_baseline.py"):
+    # Compile in memory, including scope checks absent from AST-only parsing.
+    # Do not execute the fixture or write bytecode.
+    compile(Path(name).read_bytes(), name, "exec")
+PYTHON
+fi
 if [ "${selected[workflow_checks]}" = true ]; then
   bad=0
   refs="$(sed -nE 's/^[[:space:]]*- uses:[[:space:]]+([^[:space:]#]+).*/\1/p' .github/workflows/*.yml)"

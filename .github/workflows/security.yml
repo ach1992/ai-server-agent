@@ -48,13 +48,18 @@ jobs:
         if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci-reuse-pr-validation.sh >> "$GITHUB_OUTPUT"
+        run: |
+          export CI_SCOPE_PLAN_FILE="$RUNNER_TEMP/asa-pr-validation-plan"
+          rm -f -- "$CI_SCOPE_PLAN_FILE"
+          bash scripts/ci-reuse-pr-validation.sh >> "$GITHUB_OUTPUT"
       - name: Classify changed paths
         id: scope
         env:
           VALIDATED_PR_BASE: ${{ steps.prior-pr.outputs.validated_pr_base }}
         run: |
-          if [ -n "$VALIDATED_PR_BASE" ]; then
+          if [ -s "$RUNNER_TEMP/asa-pr-validation-plan" ]; then
+            cat "$RUNNER_TEMP/asa-pr-validation-plan" >> "$GITHUB_OUTPUT"
+          elif [ -n "$VALIDATED_PR_BASE" ]; then
             bash scripts/ci-change-scope.sh --range "$VALIDATED_PR_BASE" HEAD >> "$GITHUB_OUTPUT"
           else
             bash scripts/ci-change-scope.sh >> "$GITHUB_OUTPUT"
@@ -174,12 +179,21 @@ jobs:
           set -Eeuo pipefail
           log="$(mktemp)"
           trap 'rm -f -- "$log"' EXIT
-          sudo env PATH="$PATH" go test ./internal/executor -run '^TestStructured(ProgramArgvJSONAndStderr|ProgramBinaryAndValidation|ProgramSignal|ProgramObservedExitOnCleanupFailure|RootProgramIdentity|RootProgramCredentialRedaction)$|^TestLocalMCPWorkerIdentity$|^TestWorkerCargoPathThroughExecutor$' -count=1 -v 2>&1 | tee "$log"
-          for name in ProgramArgvJSONAndStderr ProgramBinaryAndValidation ProgramSignal ProgramObservedExitOnCleanupFailure RootProgramIdentity RootProgramCredentialRedaction; do
-            grep -Fq -- "--- PASS: TestStructured$name (" "$log"
+          root_tests=(
+            TestStructuredProgramArgvJSONAndStderr
+            TestStructuredProgramBinaryAndValidation
+            TestStructuredProgramSignal
+            TestStructuredProgramObservedExitOnCleanupFailure
+            TestStructuredRootProgramIdentity
+            TestStructuredRootProgramCredentialRedaction
+            TestLocalMCPWorkerIdentity
+            TestWorkerCargoPathThroughExecutor
+          )
+          root_pattern="$(IFS='|'; echo "${root_tests[*]}")"
+          sudo env PATH="$PATH" go test ./internal/executor -run "^($root_pattern)$" -count=1 -v 2>&1 | tee "$log"
+          for name in "${root_tests[@]}"; do
+            grep -Fq -- "--- PASS: $name (" "$log"
           done
-          grep -Fq -- '--- PASS: TestLocalMCPWorkerIdentity (' "$log"
-          grep -Fq -- '--- PASS: TestWorkerCargoPathThroughExecutor (' "$log"
       - name: Provision isolated worker identity when needed
         if: needs.change-scope.outputs.root_workspace_changed == 'true' && needs.change-scope.outputs.root_install_changed != 'true'
         run: |
