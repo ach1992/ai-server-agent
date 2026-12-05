@@ -115,10 +115,20 @@ tunnel_install_runtime(){ (
   if tunnel_runtime_valid; then return 0; fi
   # A verified, pinned archive is extracted by exact member name, not by
   # unpacking arbitrary archive paths. Keep only the runtime and its notices.
-  if ! command -v unzip >/dev/null; then
+  # unzip is optional, and the distro can legitimately hardlink it to
+  # zipinfo. Validate the fixed OS path and nonwritable root-owned ancestry
+  # rather than applying the single-link rule for managed install targets.
+  if [ ! -e /usr/bin/unzip ] && [ ! -L /usr/bin/unzip ]; then
     log "Installing unzip for the optional upstream Tunnel ZIP."
     apt-get install -y --no-install-recommends unzip >/dev/null
   fi
+  local parent
+  for parent in / /usr /usr/bin; do
+    [ -d "$parent" ] && [ ! -L "$parent" ] &&
+      [ "$(stat -c '%u' "$parent")" = 0 ] &&
+      [ -z "$(find "$parent" -maxdepth 0 -perm /022 -print)" ] ||
+      die "Unsafe ancestry for the optional Tunnel ZIP utility: $parent"
+  done
   [ -x /usr/bin/unzip ] && [ -f /usr/bin/unzip ] && [ ! -L /usr/bin/unzip ] &&
     [ "$(stat -c '%u' /usr/bin/unzip)" = 0 ] &&
     [ -z "$(find /usr/bin/unzip -maxdepth 0 -perm /022 -print)" ] ||

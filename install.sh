@@ -255,7 +255,7 @@ verify_privileged_command_targets(){
     apt-get awk bash base64 cat chmod chown cmp cp curl cut date dirname dpkg env \
     find flock getent git grep groupadd groupdel head hostname id install jq ln mkdir \
     mktemp mv od openssl readlink rm runuser sed sha256sum sleep sort stat \
-    sync systemctl tail tar tee timeout tr uname unzip useradd userdel usermod xz; do
+    sync systemctl tail tar tee timeout tr uname useradd userdel usermod xz; do
     type_name="$(builtin type -t -- "$command_name" 2>/dev/null || true)"
     [[ "$type_name" != function && "$type_name" != alias ]] ||
       root_path_violation "Refusing shell override of root command: $command_name"
