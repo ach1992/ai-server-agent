@@ -23,7 +23,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "prefed":
 termios.tcflush(0, termios.TCIFLUSH)
 for heading, prompt, expected in [
     ("SERVER PURPOSE", "Choose [1]: ", "2"),
-    ("Initial connection setup", "Choose [1]: ", "0"),
+    ("Initial connection setup", "Choose [2]: ", "0"),
     ("Reveal the new Authorization value once in this terminal?", "[y/N] ", "n"),
 ]:
     print(heading, flush=True)

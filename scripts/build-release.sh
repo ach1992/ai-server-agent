@@ -71,7 +71,7 @@ for ARCH in "${RELEASE_ARCHES[@]}"; do
     cd "$SRC"
     CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags="-s -w -X github.com/ach1992/ai-server-agent/internal/mcp.buildRevision=$SOURCE_REVISION" -o "$OUT/ai-server-agent" ./cmd/ai-server-agent
   )
-  cp "$SRC/README.md" "$SRC/LICENSE" "$SRC/manage.sh" "$SRC/update.sh" "$SRC/uninstall.sh" "$SRC/ensure-lifecycle-lock.sh" "$OUT/"
+  cp "$SRC/README.md" "$SRC/LICENSE" "$SRC/manage.sh" "$SRC/tunnel.sh" "$SRC/update.sh" "$SRC/uninstall.sh" "$SRC/ensure-lifecycle-lock.sh" "$OUT/"
   tar -C "$DIST" -czf "$DIST/ai-server-agent_${VERSION}_linux_${ARCH}.tar.gz" "$(basename "$OUT")"
   rm -rf "$OUT"
 done

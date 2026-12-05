@@ -205,6 +205,7 @@ die(){ builtin printf 'Lifecycle generator refused: %s\n' "$*" >&2; exit 1; }
 LIB_DIR="$1"
 # The missing trusted leaf is an allowed recovery state for --plan.
 INSTALL_BIN="$LIB_DIR/agent-not-yet-installed"
+MANAGE_BIN="$LIB_DIR/manager-not-yet-installed"
 install_privileged_lifecycle_helper "$2" update.sh
 install_privileged_lifecycle_helper "$2" uninstall.sh
 install_privileged_lifecycle_helper "$2" ensure-lifecycle-lock.sh

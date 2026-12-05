@@ -235,6 +235,12 @@ A separate first-run test proves that choosing "Configure later" is a successful
 
 `.github/workflows/security.yml` is the stronger validation path for the high-risk surfaces.
 
+### Managed OpenAI Tunnel
+
+`tests/openai_tunnel.sh` uses root-owned temporary files, production manager functions and a synthetic systemctl/health fixture, with no host mutation. Run on a disposable CI runner as root or in a root-mapped unprivileged user namespace. It checks file modes, foreign-unit refusal, credential preservation/reuse, unit wiring, failed activation rollback, switching, revocation and downgrade preparation. It does not prove installed systemd operation.
+
+`python3 tests/openai_tunnel_native.py /path/to/verified/tunnel-client-runtime` exercises the exact pinned native Runtime against a synthetic loopback control plane and MCP server. It verifies successful polling, authenticated forwarding, request-header override rejection, Unix health, no owned TCP listener and no fixture secrets in argv/environment/logs. Verify upstream archive/SBOM/digests and Sigstore provenance before supplying the binary. This is not live OpenAI account acceptance. The native installed acceptance fixture `tests/openai_tunnel_installed.py` runs in disposable AMD64/ARM64 systemd CI after exact-candidate installation. It substitutes only a synthetic loopback control-plane URL, checks real service credential handoff, unauthorized rejection, protected files and no TCP listener, persistent job/output recovery across a Tunnel restart, key-rejection rollback, reinstall, safe uninstall/reinstall, and purge; AMD64 also tests the known compatible pre-Tunnel Stable rollback and explicit reactivation. It verifies systemd 249 compatibility using the standard CREDENTIALS_DIRECTORY file path interface (available since systemd 247). Actual ChatGPT connection and authorization remain separate account-specific evidence.
+
 ### Cloudflare transaction behavior
 
 `tests/cloudflare_transaction.sh` exercises production shell functions with a mocked Cloudflare provider. It covers, among other things:

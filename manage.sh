@@ -48,6 +48,9 @@ CF_COMMIT_DNS_FINGERPRINT=""
 CF_COMMIT_ORIGIN_FINGERPRINT=""
 CF_COMMIT_SSL_FINGERPRINT=""
 
+# The installed wrapper validates both protected management modules.
+source "$(dirname -- "${BASH_SOURCE[0]}")/tunnel.sh"
+
 ui_width(){
   local width="${COLUMNS:-}"
   if ! [[ "$width" =~ ^[0-9]+$ ]]; then width=""; fi
@@ -300,7 +303,9 @@ header(){
   profile="$(config_get environment_profile)"
   host="$(managed_get '.hostname')"
   port="$(current_port)"
-  if [ "$(current_mode)" = public ] && [ -n "$host" ]; then
+  if tunnel_active; then
+    connection="OpenAI Secure MCP Tunnel (local :$port)"
+  elif [ "$(current_mode)" = public ] && [ -n "$host" ]; then
     connection="Public HTTPS: https://$host/mcp"
   elif [ "$(current_mode)" = public ]; then
     connection="Public listener, port $port (check TLS/domain)"
@@ -601,6 +606,7 @@ runtime_apply(){
     die "Unknown runtime operation."
   fi
   acquire_management_lock
+  tunnel_pending && die "Reconcile the unfinished Tunnel transaction with Repair before changing protected connection settings."
   runtime_config_safe
   runtime_binary_safe
   [ ! -e "$CF_TXN_STATE" ] && [ ! -L "$CF_TXN_STATE" ] || die "Recover the existing Cloudflare transaction before editing runtime settings."
@@ -716,6 +722,7 @@ profile_apply(){
     *) die "Unsupported purpose setting: $key" ;;
   esac
   acquire_management_lock
+  tunnel_pending && die "Reconcile the unfinished Tunnel transaction with Repair before changing protected connection settings."
   runtime_config_safe
   runtime_binary_safe
   [ ! -e "$CF_TXN_STATE" ] && [ ! -L "$CF_TXN_STATE" ] || die "Resolve the Cloudflare transaction before changing environment purpose."
@@ -855,8 +862,9 @@ status(){
   [ -n "$(config_get server_label)" ] && ui_detail 'Server label' "$(config_get server_label)"
   ui_detail 'Port' "$port"
   [ -n "$provider" ] && ui_detail 'Provider' "$provider"
-  [ -n "$host" ] && ui_detail 'Domain' "$host"
+  if [ "$mode" = public ] && [ -n "$host" ]; then ui_detail 'Domain' "$host"; fi
   ui_detail 'MCP endpoint' "$endpoint"
+  tunnel_status
 }
 
 random_mcp_token(){ od -An -N32 -tx1 /dev/urandom | tr -d ' \n'; printf '\n'; }
@@ -941,27 +949,16 @@ credential_status(){
   ui_wrap '  ' 'Stored secrets: verifier digests only; existing bearer plaintext is not re-displayable.'
 }
 
-credential_issue(){ (
-  acquire_management_lock
-  need_cmd jq; need_cmd sha256sum; need_cmd curl
-  [ -t 0 ] && [ -t 1 ] || die "Credential issuance/rotation requires an interactive local terminal so the newly issued secret can be revealed exactly once."
-  local principal="$1" fields class name token verifier now created existed candidate backup restore
-  fields="$(credential_principal_fields "$principal")" || die "Unknown MCP principal: $principal"
+credential_stage_record(){
+  local principal="$1" verifier="$2" now="$3" candidate="$4" fields class name existed created
+  fields="$(credential_principal_fields "$principal")" || return 1
   IFS='|' read -r class name <<<"$fields"
-  validate_credential_store_file
-  token="$(random_mcp_token)"
-  [[ "$token" =~ ^[0-9a-f]{64}$ ]] || die "Could not generate a valid MCP bearer credential."
-  verifier="$(printf '%s' "$token" | sha256sum | awk '{print $1}')"
-  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   existed=false
   created="$now"
   if jq -e --arg id "$principal" '.credentials[] | select(.principal.id==$id)' "$CREDENTIAL_STORE" >/dev/null; then
     existed=true
     created="$(jq -r --arg id "$principal" '.credentials[] | select(.principal.id==$id) | .created_at' "$CREDENTIAL_STORE")"
   fi
-  candidate="$(mktemp "$CONFIG_DIR/.mcp-credentials.candidate.XXXXXX")"
-  backup="$(mktemp "$CONTROL_DIR/.mcp-credentials.backup.XXXXXX")"
-  cp -a "$CREDENTIAL_STORE" "$backup"
   jq --arg id "$principal" --arg class "$class" --arg name "$name" --arg verifier "$verifier" --arg created "$created" --arg now "$now" --argjson existed "$existed" '
     # Preserve the historical Gateway bearer while rotating direct/default
     # on an OLD installed binary: both clients must keep access until the
@@ -974,7 +971,26 @@ credential_issue(){ (
       rotated_at:(if $existed then $now else "" end),
       enabled:true
     }])
-  ' "$CREDENTIAL_STORE" > "$candidate" || { rm -f "$candidate" "$backup"; die "Could not construct credential update."; }
+  ' "$CREDENTIAL_STORE" > "$candidate"
+}
+
+credential_issue(){ (
+  acquire_management_lock
+  tunnel_pending && die "Reconcile the unfinished Tunnel transaction with Repair before changing protected connection settings."
+  need_cmd jq; need_cmd sha256sum; need_cmd curl
+  [ -t 0 ] && [ -t 1 ] || die "Credential issuance/rotation requires an interactive local terminal so the newly issued secret can be revealed exactly once."
+  local principal="$1" fields class name token verifier now candidate backup restore
+  fields="$(credential_principal_fields "$principal")" || die "Unknown MCP principal: $principal"
+  IFS='|' read -r class name <<<"$fields"
+  validate_credential_store_file
+  token="$(random_mcp_token)"
+  [[ "$token" =~ ^[0-9a-f]{64}$ ]] || die "Could not generate a valid MCP bearer credential."
+  verifier="$(printf '%s' "$token" | sha256sum | awk '{print $1}')"
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  candidate="$(mktemp "$CONFIG_DIR/.mcp-credentials.candidate.XXXXXX")"
+  backup="$(mktemp "$CONTROL_DIR/.mcp-credentials.backup.XXXXXX")"
+  cp -a "$CREDENTIAL_STORE" "$backup"
+  credential_stage_record "$principal" "$verifier" "$now" "$candidate" || { rm -f "$candidate" "$backup"; die "Could not construct credential update."; }
   chown root:"$AGENT_USER" "$candidate"; chmod 0640 "$candidate"
   mv -f "$candidate" "$CREDENTIAL_STORE"
   if ! credential_restart_and_wait || ! verify_mcp_token_local "$token"; then
@@ -1000,6 +1016,7 @@ credential_issue(){ (
 
 credential_revoke(){ (
   acquire_management_lock
+  tunnel_pending && die "Reconcile the unfinished Tunnel transaction with Repair before changing protected connection settings."
   need_cmd jq
   local principal="$1" now active candidate backup restore
   credential_principal_fields "$principal" >/dev/null || die "Unknown MCP principal: $principal"
@@ -1036,6 +1053,7 @@ credential_revoke(){ (
 # migration: the operator must first verify a known, working direct bearer.
 credential_prepare_rollback(){ (
   acquire_management_lock
+  tunnel_pending && die "Reconcile the unfinished Tunnel transaction with Repair before changing protected connection settings."
   need_cmd jq
   ui_has_interactive_tty || die "Credential rollback preparation requires an interactive terminal and explicit confirmation."
   validate_credential_store_file
@@ -1146,7 +1164,13 @@ chatgpt_setup(){
   local mode port host endpoint
   mode="$(current_mode)"; port="$(current_port)"; host="$(ui_safe_value "$(managed_get '.hostname')")"
   ui_section 'MCP client connection'
-  if [ "$mode" = "public" ] && [ -n "$host" ]; then
+  if tunnel_active; then
+    ui_detail 'Tunnel ID' "$(managed_get '.openai_tunnel.id')"
+    ui_detail 'Local MCP' "http://127.0.0.1:$port/mcp"
+    ui_wrap '  ' 'In ChatGPT Plugins, add a custom MCP server, choose Tunnel, and select this Tunnel ID in the associated workspace.'
+    ui_wrap '  ' 'Select No authentication for this managed binding. OpenAI access grants govern remote access; Agent authenticates the local hop with its dedicated shared named credential.'
+    ui_wrap '  ' 'Verify agent_environment and a safe operation. Do not paste either secret into ChatGPT. For long operations use start_job and recover large output with job_output.'
+  elif [ "$mode" = "public" ] && [ -n "$host" ]; then
     endpoint="https://$host/mcp"
     ui_notice info 'A public endpoint is configured. Verify service health and authenticated MCP initialize before treating client setup as complete.'
     ui_detail 'MCP URL' "$endpoint"
@@ -2454,6 +2478,7 @@ cleanup_old_cloudflare(){
 configure_cloudflare(){ (
   set -Eeuo pipefail
   acquire_management_lock
+  tunnel_pending && die "Reconcile the unfinished Tunnel transaction with Repair before changing connections."
   need_cmd jq; need_cmd openssl; need_cmd curl; need_cmd sha256sum
   CF_MCP_AUTH_TOKEN=""
   old_host=""; old_zone=""; old_dns=""; old_dns_owned=""; old_dns_fingerprint=""; old_origin_ruleset=""; old_origin_rule=""; old_origin_fingerprint=""; old_ssl_ruleset=""; old_ssl_rule=""; old_ssl_fingerprint=""; old_cert=""; old_port=""; previous_zone=""; previous_cert=""
@@ -2497,12 +2522,14 @@ configure_cloudflare(){ (
     if [ "$rc" -ne 0 ] && { [ -e "$CF_TXN_STATE" ] || [ -L "$CF_TXN_STATE" ]; }; then
       recover_cloudflare_transaction || warn "Cloudflare recovery remains incomplete; the durable journal was preserved."
     fi
+    if ! tunnel_switch_recover; then warn "Tunnel switch recovery is unverified."; rc=1; fi
     rm -rf "$stage"
     CF_TOKEN=""
     CF_MCP_AUTH_TOKEN=""
     return "$rc"
   }
   trap cloudflare_transaction_exit EXIT
+  tunnel_switch_begin
 
   cert_id=""; dns_id=""; dns_owned=false; dns_action=""; dns_fingerprint=""; origin_ruleset_id=""; origin_rule_id=""; origin_action=""; origin_fingerprint=""; ssl_ruleset_id=""; ssl_rule_id=""; ssl_action=""; ssl_fingerprint=""
   CF_TXN_PHASE=prepared
@@ -2535,6 +2562,7 @@ configure_cloudflare(){ (
   CF_TXN_PHASE=committed
   cf_checkpoint_transaction
   clear_cloudflare_transaction_state
+  tunnel_switch_finish
   log "Public HTTPS health, unauthenticated rejection, and authenticated MCP initialize all passed."
   cleanup_old_cloudflare "$old_host" "$old_zone" "$old_dns" "$old_dns_owned" "$old_origin_ruleset" "$old_origin_rule" "$old_ssl_ruleset" "$old_ssl_rule" "$old_cert" "$host" "$cert_id" "$zone_id" "$old_dns_fingerprint" "$old_origin_fingerprint" "$old_ssl_fingerprint"
   ui_notice success 'Public HTTPS and authenticated MCP checks passed.'
@@ -2544,6 +2572,7 @@ configure_cloudflare(){ (
 
 configure_local(){ (
   acquire_management_lock
+  tunnel_pending && die "Reconcile the unfinished Tunnel transaction with Repair before changing connections."
   [ ! -e "$CF_TXN_STATE" ] && [ ! -L "$CF_TXN_STATE" ] || die "Resolve the pending Cloudflare transaction with cloudflare-cleanup before changing local connection state."
   local port
   port="${AI_SERVER_AGENT_PORT:-$(current_port)}"
@@ -2554,14 +2583,19 @@ configure_local(){ (
       return 20
     fi
   fi
+  tunnel_switch_begin
+  trap tunnel_switch_exit EXIT
   write_config local "$port" "" ""
   restart_and_verify_local || die "Local-mode activation failed. Inspect current config and Agent/Executor health before retrying; no automatic rollback was verified."
   save_local_state "$port"
+  tunnel_switch_finish
+  trap - EXIT
   log "Agent is now loopback-only. Existing TLS files and Cloudflare metadata were not deleted."
 ) }
 
 configure_manual_tls(){ (
   acquire_management_lock
+  tunnel_pending && die "Reconcile the unfinished Tunnel transaction with Repair before changing connections."
   [ ! -e "$CF_TXN_STATE" ] && [ ! -L "$CF_TXN_STATE" ] || die "Resolve the pending Cloudflare transaction with cloudflare-cleanup before changing TLS/connection state."
   need_cmd openssl; need_cmd jq
   local host port src_crt src_key key_pub cert_pub config_backup backup
@@ -2577,6 +2611,8 @@ configure_manual_tls(){ (
     ui_notice info 'Cancelled before TLS files or configuration were changed.'
     return 20
   fi
+  tunnel_switch_begin
+  trap tunnel_switch_exit EXIT
   backup="$(mktemp -d)"; [ -e "$TLS_DIR/origin.key" ] && cp -p "$TLS_DIR/origin.key" "$backup/origin.key" || true; [ -e "$TLS_DIR/origin.crt" ] && cp -p "$TLS_DIR/origin.crt" "$backup/origin.crt" || true
   install -d -o root -g "$AGENT_USER" -m 0750 "$TLS_DIR"; install -o root -g "$AGENT_USER" -m 0640 "$src_key" "$TLS_DIR/origin.key"; install -o root -g "$AGENT_USER" -m 0644 "$src_crt" "$TLS_DIR/origin.crt"
   config_backup="$(mktemp)"; cp -a "$CONFIG_FILE" "$config_backup"; write_config public "$port" "$TLS_DIR/origin.crt" "$TLS_DIR/origin.key"
@@ -2588,6 +2624,8 @@ configure_manual_tls(){ (
     die "Manual TLS activation failed. Previous files were restored on disk and service restart was attempted, but recovery health was NOT verified. Inspect current status before retrying."
   fi
   rm -rf "$backup"; rm -f "$config_backup"; save_manual_state "$host" "$port"
+  tunnel_switch_finish
+  trap - EXIT
   log "Manual TLS/public mode configured. DNS/edge routing remains your responsibility."
 ) }
 
@@ -2646,8 +2684,23 @@ cloudflare_cleanup(){ (
 update_agent(){ [ -x "$UPDATE_HELPER" ] || die "Update helper is missing: $UPDATE_HELPER"; "$UPDATE_HELPER"; }
 
 repair(){
+  acquire_management_lock
+  if tunnel_pending; then tunnel_recover || die "Tunnel recovery remains incomplete."; fi
+  if tunnel_active; then
+    if systemctl is-active --quiet ai-server-agent.service &&
+       systemctl is-active --quiet ai-server-agent-executor.service &&
+       credential_health; then
+      ui_wrap '' 'Core is healthy. Repairing only the OpenAI Tunnel service.'
+      tunnel_resume
+      log "Local MCP and OpenAI Tunnel verified."
+      return 0
+    fi
+  fi
   ui_wrap '' 'Repair restarts and validates the services. If local health still fails, it runs the channel-aware updater.'
-  if restart_and_verify_local; then log "Services and local health are healthy."; else warn "Local health failed; attempting channel-aware reinstall/update."; update_agent; fi
+  if restart_and_verify_local; then
+    log "Services and local health are healthy."
+    if tunnel_active; then tunnel_resume; fi
+  else warn "Local health failed; attempting channel-aware reinstall/update."; update_agent; fi
 }
 
 run_uninstall(){
@@ -2673,9 +2726,10 @@ connection_menu(){
   while true; do
     header
     ui_section 'Connection setup'
-    ui_option 1 'Cloudflare HTTPS domain'
-    ui_option 2 'Local/private (tunnel or SSH)'
-    ui_option 3 'Existing TLS certificate (advanced)'
+    ui_option 1 'OpenAI Secure MCP Tunnel'
+    ui_option 2 'Cloudflare HTTPS domain'
+    ui_option 3 'Local/private (tunnel or SSH)'
+    ui_option 4 'Existing TLS certificate (advanced)'
     ui_option 0 'Back' navigation
     local choice
     if ! ui_read_choice choice 'Choose: '; then
@@ -2683,11 +2737,12 @@ connection_menu(){
       return 0
     fi
     case "$choice" in
-      1|2|3)
+      1|2|3|4)
         case "$choice" in
-          1) ui_menu_action configure_cloudflare ;;
-          2) ui_menu_action configure_local ;;
-          3) ui_menu_action configure_manual_tls ;;
+          1) ui_menu_action configure_openai_tunnel ;;
+          2) ui_menu_action configure_cloudflare ;;
+          3) ui_menu_action configure_local ;;
+          4) ui_menu_action configure_manual_tls ;;
         esac
         if [ "$UI_LAST_ACTION_OK" = 1 ]; then
           pause
@@ -2696,7 +2751,7 @@ connection_menu(){
         ui_notice warning 'Connection setup was not verified. Check Status and any recovery state before retrying; choose another method or 0 to return to the main menu.'
         pause ;;
       0|b|B) return ;;
-      *) ui_notice warning 'Choose 1, 2, 3 or 0.'; pause ;;
+      *) ui_notice warning 'Choose 1, 2, 3, 4 or 0.'; pause ;;
     esac
   done
 }
@@ -2711,19 +2766,20 @@ first_run(){
     header
     ui_section 'Initial connection setup'
     ui_wrap '  ' 'The Agent core is installed. Choose how an authorized MCP client will connect.'
-    ui_option 1 'Cloudflare domain (guided HTTPS)'
-    ui_option 2 'Local/private (private tunnel)'
-    ui_option 3 'Existing TLS cert (advanced)'
+    ui_option 1 'OpenAI Secure MCP Tunnel'
+    ui_option 2 'Cloudflare domain (guided HTTPS)'
+    ui_option 3 'Local/private (private tunnel)'
+    ui_option 4 'Existing TLS cert (advanced)'
     if [ "$attempted" = 0 ] && [ "$(current_mode)" = local ]; then
       ui_option 0 'Configure later (keep local)' navigation
     else
       ui_option 0 'Configure later (check status)' navigation
     fi
-    if ! ui_read_choice choice 'Choose [1]: '; then
+    if ! ui_read_choice choice 'Choose [2]: '; then
       [ "${UI_SIGINT_CAUGHT:-0}" = 1 ] && continue
       return 20
     fi
-    choice="${choice:-1}"
+    choice="${choice:-2}"
     case "$choice" in
       0)
         # A prior failed attempt might have changed the connection before
@@ -2735,23 +2791,24 @@ first_run(){
           ui_notice warning 'Setup deferred after an attempted change. Check current Status/health and recovery state before retrying.'
         fi
         return 20 ;;
-      1|2|3) ;;
-      *) ui_notice warning 'Select 1, 2, 3 or 0. No setup action started.'; pause; continue ;;
+      1|2|3|4) ;;
+      *) ui_notice warning 'Select 1, 2, 3, 4 or 0. No setup action started.'; pause; continue ;;
     esac
     attempted=1
     # First-run installer bearer FD 3 is genuinely one-use. A failed
     # Cloudflare attempt can be retried interactively with a fresh hidden
     # bearer prompt; never reuse an exhausted inherited descriptor.
-    if [ "$choice" != 1 ] && [ "${AI_SERVER_AGENT_MCP_AUTH_FD:-}" = 3 ]; then
+    if [ "$choice" != 2 ] && [ "${AI_SERVER_AGENT_MCP_AUTH_FD:-}" = 3 ]; then
       exec 3<&-
       unset AI_SERVER_AGENT_MCP_AUTH_FD
     fi
     case "$choice" in
-      1) ui_menu_action configure_cloudflare ;;
-      2) ui_menu_action configure_local ;;
-      3) ui_menu_action configure_manual_tls ;;
+      1) ui_menu_action configure_openai_tunnel ;;
+      2) ui_menu_action configure_cloudflare ;;
+      3) ui_menu_action configure_local ;;
+      4) ui_menu_action configure_manual_tls ;;
     esac
-    if [ "$choice" = 1 ] && [ "${AI_SERVER_AGENT_MCP_AUTH_FD:-}" = 3 ]; then
+    if [ "$choice" = 2 ] && [ "${AI_SERVER_AGENT_MCP_AUTH_FD:-}" = 3 ]; then
       exec 3<&-
       unset AI_SERVER_AGENT_MCP_AUTH_FD
     fi
@@ -2848,7 +2905,7 @@ manage_usage(){
   ui_wrap '  ' 'credential-rotate direct-<client>, credential-revoke direct-<client> (default and secondary remain valid names)'
   ui_wrap '  ' 'credential-prepare-rollback (explicitly remove optional credentials before a compatible older release)'
   ui_section 'Connection and lifecycle'
-  ui_wrap '  ' 'configure-cloudflare, configure-local, configure-manual-tls, cloudflare-cleanup'
+  ui_wrap '  ' 'configure-openai-tunnel, configure-cloudflare, configure-local, configure-manual-tls, cloudflare-cleanup'
   ui_wrap '  ' 'update, repair, uninstall, purge'
   ui_section 'Safety'
   ui_wrap '  ' 'State-changing commands may restart services or change protected settings. Use the interactive menu for guided confirmations; noninteractive subcommands keep their documented arguments, locks and security requirements.'
@@ -2878,6 +2935,11 @@ case "${1:-menu}" in
   credential-revoke) [ "$#" -eq 2 ] || die "Usage: ai-server-agent-manage credential-revoke direct-<client>"; credential_revoke "$2" ;;
   credential-prepare-rollback) [ "$#" -eq 1 ] || die "Usage: ai-server-agent-manage credential-prepare-rollback"; credential_prepare_rollback ;;
   setup|configure) connection_menu ;;
+  configure-openai-tunnel) configure_openai_tunnel ;;
+  tunnel-resume) tunnel_resume ;;
+  tunnel-legacy-prepare) tunnel_legacy_prepare ;;
+  tunnel-legacy-commit) tunnel_legacy_commit ;;
+  tunnel-recover) tunnel_recover ;;
   configure-cloudflare) configure_cloudflare ;;
   configure-local) configure_local ;;
   configure-manual-tls) configure_manual_tls ;;

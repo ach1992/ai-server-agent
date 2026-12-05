@@ -32,7 +32,7 @@ Use the version-free command above for the latest Stable. See [Operations](docs/
 
 The short bootstrap URL intentionally uses the project's **reviewed, mutable `main` branch**; the installed version comes from an **immutable Stable Release**. The release installer is SHA-256-verified before its privileged execution and verified again in protected root staging. On supported systems, the bootstrap may run `sudo apt-get` to install missing `jq` and CA-certificate prerequisites *before* release verification. Review the bootstrap before running it. **Run it as shown, not through `sudo bash`.** The bootstrap is **fresh-install only**: it refuses an existing or partial Agent installation, even with an explicit version. For an installed Agent, use `sudo ai-server-agent-manage update`; see [Operations](docs/OPERATIONS.md) for credential-safe version rollback.
 
-After installing, choose public HTTPS with guided Cloudflare, local/private operation, your own TLS certificate, or **configure later**. Deferring public connectivity does not make the core installation fail.
+After installing, choose Agent-managed OpenAI Secure MCP Tunnel, public HTTPS with guided Cloudflare, local/private operation, your own TLS certificate, or **configure later**. The optional Tunnel mode preserves the authenticated loopback MCP endpoint and requires no inbound port. Deferring public connectivity does not make the core installation fail.
 
 ## Manage and connect
 
