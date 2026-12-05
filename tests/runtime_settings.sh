@@ -207,4 +207,21 @@ grep -Fq 'persistent_service_slots=3 services' <(runtime_show) || fail 'service 
 grep -Fq 'stdio_session_slots=8 sessions' <(runtime_show) || fail 'session default not restored'
 grep -Fq 'browser_concurrent_slots=2 browsers' <(runtime_show) || fail 'Browser default not restored'
 
+# Exercise the same manager path for the new capture/retention settings
+# and the existing spool setting. Reset removes the override (legacy readers
+# do not know the new keys); it does not silently rewrite existing logs.
+for item in job_capture_mib:12:0 job_retained_sets:300:0 sync_output_spool_mib:96:64; do
+  IFS=: read -r key value default <<<"$item"
+  runtime_apply set "$key" "$value" >/dev/null
+  [ "$(jq -r --arg key "$key" '.runtime[$key]' "$CONFIG_FILE")" = "$value" ] ||
+    fail "$key override was not persisted"
+  grep -Fq "$key=$value " <(runtime_show) || fail "$key override not visible"
+  before="$(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)"
+  if (runtime_apply set "$key" -1 >/dev/null 2>&1); then fail "$key accepted negative value"; fi
+  [ "$(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)" = "$before" ] || fail "$key invalid value changed config"
+  runtime_apply reset "$key" >/dev/null
+  jq -e --arg key "$key" '(.runtime // {}) | has($key) | not' "$CONFIG_FILE" >/dev/null ||
+    fail "$key reset retained explicit override"
+  grep -Fq "$key=$default " <(runtime_show) || fail "$key default not restored"
+done
 echo 'Runtime settings management PASS'

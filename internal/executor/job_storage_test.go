@@ -233,8 +233,20 @@ func TestJobStorageConfiguredRetentionPreservesActiveAndUncertain(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	mockActiveUnits(t, "2")
-	// Make exact-unit probes report 2 as active as well.
+	// Model PID1's glob and exact-unit filtering separately. A fake
+	// inventory that returns unit 2 for the exact probe of unit 3 would
+	// correctly prevent expiry, but would not exercise this retention case.
+	bin := t.TempDir()
+	probes := filepath.Join(bin, "probes")
+	script := "#!/bin/sh\n" +
+		"[ \"$1\" = list-units ] || exit 64\n" +
+		"for arg; do last=$arg; done\n" +
+		"printf '%s\\n' \"$last\" >> " + shellQuote(probes) + "\n" +
+		"case \"$last\" in 'ai-job-*.service'|ai-job-2.service) printf 'ai-job-2.service loaded active running\\n';; esac\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	if err := s.cleanupCompletedJobArtifacts(jobs, claims); err != nil {
 		t.Fatal(err)
 	}
@@ -248,6 +260,10 @@ func TestJobStorageConfiguredRetentionPreservesActiveAndUncertain(t *testing.T) 
 	}
 	if _, _, found, err := findJobClaimForID(claims, "3"); err != nil || found {
 		t.Fatalf("expired claim retained: %t %v", found, err)
+	}
+	got, err := os.ReadFile(probes)
+	if err != nil || string(got) != "ai-job-*.service\nai-job-3.service\n" {
+		t.Fatalf("expected aggregate classification and exact expiry recheck: %q %v", got, err)
 	}
 }
 func TestJobStorageIndependentStructuredRings(t *testing.T) {
