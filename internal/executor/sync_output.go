@@ -180,7 +180,7 @@ func (w *syncOutputCapture) spill() error {
 	}
 	defer w.server.syncSpoolMu.Unlock()
 
-	growthReserve, _, err := jobStorageReserveContext(ctx, jobsDir)
+	growthReserve, _, err := w.server.jobStorageReserveContext(ctx, jobsDir)
 	if err != nil {
 		return fmt.Errorf("inspect output spool storage obligations: %w", err)
 	}

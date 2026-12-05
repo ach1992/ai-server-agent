@@ -262,9 +262,15 @@ func TestPersistentJobIdempotencyAndCommandPrivacy(t *testing.T) {
 	if !first.OK || first.JobID == "" {
 		t.Fatalf("first start failed: %+v", first)
 	}
+	if generation := s.jobStartPublication.Load(); generation != 2 {
+		t.Fatalf("initial launch not bracketed: generation=%d", generation)
+	}
 	second := s.startJobBounded(Request{Command: secretCommand, OperationID: "retry-key-1"})
 	if !second.OK || !second.IdempotentReplay || second.JobID != first.JobID {
 		t.Fatalf("idempotent replay = %+v, first=%+v", second, first)
+	}
+	if generation := s.jobStartPublication.Load(); generation != 2 {
+		t.Fatalf("stable replay spuriously invalidated storage: generation=%d", generation)
 	}
 	conflict := s.startJobBounded(Request{Command: "printf different", OperationID: "retry-key-1"})
 	if conflict.OK || conflict.ErrorCode != "idempotency_conflict" {
@@ -693,6 +699,9 @@ func TestPersistentJobClaimRecoversBeforeLaunch(t *testing.T) {
 	}
 	if recovered.State != "started" {
 		t.Fatalf("recovered claim state = %q, want started", recovered.State)
+	}
+	if generation := server.jobStartPublication.Load(); generation != 2 {
+		t.Fatalf("recovered dispatch not bracketed: generation=%d", generation)
 	}
 	commandBytes, err := os.ReadFile(filepath.Join(jobs, claim.JobID+".cmd"))
 	if err != nil {

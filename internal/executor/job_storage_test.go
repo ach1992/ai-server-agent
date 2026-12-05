@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,7 +20,7 @@ import (
 
 func requireJobStorageReserve(t *testing.T, cfg config.Config) int64 {
 	t.Helper()
-	n, _, err := jobStorageReserveContext(context.Background(), filepath.Join(cfg.StateDir, "jobs"))
+	n, _, err := readJobStorageReserve(context.Background(), filepath.Join(cfg.StateDir, "jobs"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +528,7 @@ func TestJobStorageMalformedInventoryDoesNotEstablishReserve(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(claims, "corrupt.json"), []byte("{"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := jobStorageReserveContext(context.Background(), jobs); err == nil {
+	if _, _, err := s.jobStorageReserveContext(context.Background(), jobs); err == nil {
 		t.Fatal("malformed inventory accepted")
 	}
 	if _, err := s.auditJobStorageReserve(); err == nil {
@@ -538,7 +539,7 @@ func TestJobStorageMalformedInventoryDoesNotEstablishReserve(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	if _, _, err := jobStorageReserveContext(context.Background(), jobs); err == nil {
+	if _, _, err := s.jobStorageReserveContext(context.Background(), jobs); err == nil {
 		t.Fatal("conservative fallback lost inventory error")
 	}
 	if _, err := s.auditJobStorageReserve(); err == nil {
@@ -579,5 +580,221 @@ func TestJobStorageLegacyPreflightUnresolvedDefaultLaunch(t *testing.T) {
 	}
 	if err := ValidateLegacyJobStorage(s.cfg); err != nil {
 		t.Fatalf("resolved launch rejected: %v", err)
+	}
+}
+
+// The native inventory fixture captures membership before signaling the
+// observer's barrier. The successful systemd-run fixture can publish started
+// before that old membership result is returned. There is no timing-based
+// assumption about the relative order of launch, publication and claim read.
+func TestJobStorageLaunchPublicationCannotLoseLazyGrowth(t *testing.T) {
+	for _, tc := range []string{"audit_cached", "audit_restart", "sync_spool"} {
+		t.Run(tc, func(t *testing.T) {
+			s, jobs, claims := verifiedStopFixture(t)
+			s.workerGID = uint32(os.Getegid())
+			settings := config.DefaultRuntimeSettings()
+			settings.SyncOutputSpoolMiB = 8
+			s.cfg.Runtime = &settings
+			c := jobClaim{Version: 1, JobID: "765", Fingerprint: "launch-race", State: "claimed", Workspace: "/tmp", Kind: "task", CaptureBytes: 4 << 20, CaptureStreams: 1, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+			path := filepath.Join(claims, "job-765.json")
+			paths := jobPathsFor(jobs, c.JobID)
+			if tc == "audit_cached" {
+				if n, err := s.auditJobStorageReserve(); err != nil || n != jobStateOverheadBytes {
+					t.Fatalf("initialize cached reserve: %d %v", n, err)
+				}
+			}
+			// Match the production lock/dispatch order. In particular, spool
+			// must not acquire jobsMu for opportunistic retention while launch
+			// is in flight. Ring preparation releases syncSpoolMu.
+			s.jobsMu.Lock()
+			locked := true
+			defer func() {
+				if locked {
+					s.jobsMu.Unlock()
+				}
+			}()
+			if err := createJobClaim(path, c); err != nil {
+				t.Fatal(err)
+			}
+			s.jobRingAllocateTestHook = func(int, int64) error { return unix.EOPNOTSUPP }
+			if err := s.prepareJobFilesWithCapture(paths, Request{Command: "true"}, c.CaptureBytes, path); err != nil {
+				t.Fatal(err)
+			}
+			c.State = "launching"
+			if err := updateJobClaim(path, c); err != nil {
+				t.Fatal(err)
+			}
+			growth := jobRingGrowth(paths.log, c.CaptureBytes)
+			if growth <= 0 {
+				t.Fatal("fixture did not establish lazy growth")
+			}
+			if tc == "audit_cached" && s.jobReserveClaims[path] != c.JobID {
+				t.Fatal("lazy obligation not registered")
+			}
+			bin := t.TempDir()
+			active := filepath.Join(bin, "active")
+			pause := filepath.Join(bin, "pause")
+			entered := filepath.Join(bin, "snapshot")
+			release := filepath.Join(bin, "release")
+			probes := filepath.Join(bin, "probes")
+			for _, f := range []string{active, pause} {
+				if err := os.WriteFile(f, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q := shellQuote
+			script := "#!/bin/sh\nset -eu\ncase \"$1\" in\n" +
+				" list-units)\n" +
+				"   snapshot=$(cat " + q(active) + ")\n" +
+				"   printf 'probe\\n' >> " + q(probes) + "\n" +
+				"   if [ -e " + q(pause) + " ]; then\n" +
+				"     rm " + q(pause) + "\n" +
+				"     printf '%s' \"$snapshot\" > " + q(entered) + "\n" +
+				"     while [ ! -e " + q(release) + " ]; do sleep 0.01; done\n" +
+				"   fi\n" +
+				"   printf '%s\\n' \"$snapshot\" ;;\n" +
+				" show) printf 'not-found\\n' ;;\n *) exit 88 ;;\nesac\n"
+			if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			launch := "#!/bin/sh\nprintf '%s\\n' 'ai-job-765.service loaded active running' > " + q(active) + "\n"
+			if err := os.WriteFile(filepath.Join(bin, "systemd-run"), []byte(launch), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			// If a failing assertion interrupts the fixture, release the
+			// subprocess and let its bounded native deadline do the rest.
+			defer os.WriteFile(release, nil, 0600)
+			type result struct {
+				reserve int64
+				err     error
+			}
+			done := make(chan result, 1)
+			var capture *syncOutputCapture
+			if tc == "sync_spool" {
+				capture = newSyncOutputCapture(s)
+				// Enough capacity for the spool alone, not for both obligations.
+				free := jobStateOverheadBytes + capture.max + growth/2
+				s.syncSpoolReserveCheckTestHook = func(dir string, required int64) (bool, int64, error) {
+					if dir != jobs {
+						return false, 0, fmt.Errorf("wrong storage filesystem: %s", dir)
+					}
+					return required <= free, free, nil
+				}
+				go func() { done <- result{err: capture.spill()} }()
+			} else {
+				go func() { n, err := s.auditJobStorageReserve(); done <- result{reserve: n, err: err} }()
+			}
+			waitForJobLivenessMarker(t, entered)
+			b, err := os.ReadFile(entered)
+			if err != nil || len(b) != 0 {
+				t.Fatalf("old PID1 snapshot not empty: %q %v", b, err)
+			}
+			// Successful launch and the real started-publication path both
+			// finish while the storage observation still holds its old snapshot.
+			if got := s.launchPreparedJob(Request{Workspace: c.Workspace}, paths, c.JobID); !got.OK {
+				t.Fatalf("fixture launch: %+v", got)
+			}
+			if err := s.publishStartedJobClaim(path, c); err != nil {
+				t.Fatal(err)
+			}
+			if claim, found, err := readJobClaim(path); err != nil || !found || claim.State != "started" {
+				t.Fatalf("started not published: %+v %t %v", claim, found, err)
+			}
+			if err := os.WriteFile(release, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			var got result
+			select {
+			case got = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("storage observation failed to finish")
+			}
+			s.jobsMu.Unlock()
+			locked = false
+			if capture != nil {
+				if got.err == nil {
+					_ = capture.abortSyncSpool(errors.New("fixture cleanup"))
+					t.Fatalf("stale inventory over-admitted spool; outstanding growth=%d", growth)
+				}
+				if !strings.Contains(got.err.Error(), "output spool disk capacity is insufficient") || !strings.Contains(got.err.Error(), fmt.Sprint(jobStateOverheadBytes+capture.max+growth)) || capture.jobID != "" || len(syncSpoolMarkerIDs(t, jobs)) != 0 {
+					t.Fatalf("wrong refusal or partial spool: %v id=%q", got.err, capture.jobID)
+				}
+			} else {
+				if got.err != nil || got.reserve != jobStateOverheadBytes+growth || s.jobReserveClaims[path] != c.JobID {
+					t.Fatalf("stale PID1 inventory lost lazy obligation: reserve=%d want=%d locator=%q err=%v", got.reserve, jobStateOverheadBytes+growth, s.jobReserveClaims[path], got.err)
+				}
+				// A second audit must still account for the same active ring.
+				if n, err := s.auditJobStorageReserve(); err != nil || n != got.reserve {
+					t.Fatalf("cached obligation lost: %d %v", n, err)
+				}
+			}
+			// Both storage surfaces observe genuine completion and release
+			// the remaining growth; retain the transcript and protected claim.
+			if err := os.WriteFile(paths.status, []byte("0\n"), 0640); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(active, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := s.auditJobStorageReserve(); err != nil || n != jobStateOverheadBytes || len(s.jobReserveClaims) != 0 {
+				t.Fatalf("terminal obligation not discharged: %d %v", n, err)
+			}
+			if capture != nil {
+				next := newSyncOutputCapture(s)
+				if err := next.spill(); err != nil {
+					t.Fatalf("spool still refused after completion: %v", err)
+				}
+				// Verify it actually allocated; retire only the fixture's
+				// disposable spool rather than changing retention policy.
+				if next.file == nil {
+					t.Fatal("spool not physically allocated")
+				}
+				_ = next.abortSyncSpool(errors.New("fixture cleanup"))
+			}
+			calls, err := os.ReadFile(probes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantProbes := 4 // one invalidated + one fresh + active + completed
+			if capture != nil {
+				wantProbes = 5 // invalidated/fresh, terminal audit, retention and next admission
+			}
+			if count := strings.Count(string(calls), "probe"); count != wantProbes {
+				t.Fatalf("unexpected PID1 observation work: got %d want %d", count, wantProbes)
+			}
+			t.Logf("LAZY_LAUNCH_OBSERVATION_PASS surface=%s growth=%d stale_snapshot=empty publication=started terminal_released=true pid1_probes=%d", tc, growth, wantProbes)
+		})
+	}
+}
+
+// Cancellation during a started publication or a superseded observation
+// must not return an apparently usable reservation.
+func TestJobStoragePublicationObservationCancellation(t *testing.T) {
+	s := &Server{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	s.jobStartPublication.Add(1) // a publisher is between its two markers
+	defer cancel()
+	calls := 0
+	if err := s.observeStableJobStorage(ctx, func() error { calls++; return nil }); !errors.Is(err, context.DeadlineExceeded) || calls != 0 {
+		t.Fatalf("publication wait ignored deadline: calls=%d err=%v", calls, err)
+	}
+	// No claim write succeeded in this isolated failure fixture. A failed
+	// real publication must still close the bracket and not strand readers.
+	s.jobStartPublication.Add(1)
+	before := s.jobStartPublication.Load()
+	if err := s.publishStartedJobClaim(filepath.Join(t.TempDir(), "absent", "claim.json"), jobClaim{}); err == nil || s.jobStartPublication.Load() != before+2 {
+		t.Fatalf("failed claim publication stranded observation: %v", err)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	err := s.observeStableJobStorage(ctx, func() error {
+		calls++
+		s.jobStartPublication.Add(2) // a publication completed during this observation
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || calls != 1 {
+		t.Fatalf("canceled stale observation reused: calls=%d err=%v", calls, err)
 	}
 }

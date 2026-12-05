@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -55,6 +56,7 @@ type Server struct {
 	managedWatchActive                int
 	managedWatchObserveTestHook       func(context.Context, string) bool // test-only bounded observer scheduler fixture
 	jobsMu                            sync.Mutex
+	jobStartPublication               atomic.Uint64                            // even: stable; odd: publishing started under jobsMu
 	jobReserveMu                      sync.Mutex                               // serializes lazy-growth observation and publication
 	jobReserveClaims                  map[string]string                        // nil until initial observation; only outstanding growth locators thereafter
 	jobRingAllocateTestHook           func(int, int64) error                   // deterministic unsupported-fallocate fixture

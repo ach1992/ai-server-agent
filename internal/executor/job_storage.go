@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/config"
 	"golang.org/x/sys/unix"
@@ -170,6 +171,49 @@ func observeJobStorage(ctx context.Context, jobsDir, excludeID string) (jobStora
 	return o, nil
 }
 
+// Every production started transition is serialized by jobsMu, including
+// replay and stale-launch reconciliation. Bracket the protected publication,
+// not systemd-run or the running job, so concurrent reserve observations
+// cannot combine pre-publication PID1 membership with a later started claim.
+func (s *Server) publishStartedJobClaim(path string, claim jobClaim) error {
+	s.jobStartPublication.Add(1)
+	defer s.jobStartPublication.Add(1)
+	claim.State = "started"
+	return updateJobClaim(path, claim)
+}
+
+// Readers need not hold a lock across native inventory or history I/O.
+// Only a real overlapping started publication requires re-observation.
+// Do not commit derived cache changes from an invalidated observation.
+// While a publication is in progress, wait with the caller's cancellation
+// rather than spinning; an even stable generation covers the entire read.
+func (s *Server) observeStableJobStorage(ctx context.Context, observe func() error) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		generation := s.jobStartPublication.Load()
+		if generation&1 != 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Millisecond):
+			}
+			continue
+		}
+		err := observe()
+		if canceled := ctx.Err(); canceled != nil {
+			return canceled
+		}
+		if s.jobStartPublication.Load() == generation {
+			return err
+		}
+		// A claim may have transitioned from launching to started after
+		// PID1 was observed. Discard that mixed view, including errors,
+		// and obtain a new native snapshot. No effect is re-dispatched.
+	}
+}
+
 func jobMayGrow(c jobClaim, live bool) bool {
 	return live || (!c.VerifiedStopped && (c.State == "launching" || c.State == "claimed" && c.CaptureBytes != 0))
 }
@@ -227,10 +271,10 @@ func conservativeJobGrowthReserve(ctx context.Context, jobsDir, excludeID string
 	return jobStorageAdd(legacyUnknownJobReserve(), growth), errors.Join(firstErr, err)
 }
 
-// jobStorageReserveContext is shared by audit and synchronous spool admission.
+// readJobStorageReserve is the raw observation for a serialized or generation-validated read.
 // An unavailable PID1 inventory can use a complete conservative claim scan;
 // a malformed/unclassified protected inventory cannot establish its reserve.
-func jobStorageReserveContext(ctx context.Context, jobsDir string) (reserve int64, reliable bool, err error) {
+func readJobStorageReserve(ctx context.Context, jobsDir string) (reserve int64, reliable bool, err error) {
 	observed, err := observeJobStorage(ctx, jobsDir, "")
 	if err == nil {
 		return observed.growthReserve(), true, nil
@@ -245,6 +289,21 @@ func jobStorageReserveContext(ctx context.Context, jobsDir string) (reserve int6
 	return reserve, false, nil
 }
 
+// Synchronous admission holds syncSpoolMu, not jobsMu: new rings cannot
+// be prepared during this read, but a previously prepared job may publish
+// started. Use the same publication-aware observation as audit.
+func (s *Server) jobStorageReserveContext(ctx context.Context, jobsDir string) (reserve int64, reliable bool, err error) {
+	err = s.observeStableJobStorage(ctx, func() error {
+		var readErr error
+		reserve, reliable, readErr = readJobStorageReserve(ctx, jobsDir)
+		return readErr
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	return reserve, reliable, nil
+}
+
 // The initial observation recovers legacy or interrupted lazy rings. Later
 // ordinary audit events inspect only outstanding growth locators, never the
 // retained history. New lazy obligations are published before dispatch under
@@ -255,65 +314,107 @@ func (s *Server) auditJobStorageReserve() (int64, error) {
 	ctx := context.Background()
 	jobsDir := filepath.Join(s.cfg.StateDir, "jobs")
 	if s.jobReserveClaims == nil {
-		observed, err := observeJobStorage(ctx, jobsDir, "")
-		if err != nil {
+		var observed jobStorageObservation
+		var reserve int64
+		var reliable bool
+		err := s.observeStableJobStorage(ctx, func() error {
+			var err error
+			observed, err = observeJobStorage(ctx, jobsDir, "")
+			reliable = err == nil
+			if reliable {
+				reserve = observed.growthReserve()
+				return nil
+			}
 			if observed.inventoryKnown {
-				return 0, err
+				return err
 			}
-			reserve, fallbackErr := conservativeJobGrowthReserve(ctx, jobsDir, "")
+			var fallbackErr error
+			reserve, fallbackErr = conservativeJobGrowthReserve(ctx, jobsDir, "")
 			if fallbackErr != nil {
-				return 0, errors.Join(err, fallbackErr)
+				return errors.Join(err, fallbackErr)
 			}
-			// Do not initialize from an incomplete live inventory.
-			return reserve, nil
+			return nil
+		})
+		if err != nil {
+			return 0, err
 		}
-		s.jobReserveClaims = observed.growthClaims
-		return observed.growthReserve(), nil
+		// Do not initialize from incomplete or invalidated live inventory.
+		if reliable {
+			s.jobReserveClaims = observed.growthClaims
+		}
+		return reserve, nil
 	}
 	if len(s.jobReserveClaims) == 0 {
 		return jobStateOverheadBytes, nil
 	}
+	var reserve int64
+	var discharged []string
+	err := s.observeStableJobStorage(ctx, func() error {
+		var err error
+		reserve, discharged, err = s.observeTrackedJobStorage(ctx, jobsDir)
+		return err
+	})
+	if err != nil {
+		return 0, err
+	}
+	// Commit removals only after the complete observation was confirmed
+	// stable. A mixed snapshot must never erase an active lazy locator.
+	for _, path := range discharged {
+		delete(s.jobReserveClaims, path)
+	}
+	return reserve, nil
+}
+
+// Called with jobReserveMu held. No mutation of the protected locator map
+// until the caller establishes that PID1 and the claim observations agree
+// across the started-publication boundary.
+func (s *Server) observeTrackedJobStorage(ctx context.Context, jobsDir string) (int64, []string, error) {
 	ids, err := activeAgentUnitIDsContext(ctx)
 	if err != nil {
 		// The existing conservative fallback is safe only on a complete scan.
-		return conservativeJobGrowthReserve(ctx, jobsDir, "")
+		reserve, err := conservativeJobGrowthReserve(ctx, jobsDir, "")
+		return reserve, nil, err
 	}
 	active := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		active[id] = true
 	}
 	reserve := jobStateOverheadBytes
+	var discharged []string
 	for path, id := range s.jobReserveClaims {
+		if err := ctx.Err(); err != nil {
+			return 0, nil, err
+		}
 		c, found, err := readJobClaim(path)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		if !found {
 			// Only root-controlled retention removes a protected claim.
 			// Missing live identity, however, cannot establish a reservation.
 			if active[id] {
-				return 0, fmt.Errorf("active lazy job %s lost its protected claim", id)
+				return 0, nil, fmt.Errorf("active lazy job %s lost its protected claim", id)
 			}
-			delete(s.jobReserveClaims, path)
+			discharged = append(discharged, path)
 			continue
 		}
 		if c.JobID != id {
-			return 0, fmt.Errorf("lazy job %s protected identity changed", id)
+			return 0, nil, fmt.Errorf("lazy job %s protected identity changed", id)
 		}
 		if !jobMayGrow(c, active[id]) {
-			delete(s.jobReserveClaims, path)
+			discharged = append(discharged, path)
 			continue
 		}
 		growth, err := jobClaimGrowth(jobsDir, c)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		if growth == 0 {
-			delete(s.jobReserveClaims, path)
+			discharged = append(discharged, path)
 		}
 		reserve = jobStorageAdd(reserve, growth)
 	}
-	return reserve, nil
+	return reserve, discharged, nil
 }
 
 // Called after files and the protected claimed record exist, before dispatch.

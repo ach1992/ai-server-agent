@@ -309,9 +309,8 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 
 	resp = s.launchPreparedJob(req, paths, id)
 	if resp.OK {
-		claim.State = "started"
 		if claimPath != "" {
-			if err := updateJobClaim(claimPath, claim); err != nil {
+			if err := s.publishStartedJobClaim(claimPath, claim); err != nil {
 				return Response{
 					Error:      "job started but idempotency state could not be finalized: " + err.Error(),
 					ReasonCode: "unknown_completion",
@@ -400,8 +399,7 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 		return jobStateError("job_state_unavailable", err)
 	}
 	if evidence {
-		claim.State = "started"
-		if err := updateJobClaim(claimPath, claim); err != nil {
+		if err := s.publishStartedJobClaim(claimPath, claim); err != nil {
 			resp := jobClaimFinalizeError(claim.JobID, err)
 			resp.IdempotentReplay = true
 			return resp
@@ -467,8 +465,7 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 	resp := s.launchPreparedJob(req, paths, claim.JobID)
 	resp.IdempotentReplay = true
 	if resp.OK {
-		claim.State = "started"
-		if err := updateJobClaim(claimPath, claim); err != nil {
+		if err := s.publishStartedJobClaim(claimPath, claim); err != nil {
 			finalize := jobClaimFinalizeError(claim.JobID, err)
 			finalize.IdempotentReplay = true
 			return finalize
