@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 )
 
 // RuntimeSettings are user-operational budgets, not absolute content-size or
@@ -23,6 +24,8 @@ type RuntimeSettings struct {
 	WorkerCommandSlots           int `json:"worker_command_slots"`
 	WorkerAdmissionWaitSeconds   int `json:"worker_admission_wait_seconds"`
 	PersistentTaskSlots          int `json:"persistent_task_slots"`
+	JobCaptureMiB                int `json:"job_capture_mib,omitempty"`
+	JobRetainedSets              int `json:"job_retained_sets,omitempty"`
 	PersistentServiceSlots       int `json:"persistent_service_slots"`
 	StdioSessionSlots            int `json:"stdio_session_slots"`
 	BrowserConcurrentSlots       int `json:"browser_concurrent_slots"`
@@ -35,6 +38,30 @@ type RuntimeSettingSpec struct {
 	Maximum     int    `json:"maximum"`
 	Unit        string `json:"unit"`
 	Description string `json:"description"`
+}
+
+const (
+	DefaultJobCaptureMiB   = 8
+	DefaultJobRetainedSets = 32
+	// Two independent rings plus fixed metadata must fit signed file offsets
+	// and disk accounting. This is a representation bound, not a disk quota.
+	MaxJobCaptureMiB = int((math.MaxInt64 - (128 << 20)) / (2 << 20))
+	// The supported hosts are 64-bit; keep counts exactly representable by
+	// the existing JSON/jq management path, including an extra page item.
+	MaxJobRetainedSets = int((1 << 53) - 2)
+)
+
+func (r RuntimeSettings) EffectiveJobCaptureMiB() int {
+	if r.JobCaptureMiB == 0 {
+		return DefaultJobCaptureMiB
+	}
+	return r.JobCaptureMiB
+}
+func (r RuntimeSettings) EffectiveJobRetainedSets() int {
+	if r.JobRetainedSets == 0 {
+		return DefaultJobRetainedSets
+	}
+	return r.JobRetainedSets
 }
 
 var runtimeSettingSpecs = []RuntimeSettingSpec{
@@ -50,6 +77,8 @@ var runtimeSettingSpecs = []RuntimeSettingSpec{
 	{Key: "worker_command_slots", Default: 0, Minimum: 0, Maximum: 64, Unit: "slots", Description: "Parallel unprivileged run_command capacity; 0=automatic min(effective CPUs,64), 1..64=operator override; root stays at one slot"},
 	{Key: "worker_admission_wait_seconds", Default: 2, Minimum: 0, Maximum: 60, Unit: "seconds", Description: "Bounded wait for ordinary worker capacity; 0=immediate busy. Pending requests are bounded by worker slots; root and protected operations remain fail-fast"},
 	{Key: "persistent_task_slots", Default: 6, Minimum: 1, Maximum: 64, Unit: "tasks", Description: "Simultaneous persistent task jobs; independent from service and worker command slots"},
+	{Key: "job_capture_mib", Default: 0, Minimum: 0, Maximum: MaxJobCaptureMiB, Unit: "MiB", Description: "Per-stream persistent job ring capacity at admission; 0=8 MiB. Structured jobs reserve two rings. Existing jobs and retained logs keep their recorded capacity"},
+	{Key: "job_retained_sets", Default: 0, Minimum: 0, Maximum: MaxJobRetainedSets, Unit: "sets", Description: "Newest terminal job/artifact sets and separate failed-claim history; 0=32. Lowering this value explicitly changes future cleanup; active and unresolved launch records are not expired by this count"},
 	{Key: "persistent_service_slots", Default: 3, Minimum: 1, Maximum: 64, Unit: "services", Description: "Simultaneous persistent service jobs; independent from task and worker command slots"},
 	{Key: "stdio_session_slots", Default: 8, Minimum: 1, Maximum: 64, Unit: "sessions", Description: "Shared private LSP/DAP/terminal/browser process-session admission; Browser has its own concurrency budget"},
 	{Key: "browser_concurrent_slots", Default: 2, Minimum: 1, Maximum: 64, Unit: "browsers", Description: "Simultaneous managed Browser sessions and runs; shared profile exclusive, isolated profiles independent, and setup globally exclusive"},
@@ -95,6 +124,8 @@ func (r RuntimeSettings) Validate() error {
 		"worker_command_slots":             r.WorkerCommandSlots,
 		"worker_admission_wait_seconds":    r.WorkerAdmissionWaitSeconds,
 		"persistent_task_slots":            r.PersistentTaskSlots,
+		"job_capture_mib":                  r.JobCaptureMiB,
+		"job_retained_sets":                r.JobRetainedSets,
 		"persistent_service_slots":         r.PersistentServiceSlots,
 		"stdio_session_slots":              r.StdioSessionSlots,
 		"browser_concurrent_slots":         r.BrowserConcurrentSlots,

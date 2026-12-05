@@ -584,14 +584,43 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 	if reply.PayloadBytes > 0 {
 		setProgramJSONResult(&r)
 	}
-	if err := capture.Finish(&r, s.cfg.EffectiveRuntime().TextFallbackBytes); err != nil {
+	// A downstream response is data, not a process exit. Keep the
+	// existing spool identity, but publish it as a non-process artifact.
+	// The preview was already captured while reading the helper pipe.
+	capture.artifact = reply.PayloadBytes > 0
+	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	if err := capture.Finish(&r, budget); err != nil {
+		r.Delivery = &ResponseDelivery{
+			OriginalOK: r.OK, OriginalStatus: r.Status, OriginalErrorCode: r.ErrorCode,
+			OriginalErrorClass: r.ErrorClass, OriginalReasonCode: r.ReasonCode,
+		}
 		r.OK = false
 		r.Status = "output_incomplete"
 		r.ErrorCode = "output_capture_unavailable"
+		r.ReasonCode = r.ErrorCode
 		r.ErrorClass = "data"
 		r.Error = err.Error()
+		r.OutputRecoveryError = err.Error()
+		r.OperatorHint = "The downstream exchange has already returned. Inspect its original outcome and retained preview; do not repeat an uncertain effect."
 		r.JSONOutput = nil
 		r.JSONStatus = "incomplete"
+	} else if r.JobID != "" {
+		// The exact complete JSON is already durable. A large duplicated
+		// head/tail preview + typed result can exceed an upstream client
+		// envelope even when the Executor frame accepts it. Project only
+		// after successful retention; small results remain inline.
+		wire, marshalErr := json.Marshal(r)
+		if marshalErr != nil || len(wire) > budget {
+			r.Output = ""
+			r.JSONOutput = nil
+			r.JSONStatus = "incomplete"
+			r.Truncated = true
+			r.BytesReturned = 0
+			r.OmittedBytes = r.BytesSeen
+			r.HeadBytes = 0
+			r.TailBytes = 0
+			r.OperatorHint = "Complete downstream JSON retained as a non-process artifact. Use job_output with job_id, offset=0 and a bounded limit; continue using next_offset. Do not repeat the downstream call to recover its result."
+		}
 	}
 	return r
 }

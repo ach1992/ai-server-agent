@@ -163,3 +163,38 @@ assert_update_refuse "$baseline/old-source/install.sh"
 MODE=direct-only; write_fixture "$MODE"
 assert_update_refuse "$TMP/too-old-agent"
 echo 'Updater downloaded-installer compatibility gate PASS (new, historical named and unsupported legacy target)'
+
+# Exercise the actual retained-storage guard through both management paths.
+# No real Agent state, services, credentials or executables are changed.
+awk '/^verify_existing_job_storage_compatibility\(\)\{/ {grab=1} grab {print} grab && /^}$/ {exit}' install.sh > "$TMP/job-install-preflight.sh"
+awk '/^verify_downloaded_installer_job_storage_compatibility\(\)\{/ {grab=1} grab {print} grab && /^}$/ {exit}' update.sh > "$TMP/job-update-preflight.sh"
+source "$TMP/job-install-preflight.sh"
+source "$TMP/job-update-preflight.sh"
+INSTALL_BIN="$TMP/new-agent"
+mkdir -p "$TMP/job-state/jobs/claims"
+chmod 0700 "$TMP/job-state/jobs/claims"
+jq --arg state "$TMP/job-state" '.state_dir=$state' "$CONFIG_FILE" > "$TMP/storage-config.json"
+CONFIG_FILE="$TMP/storage-config.json"
+(verify_existing_job_storage_compatibility "$baseline/old-agent") >/dev/null
+verify_downloaded_installer_job_storage_compatibility "$baseline/old-source/install.sh" "$CONFIG_FILE" "$INSTALL_BIN" >/dev/null
+# A recorded nondefault ring survives a config reset. The preflight must
+# reject the old target while allowing a compatible binary.
+python3 - "$TMP/job-state/jobs/123.log" <<'PYJOB'
+import struct,sys
+with open(sys.argv[1],"wb") as f:
+    f.write(struct.pack("<8sQQQ",b"AISAJL01",12*1024*1024,0,4))
+    f.write(b"test")
+PYJOB
+before_ring="$(sha256sum "$TMP/job-state/jobs/123.log")"
+(verify_existing_job_storage_compatibility "$TMP/new-agent") >/dev/null
+if (verify_existing_job_storage_compatibility "$baseline/old-agent") >"$TMP/job-install-reject.out" 2>&1; then
+  echo 'Incompatible Job storage accepted by installer' >&2; exit 1
+fi
+grep -Fq 'PREFLIGHT_REFUSED:' "$TMP/job-install-reject.out"
+if verify_downloaded_installer_job_storage_compatibility "$baseline/old-source/install.sh" "$CONFIG_FILE" "$INSTALL_BIN" >"$TMP/job-update-reject.out" 2>&1; then
+  echo 'Incompatible Job storage accepted by updater' >&2; exit 1
+fi
+grep -Fq 'UPDATE_REFUSED:' "$TMP/job-update-reject.out"
+verify_downloaded_installer_job_storage_compatibility install.sh "$CONFIG_FILE" "$INSTALL_BIN"
+[ "$(sha256sum "$TMP/job-state/jobs/123.log")" = "$before_ring" ]
+echo 'Persisted Job storage installer/updater compatibility gate PASS'

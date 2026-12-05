@@ -177,7 +177,7 @@ func (w *syncOutputCapture) spill() error {
 	}
 	defer w.server.syncSpoolMu.Unlock()
 
-	reserve := jobAuditSafetyReserveAtStartupContext(ctx, w.server.cfg) + w.max
+	reserve := jobStorageAdd(jobAuditSafetyReserveAtStartupContext(ctx, w.server.cfg), w.max)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

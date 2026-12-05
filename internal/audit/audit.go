@@ -103,6 +103,17 @@ func NewWithKeyAndReserve(path, keyPath string, safetyReserve int64) *Logger {
 	return logger
 }
 
+// EnsureSafetyReserve raises the existing audit floor before dispatching a
+// job whose filesystem cannot preallocate its merged stream. The normal
+// physically reserved path needs no adjustment. Restart recomputes exposure.
+func (l *Logger) EnsureSafetyReserve(n int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if n > l.safetyReserve {
+		l.safetyReserve = n
+	}
+}
+
 func (l *Logger) Write(e Entry) error {
 	if l.beforeLockHook != nil {
 		l.beforeLockHook(e)

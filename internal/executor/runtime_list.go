@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -15,7 +14,7 @@ import (
 )
 
 const (
-	maxRuntimeListEntries         = maxPersistentJobClaims + maxFailedJobClaims + maxConfigurableStdioSessions
+	defaultRuntimePageSize        = maxPersistentJobClaims + maxFailedJobClaims + maxConfigurableStdioSessions
 	runtimeListObservationTimeout = 5 * time.Second
 )
 
@@ -88,10 +87,25 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 			return fileError("invalid_workspace", "validation", err)
 		}
 	}
+	prefix := runtimePagePrefix(req, workspace)
+	after, err := runtimePageAfter(prefix, req.RuntimeAfter)
+	if err != nil || req.Limit < 0 {
+		return fileError("invalid_runtime_page", "validation", errors.New("invalid runtime page cursor or limit"))
+	}
+	limit := req.Limit
+	if limit == 0 {
+		limit = defaultRuntimePageSize
+	}
+	// A page may be smaller than requested to fit the existing response
+	// budget; no total inventory count is capped by this page size.
+	budget := max(1, s.cfg.EffectiveRuntime().TextFallbackBytes-2048)
+	limit = min(limit, max(defaultRuntimePageSize, budget/64))
+	page := runtimePage{after: after, limit: limit}
 	now := time.Now().UTC()
 	response := Response{
 		OK:              true,
 		Status:          "observed",
+		RuntimeAfter:    req.RuntimeAfter,
 		GeneratedAt:     now,
 		RuntimeEntries:  []RuntimeEntry{},
 		RuntimeCapacity: &RuntimeCapacity{TaskLimit: s.persistentTaskCapacity(), ServiceLimit: s.persistentServiceCapacity(), SessionLimit: s.stdioSessionCapacity()},
@@ -131,48 +145,67 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 		}
 	}
 	dir := filepath.Join(jobsDir, "claims")
-	claims := map[string]jobClaim{}
-	if err := trustedDir(dir); err != nil {
-		if !os.IsNotExist(err) {
-			return jobStateError("runtime_unavailable", err)
-		}
-	} else {
-		files, overflow, readErr := readDirBounded(dir, maxPersistentJobClaims+maxFailedJobClaims)
-		if readErr != nil {
-			return jobStateError("runtime_unavailable", readErr)
-		}
-		if overflow {
+	seen := map[string]bool{}
+	activeClaims := map[string]jobClaim{}
+	readErr := scanJobClaims(ctx, dir, func(_ string, claim jobClaim, claimErr error) error {
+		if claimErr != nil {
 			response.Truncated = true
-		} else {
-			for _, entry := range files {
-				if ctx.Err() != nil {
-					response.Truncated = true
-					break
+			return nil
+		}
+		id := claim.JobID
+		if seen[id] {
+			response.Truncated = true
+			return nil
+		}
+		seen[id] = true
+		if active[id] {
+			activeClaims[id] = claim
+		}
+		if req.Kind == "terminal" || claim.PrincipalID != req.PrincipalID || claim.PrincipalClass != req.PrincipalClass {
+			return nil
+		}
+		if claim.Workspace == "" || (claim.Kind != "task" && claim.Kind != "service") {
+			response.Truncated = true
+			return nil
+		}
+		if workspace != "" && workspace != claim.Workspace {
+			return nil
+		}
+		if req.Kind != "" && req.Kind != claim.Kind {
+			return nil
+		}
+		status := "unknown"
+		switch {
+		case active[id]:
+			status = "active"
+		case err != nil:
+		case claim.State == "failed":
+			status = "failed"
+		case claim.State == "claimed":
+			status = "pending"
+		default:
+			value, _, readErr := s.readJobStatusValue(filepath.Join(jobsDir, id+".status"))
+			if readErr == nil && value != "" {
+				if _, parseErr := strconv.Atoi(value); parseErr == nil {
+					status = "completed"
 				}
-				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-					response.Truncated = true
-					continue
-				}
-				claim, found, readErr := readJobClaim(filepath.Join(dir, entry.Name()))
-				if readErr != nil || !found {
-					response.Truncated = true
-					continue
-				}
-				if _, err := safeID(claim.JobID); err != nil {
-					response.Truncated = true
-					continue
-				}
-				if _, exists := claims[claim.JobID]; exists {
-					response.Truncated = true
-					continue
-				}
-				claims[claim.JobID] = claim
 			}
+			if status == "unknown" && claim.VerifiedStopped {
+				status = "stopped"
+			}
+		}
+		page.offer(RuntimeEntry{Kind: claim.Kind, ID: id, Workspace: claim.Workspace, Status: status, CreatedAt: claim.CreatedAt, Label: claim.Label, Root: claim.Root})
+		return nil
+	})
+	if readErr != nil && !os.IsNotExist(readErr) {
+		response.Truncated = true
+		if ctx.Err() == nil {
+			return jobStateError("runtime_unavailable", readErr)
 		}
 	}
 	capacity.StateReliable = err == nil && !response.Truncated
 	for _, id := range ids {
-		claim, found := claims[id]
+		claim, found := activeClaims[id]
 		if !found || (claim.Kind != "task" && claim.Kind != "service") || claim.Workspace == "" {
 			capacity.UnclassifiedActive++
 			capacity.StateReliable = false
@@ -184,52 +217,7 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 			capacity.ServicesActive++
 		}
 	}
-	if req.Kind == "" || req.Kind == "task" || req.Kind == "service" {
-		for id, claim := range claims {
-			if ctx.Err() != nil {
-				response.Truncated = true
-				break
-			}
-			if claim.PrincipalID != req.PrincipalID || claim.PrincipalClass != req.PrincipalClass {
-				continue
-			}
-			if claim.Workspace == "" || (claim.Kind != "task" && claim.Kind != "service") {
-				response.Truncated = true
-				continue
-			}
-			if workspace != "" && workspace != claim.Workspace {
-				continue
-			}
-			if req.Kind != "" && req.Kind != claim.Kind {
-				continue
-			}
-			status := "unknown"
-			switch {
-			case active[id]:
-				status = "active"
-			case err != nil:
-				status = "unknown"
-			case claim.State == "failed":
-				status = "failed"
-			case claim.State == "claimed":
-				status = "pending"
-			default:
-				value, _, readErr := s.readJobStatusValue(filepath.Join(jobsDir, id+".status"))
-				if readErr == nil && value != "" {
-					if _, parseErr := strconv.Atoi(value); parseErr == nil {
-						status = "completed"
-					}
-				}
-				if status == "unknown" && claim.VerifiedStopped {
-					status = "stopped"
-				}
-			}
-			response.RuntimeEntries = append(response.RuntimeEntries, RuntimeEntry{
-				Kind: claim.Kind, ID: id, Workspace: claim.Workspace, Status: status,
-				CreatedAt: claim.CreatedAt, Label: claim.Label, Root: claim.Root,
-			})
-		}
-	}
+
 	if req.Kind == "" || req.Kind == "terminal" {
 		recordsDir := filepath.Join(s.cfg.StateDir, "terminal-sessions")
 		if err := trustedDir(recordsDir); err == nil {
@@ -298,7 +286,7 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 					if rec.Version == 1 {
 						createdAt = rec.ExpiresAt.Add(-maxStdioSessionAge)
 					}
-					response.RuntimeEntries = append(response.RuntimeEntries, RuntimeEntry{
+					page.offer(RuntimeEntry{
 						Kind: "terminal", ID: rec.ID, Workspace: rec.Workspace, Status: status,
 						CreatedAt: createdAt.UTC().Format(time.RFC3339Nano),
 						ExpiresAt: rec.ExpiresAt.UTC().Format(time.RFC3339),
@@ -309,23 +297,14 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 			response.Truncated = true
 		}
 	}
-	sort.Slice(response.RuntimeEntries, func(i, j int) bool {
-		a, b := response.RuntimeEntries[i], response.RuntimeEntries[j]
-		if runtimeRank(a.Status) != runtimeRank(b.Status) {
-			return runtimeRank(a.Status) < runtimeRank(b.Status)
-		}
-		if a.CreatedAt != b.CreatedAt {
-			return a.CreatedAt > b.CreatedAt
-		}
-		if a.Kind != b.Kind {
-			return a.Kind < b.Kind
-		}
-		return a.ID > b.ID
-	})
-	if len(response.RuntimeEntries) > maxRuntimeListEntries {
-		response.RuntimeEntries = response.RuntimeEntries[:maxRuntimeListEntries]
+	if ctx.Err() != nil {
 		response.Truncated = true
+		capacity.StateReliable = false
 	}
+	if response.Truncated {
+		response.OperatorHint = "Runtime observation is incomplete; retry the same page or narrow workspace/kind after reconciling unavailable records. Do not advance over unobserved entries."
+	}
+	page.finish(&response, prefix, budget)
 	return response
 }
 

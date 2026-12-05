@@ -831,7 +831,7 @@ func TestFailedJobClaimCleanupRemovesPreparedArtifacts(t *testing.T) {
 	}
 }
 
-func TestPersistentJobIdempotencyStateIsBounded(t *testing.T) {
+func TestPersistentJobRecoveryHistoryDoesNotBlockAdmission(t *testing.T) {
 	state := t.TempDir()
 	provisionSharedWorkerHome(t, state)
 	jobs := filepath.Join(state, "jobs")
@@ -864,10 +864,22 @@ func TestPersistentJobIdempotencyStateIsBounded(t *testing.T) {
 		workerUID: uint32(os.Geteuid()),
 		workerGID: uint32(os.Getegid()),
 	}
-	resp := server.startJobBounded(Request{Command: "printf safe", OperationID: "new-operation"})
-	if resp.OK || resp.ErrorCode != "resource_limit" || resp.Status != "busy" || !resp.Retryable {
-		t.Fatalf("idempotency capacity response = %+v", resp)
+	mockActiveUnits(t)
+	bin := strings.Split(os.Getenv("PATH"), ":")[0]
+	if err := os.WriteFile(filepath.Join(bin, "systemd-run"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
 	}
+	resp := server.startJobBounded(Request{Command: "printf safe", OperationID: "new-operation"})
+	if !resp.OK || resp.JobID == "" {
+		t.Fatalf("retained history blocked admission: %+v", resp)
+	}
+	for _, i := range []int{0, maxPersistentJobClaims - 1} {
+		id := fmt.Sprintf("%d", 100000+i)
+		if c, _, found, err := findJobClaimForID(claims, id); err != nil || !found || c.State != "claimed" {
+			t.Fatalf("prior recovery identity lost: %s %v %t", id, err, found)
+		}
+	}
+
 }
 
 func TestInterruptedPersistentJobsEnterBoundedRetention(t *testing.T) {

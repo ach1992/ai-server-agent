@@ -212,6 +212,20 @@ verify_downloaded_installer_credential_compatibility(){
   fi
 }
 
+# Older target installers cannot inspect the new persisted Job capacity.
+# The installed updater already holds the management lifecycle lock.
+verify_downloaded_installer_job_storage_compatibility(){
+  local candidate="$1" config="${2:-/etc/ai-server-agent/config.json}" active_binary="${3:-/usr/local/bin/ai-server-agent}" contract
+  [ -s "$config" ] || return 0
+  if grep -Fq 'JOB_STORAGE_CAPACITY_CONTRACT_V1:' "$candidate"; then return 0; fi
+  contract="$("$active_binary" -config "$config" job-storage-contract 2>/dev/null)" || return 0
+  [ "$contract" = "job-storage-capacity-v1" ] || return 0
+  "$active_binary" -config "$config" validate-legacy-job-storage || {
+    cli_error "Older installer cannot preserve existing Job storage. Export/reconcile data explicitly on the current version before rollback. No installer was executed."
+    return 1
+  }
+}
+
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 if [ "$CHANNEL" = "stable" ]; then
   release_json="$(verified_stable_release_json "$TARGET_VERSION")"
@@ -261,6 +275,7 @@ if [ "$CHANNEL" = "stable" ]; then
   fi
   chmod +x "$TMP/install.sh"
   verify_downloaded_installer_credential_compatibility "$TMP/install.sh"
+  verify_downloaded_installer_job_storage_compatibility "$TMP/install.sh"
   AI_SERVER_AGENT_NONINTERACTIVE=1 \
   AI_SERVER_AGENT_SETUP_MODE=keep \
     bash "$TMP/install.sh"
@@ -273,6 +288,7 @@ else
     -o "$TMP/install.sh"
   chmod +x "$TMP/install.sh"
   verify_downloaded_installer_credential_compatibility "$TMP/install.sh"
+  verify_downloaded_installer_job_storage_compatibility "$TMP/install.sh"
   AI_SERVER_AGENT_VERSION="$TARGET_VERSION" \
   AI_SERVER_AGENT_REF="$TARGET_REF" \
   AI_SERVER_AGENT_TRACK_REF="$TARGET_TRACK_REF" \

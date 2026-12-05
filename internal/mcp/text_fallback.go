@@ -114,7 +114,9 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	// the familiar default-size recommendation when it fits, and derive
 	// a smaller usable retry window at the minimum configured text budget.
 	recoveryLimit := max(1, (maxBytes-2048)/6)
-	if resp.RepositoryScanRoot != "" {
+	if resp.RuntimeCapacity != nil {
+		add("; runtime page omitted from text fallback: use structuredContent or retry the same filters and after with smaller limit; do not advance over undelivered items")
+	} else if resp.RepositoryScanRoot != "" {
 		add("; repository page omitted from text fallback: use structuredContent or retry the same path, filter and after with smaller limit; do not advance over undelivered items")
 	} else if resp.RequestedCursor != nil {
 		add(fmt.Sprintf(" requested_cursor=%d next_cursor=%d earliest=%d latest=%d retention_truncated=%t",

@@ -351,7 +351,7 @@ func TestSyncOutputConcurrentDiskReservationsAndRelease(t *testing.T) {
 	// This fixture has no systemd Job inventory; exercise the shared disk
 	// reserve calculation itself without pretending an installed service.
 	s.syncSpoolMu.Lock()
-	ok, available, checkErr := s.syncSpoolReserveCheckTestHook(dir, jobStateSafetyReserveBytesForLimits(6, 3))
+	ok, available, checkErr := s.syncSpoolReserveCheckTestHook(dir, jobStateOverheadBytes+maxJobLogBytes+jobLogHeaderSize)
 	s.syncSpoolMu.Unlock()
 	if checkErr != nil || !ok {
 		t.Fatalf("persistent Job safety reserve not preserved: %d %v", available, checkErr)

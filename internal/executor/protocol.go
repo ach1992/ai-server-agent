@@ -59,6 +59,7 @@ type Request struct {
 	Mode               uint32               `json:"mode,omitempty"`
 	FileVersion        string               `json:"file_version,omitempty"`
 	MustNotExist       bool                 `json:"must_not_exist,omitempty"`
+	RuntimeAfter       string               `json:"runtime_after,omitempty"`
 	RepositoryAfter    string               `json:"repository_after,omitempty"`
 	RepositoryPath     string               `json:"repository_path,omitempty"`
 	WorktreePath       string               `json:"worktree_path,omitempty"`
@@ -164,6 +165,8 @@ type Response struct {
 	Approval            interface{}                `json:"approval,omitempty"`
 	JobID               string                     `json:"job_id,omitempty"`
 	JobStream           string                     `json:"job_stream,omitempty"`
+	RuntimeAfter        string                     `json:"runtime_after,omitempty"`
+	RuntimeNextAfter    *string                    `json:"runtime_next_after,omitempty"`
 	RuntimeEntries      []RuntimeEntry             `json:"runtime_entries,omitempty"`
 	LocalMCPIdentity    *LocalMCPIdentity          `json:"local_mcp_identity,omitempty"`
 	RuntimeCapacity     *RuntimeCapacity           `json:"runtime_capacity,omitempty"`

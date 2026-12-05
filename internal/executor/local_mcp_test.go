@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
@@ -31,6 +32,14 @@ func runLocalMCPFixture() int {
 	addEcho("echo")
 	server.AddTool(&mcp.Tool{Name: "add_tool", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		addEcho("new_tool")
+		return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
+	})
+	server.AddTool(&mcp.Tool{Name: "add_large_catalog", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		for i := 0; i < 362; i++ {
+			server.AddTool(&mcp.Tool{Name: "catalog_" + strconv.Itoa(i), Description: strings.Repeat("fixture contract ", 142), InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
+			})
+		}
 		return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
 	})
 	server.AddTool(&mcp.Tool{Name: "identity", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -70,6 +79,87 @@ func localMCPRequest(t *testing.T, s *Server, owner Request, op string, target *
 	owner.LocalMCP = &LocalMCPSpec{Operation: op, Target: target, Tool: tool, Arguments: args}
 	owner.TimeoutMS = 8000
 	return s.localMCPAction(context.Background(), owner)
+}
+
+func recoverLocalMCPJSON(t *testing.T, s *Server, r Response) []byte {
+	t.Helper()
+	if len(r.JSONOutput) > 0 {
+		return r.JSONOutput
+	}
+	if r.JobID == "" {
+		t.Fatalf("missing recovery ID: %s", r.Error)
+	}
+	var raw []byte
+	for offset := int64(0); ; {
+		page := s.jobOutputBounded(Request{JobID: r.JobID, Offset: offset, Limit: 16384})
+		if !page.OK || page.NextOffset == nil || page.EOF == nil {
+			t.Fatalf("invalid recovery page: offset=%d ok=%t error=%q", offset, page.OK, page.Error)
+		}
+		switch page.OutputEncoding {
+		case "utf-8":
+			raw = append(raw, page.Output...)
+		case "base64":
+			b, err := base64.StdEncoding.DecodeString(page.Output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = append(raw, b...)
+		default:
+			t.Fatalf("unexpected output encoding %q", page.OutputEncoding)
+		}
+		if *page.EOF {
+			break
+		}
+		if *page.NextOffset <= offset {
+			t.Fatal("recovery did not advance")
+		}
+		offset = *page.NextOffset
+	}
+	if !json.Valid(raw) || int64(len(raw)) != r.BytesSeen {
+		t.Fatalf("retained JSON incomplete: recovered=%d declared=%d", len(raw), r.BytesSeen)
+	}
+	return raw
+}
+
+func TestLocalMCPLargeCatalogCompactRecovery(t *testing.T) {
+	s, owner, _ := testStdioBroker(t)
+	if err := os.Mkdir(filepath.Join(s.cfg.StateDir, "jobs"), 0711); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := localMCPRequest(t, s, owner, "open", &localmcp.Target{Executable: exe, Args: []string{"local-mcp-fixture"}}, "", nil)
+	if !open.OK {
+		t.Fatalf("open: %s", open.Error)
+	}
+	owner.SessionID = open.SessionID
+	defer localMCPRequest(t, s, owner, "close", nil, "", nil)
+	if r := localMCPRequest(t, s, owner, "call", nil, "add_large_catalog", json.RawMessage("{}")); !r.OK {
+		t.Fatalf("populate: %s", r.Error)
+	}
+	r := localMCPRequest(t, s, owner, "list_tools", nil, "", nil)
+	wire, err := json.Marshal(r)
+	if err != nil || !r.OK || r.JobID == "" || !r.Truncated || r.BytesSeen < 700000 || len(wire) > s.cfg.EffectiveRuntime().TextFallbackBytes || r.BytesReturned != 0 {
+		t.Fatalf("large catalog not compact: ok=%t bytes=%d wire=%d id=%q returned=%d error=%s", r.OK, r.BytesSeen, len(wire), r.JobID, r.BytesReturned, r.Error)
+	}
+	var catalog struct {
+		Tools      []struct{ Name string }
+		NextCursor string
+	}
+	if err := json.Unmarshal(recoverLocalMCPJSON(t, s, r), &catalog); err != nil || len(catalog.Tools) < 362 {
+		t.Fatalf("catalog recovery: %v tools=%d", err, len(catalog.Tools))
+	}
+	status := s.jobStatus(Request{JobID: r.JobID})
+	if !status.OK || status.Status != "artifact_available" || status.ExitCode != -1 {
+		t.Fatalf("catalog became process evidence: %+v", status)
+	}
+	r2 := localMCPRequest(t, s, owner, "call", nil, "catalog_361", json.RawMessage("{}"))
+	if !r2.OK || !strings.Contains(r2.Output, "ok") {
+		t.Fatalf("session reuse: %+v", r2)
+	}
+	t.Logf("LOCAL_MCP_CATALOG_RECOVERY_PASS tools=%d raw=%d envelope=%d", len(catalog.Tools), r.BytesSeen, len(wire))
 }
 
 func waitLocalMCPMarker(t *testing.T, path string) {
@@ -561,10 +651,11 @@ func TestLocalMCPInstalledTelyx(t *testing.T) {
 			Tools      []struct{ Name string }
 			NextCursor string
 		}
-		if !r.OK || json.Unmarshal(r.JSONOutput, &page) != nil {
+		if !r.OK || json.Unmarshal(recoverLocalMCPJSON(t, s, r), &page) != nil {
 			t.Fatalf("list: %s", r.Error)
 		}
-		t.Logf("Telyx worker session tools=%d cursor=%q", len(page.Tools), page.NextCursor)
+		wire, _ := json.Marshal(r)
+		t.Logf("TELYX_CATALOG_PASS tools=%d cursor=%q raw=%d envelope=%d retained=%t", len(page.Tools), page.NextCursor, r.BytesSeen, len(wire), r.JobID != "")
 		r = localMCPRequest(t, s, owner, "call", nil, "telyx_status", json.RawMessage("{}"))
 		if !strings.Contains(r.Output, "core_transport_unavailable") {
 			t.Fatalf("actual no-core result: %+v", r)
