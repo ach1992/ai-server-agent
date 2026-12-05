@@ -2,6 +2,8 @@ package executor
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"golang.org/x/sys/unix"
 	"os"
@@ -16,6 +18,52 @@ func requireWorkerLandlockV2(t *testing.T) {
 	abi, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, 0, 0, uintptr(unix.LANDLOCK_CREATE_RULESET_VERSION))
 	if errno != 0 || abi < 2 {
 		t.Skip("Landlock ABI v2 unavailable; helper fails closed on this kernel")
+	}
+}
+
+// Exercise the real self-exec helper's error response on every kernel: an
+// absent selected workspace fails confinement even on Landlock ABI >= 2,
+// while an older/disabled kernel reaches the earlier ABI failure.
+func TestWorkerLandlockFailureReturnsTypedReceipt(t *testing.T) {
+	if os.Getenv("ASA_LANDLOCK_ERROR_HELPER") == "1" {
+		os.Exit(RunWorkspaceFileHelper())
+	}
+	root, _, _ := workspaceFixture(t)
+	missing := filepath.Join(root, "missing")
+	for _, action := range []string{"workspace_stat", "workspace_read", "workspace_write", "workspace_transfer"} {
+		t.Run(action, func(t *testing.T) {
+			op := workspaceFileOperation{Action: action, WorkspaceRoot: root, Workspace: missing,
+				Path: "not-created.txt", Content: "fixture", MustNotExist: true}
+			if action == "workspace_transfer" {
+				parent := t.TempDir()
+				if err := os.Chmod(parent, 0700); err != nil {
+					t.Fatal(err)
+				}
+				op.TransferRoot = filepath.Join(parent, "transfers")
+				op.TransferOp = "begin"
+			}
+			raw, err := json.Marshal(op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestWorkerLandlockFailureReturnsTypedReceipt$")
+			cmd.Env = append(os.Environ(), "ASA_LANDLOCK_ERROR_HELPER=1")
+			cmd.Stdin = bytes.NewReader(raw)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("helper must return a typed confinement error, not exit abnormally: %v: %s", err, out)
+			}
+			var got Response
+			if err := json.Unmarshal(out, &got); err != nil || got.OK || got.ErrorCode != "workspace_sandbox_unavailable" || got.ErrorClass != "security" || got.Error == "" {
+				t.Fatalf("missing structured confinement failure: %v: %s", err, out)
+			}
+			if !strings.Contains(got.Error, "Landlock ABI 2") && !strings.Contains(got.Error, "open selected workspace for sandbox") {
+				t.Fatalf("unexpected confinement failure stage: %s", got.Error)
+			}
+			if _, err := os.Stat(missing); !os.IsNotExist(err) {
+				t.Fatalf("failed confinement must not create the selected workspace: %v", err)
+			}
+		})
 	}
 }
 
