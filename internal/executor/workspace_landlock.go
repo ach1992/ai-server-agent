@@ -44,11 +44,11 @@ func workerLandlockRestrictWithStage(workspaceRoot, selectedWorkspace, transferR
 	// Landlock scopes the calling thread, not arbitrary goroutines. All
 	// subsequent file operations must run on this same locked OS thread.
 	runtime.LockOSThread()
-	unlock = runtime.UnlockOSThread
 	defer func() {
 		if err != nil {
-			unlock()
-			unlock = nil
+			// A failed setup returns a nil unlock callback. Release the
+			// thread directly rather than calling that named result.
+			runtime.UnlockOSThread()
 		}
 	}()
 
@@ -129,7 +129,7 @@ func workerLandlockRestrictWithStage(workspaceRoot, selectedWorkspace, transferR
 			return nil, err
 		}
 	}
-	return unlock, nil
+	return runtime.UnlockOSThread, nil
 }
 
 // Each call creates an independent Landlock layer. A filesystem action must
