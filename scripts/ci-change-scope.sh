@@ -342,7 +342,7 @@ classify_paths(){
         stable_update_trust_changed=true; source_ref_changed=true
         release_artifact_changed=true
         set_installation ;;
-      manage.sh|tunnel.sh|tests/openai_tunnel.sh|tests/openai_tunnel_native.py)
+      manage.sh|tunnel.sh|tests/openai_tunnel.sh|tests/openai_tunnel_native.py|tests/openai_tunnel_installed.py)
         runtime_changed=true; shell_changed=true
         if [ "$menu_labels_only" = true ]; then
           operator_presentation_changed=true

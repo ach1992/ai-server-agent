@@ -1311,6 +1311,9 @@ jobs:
             printf 'INSTALLED_ACCEPTANCE_STAGE=console START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             ASA_DISPOSABLE_OPERATOR_ACCEPTANCE=1 bash tests/installed_operator_console.sh
           fi
+          if [ "${{ needs.change-scope.outputs.operator_menu_changed }}" = true ]; then
+            sudo env ASA_DISPOSABLE_TUNNEL_ACCEPTANCE=1 python3 -B tests/openai_tunnel_installed.py
+          fi
           unset profile_bearer
           rm -f -- "$profile_credential_log"
           trap - EXIT
@@ -1523,6 +1526,9 @@ jobs:
           sudo systemctl is-active --quiet ai-server-agent-executor.service
           sudo jq -e '.channel == "source" and .version == "source"' /etc/ai-server-agent/control/install-state.json >/dev/null
           sudo bash tests/root_trust_boundary.sh
+          if [ "${{ needs.change-scope.outputs.operator_menu_changed }}" = true ]; then
+            sudo env ASA_DISPOSABLE_TUNNEL_ACCEPTANCE=1 python3 -B tests/openai_tunnel_installed.py
+          fi
       - name: Cleanup arm64 test installation
         if: ${{ always() && needs.change-scope.result == 'success' && needs.change-scope.outputs.arm64_lifecycle_changed != 'false' }}
         run: sudo env AI_SERVER_AGENT_YES=1 bash uninstall.sh --purge || true
