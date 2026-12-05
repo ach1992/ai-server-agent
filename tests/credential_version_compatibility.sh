@@ -198,3 +198,36 @@ grep -Fq 'UPDATE_REFUSED:' "$TMP/job-update-reject.out"
 verify_downloaded_installer_job_storage_compatibility install.sh "$CONFIG_FILE" "$INSTALL_BIN"
 [ "$(sha256sum "$TMP/job-state/jobs/123.log")" = "$before_ring" ]
 echo 'Persisted Job storage installer/updater compatibility gate PASS'
+
+# The historical retention implementation can expire an unresolved launch
+# based on worker-owned terminal-looking status, even with default capacity.
+# Use the same actual installer/updater gates, with a separate fixture state.
+mkdir -p "$TMP/launch-state/jobs/claims"
+chmod 0700 "$TMP/launch-state/jobs/claims"
+jq --arg state "$TMP/launch-state" '.state_dir=$state' "$CONFIG_FILE" > "$TMP/launch-config.json"
+CONFIG_FILE="$TMP/launch-config.json"
+claim="$TMP/launch-state/jobs/claims/job-789.json"
+printf '%s\n' '{"version":1,"job_id":"789","fingerprint":"test-recovery-identity","state":"launching","workspace":"/tmp","kind":"task","capture_bytes":8388608,"capture_streams":1}' > "$claim"
+chmod 0600 "$claim"
+printf '0\n' > "$TMP/launch-state/jobs/789.status"
+before_claim="$(sha256sum "$claim")"
+before_status="$(sha256sum "$TMP/launch-state/jobs/789.status")"
+(verify_existing_job_storage_compatibility "$TMP/new-agent") >/dev/null
+if (verify_existing_job_storage_compatibility "$baseline/old-agent") >"$TMP/launch-install-reject.out" 2>&1; then
+  echo 'Unresolved launch accepted by legacy installer' >&2; exit 1
+fi
+grep -Fq 'unresolved launch' "$TMP/launch-install-reject.out"
+if verify_downloaded_installer_job_storage_compatibility "$baseline/old-source/install.sh" "$CONFIG_FILE" "$INSTALL_BIN" >"$TMP/launch-update-reject.out" 2>&1; then
+  echo 'Unresolved launch accepted by legacy updater' >&2; exit 1
+fi
+grep -Fq 'unresolved launch' "$TMP/launch-update-reject.out"
+[ "$(sha256sum "$claim")" = "$before_claim" ]
+[ "$(sha256sum "$TMP/launch-state/jobs/789.status")" = "$before_status" ]
+# Model the protected record after native launch reconciliation, rather than
+# requiring the operator to discard the operation identity.
+jq '.state="started"' "$claim" > "$claim.tmp"
+chmod 0600 "$claim.tmp"
+mv "$claim.tmp" "$claim"
+(verify_existing_job_storage_compatibility "$baseline/old-agent") >/dev/null
+verify_downloaded_installer_job_storage_compatibility "$baseline/old-source/install.sh" "$CONFIG_FILE" "$INSTALL_BIN" >/dev/null
+echo 'LEGACY_LAUNCH_PREFLIGHT_PASS unresolved=refused installer=verified updater=verified evidence=unchanged reconciled=allowed'

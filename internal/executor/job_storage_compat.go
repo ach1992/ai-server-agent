@@ -33,6 +33,26 @@ func ValidateLegacyJobStorage(cfg config.Config) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	var reader *Server
+	statusReader := func() (*Server, error) {
+		if reader != nil {
+			return reader, nil
+		}
+		workerUID := uint32(os.Geteuid())
+		if cfg.WorkerUser != "" {
+			u, err := user.Lookup(cfg.WorkerUser)
+			if err != nil {
+				return nil, fmt.Errorf("resolve worker owner: %w", err)
+			}
+			uid, err := strconv.ParseUint(u.Uid, 10, 32)
+			if err != nil {
+				return nil, err
+			}
+			workerUID = uint32(uid)
+		}
+		reader = &Server{cfg: cfg, workerUID: workerUID}
+		return reader, nil
+	}
 	claims, failed := 0, 0
 	states := map[string]string{}
 	err := visitJobClaims(ctx, filepath.Join(dir, "claims"), func(_ string, c jobClaim) error {
@@ -46,6 +66,30 @@ func ValidateLegacyJobStorage(cfg config.Config) error {
 		}
 		if c.CaptureBytes != 0 && c.CaptureBytes != maxJobLogBytes && (c.State == "claimed" || c.State == "launching") {
 			return fmt.Errorf("job %s has a nonlegacy pending capture contract", c.JobID)
+		}
+		// Historical retention does not protect an unresolved launch from
+		// numeric/unknown worker status. A trusted started record or protected
+		// verified stop resolves that dispatch ambiguity; ordinary active and
+		// completed claims remain compatible. A merely absent PID1 unit is not
+		// proof of non-dispatch. Keep the operation identity until reconciled.
+		if c.State == "launching" && !c.VerifiedStopped {
+			startedPath := jobPathsFor(dir, c.JobID).started
+			if _, err := os.Lstat(startedPath); os.IsNotExist(err) {
+				return fmt.Errorf("job %s has an unresolved launch that legacy retention cannot safely preserve; reconcile the original job/operation on the compatible version before downgrade", c.JobID)
+			} else if err != nil {
+				return err
+			}
+			reader, err := statusReader()
+			if err != nil {
+				return err
+			}
+			started, err := reader.jobStarted(startedPath)
+			if err != nil {
+				return fmt.Errorf("inspect launch evidence for job %s: %w", c.JobID, err)
+			}
+			if !started {
+				return fmt.Errorf("job %s has an unresolved launch that legacy retention cannot safely preserve; reconcile the original job/operation on the compatible version before downgrade", c.JobID)
+			}
 		}
 		return nil
 	})
@@ -121,19 +165,10 @@ func ValidateLegacyJobStorage(cfg config.Config) error {
 		for _, id := range ids {
 			active[id] = true
 		}
-		workerUID := uint32(os.Geteuid())
-		if cfg.WorkerUser != "" {
-			u, err := user.Lookup(cfg.WorkerUser)
-			if err != nil {
-				return fmt.Errorf("resolve worker owner: %w", err)
-			}
-			uid, err := strconv.ParseUint(u.Uid, 10, 32)
-			if err != nil {
-				return err
-			}
-			workerUID = uint32(uid)
+		reader, err := statusReader()
+		if err != nil {
+			return err
 		}
-		reader := &Server{cfg: cfg, workerUID: workerUID}
 		terminal := 0
 		for _, entry := range entries {
 			name := entry.Name()

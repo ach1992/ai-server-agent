@@ -104,24 +104,27 @@ func jobRingGrowth(path string, capacity int64) int64 {
 
 type jobStorageObservation struct {
 	activeKindCounts
-	growth int64
+	growth         int64
+	inventoryKnown bool
+	growthClaims   map[string]string
 }
 
 func (o jobStorageObservation) growthReserve() int64 {
 	return jobStorageAdd(jobStateOverheadBytes, o.growth)
 }
 func observeJobStorage(ctx context.Context, jobsDir, excludeID string) (jobStorageObservation, error) {
-	var o jobStorageObservation
+	o := jobStorageObservation{growthClaims: make(map[string]string)}
 	ids, err := activeAgentUnitIDsContext(ctx)
 	if err != nil {
 		return o, err
 	}
+	o.inventoryKnown = true
 	active := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		active[id] = false
 	}
 	dir := filepath.Join(jobsDir, "claims")
-	err = visitJobClaims(ctx, dir, func(_ string, c jobClaim) error {
+	err = visitJobClaims(ctx, dir, func(path string, c jobClaim) error {
 		observed, live := active[c.JobID]
 		if live {
 			if observed {
@@ -140,7 +143,7 @@ func observeJobStorage(ctx context.Context, jobsDir, excludeID string) (jobStora
 				return errors.New("active Agent unit kind is untrusted")
 			}
 		}
-		if c.JobID == excludeID || (!live && c.State != "launching" && !(c.State == "claimed" && c.CaptureBytes != 0)) {
+		if c.JobID == excludeID || !jobMayGrow(c, live) {
 			return nil
 		}
 		growth, err := jobClaimGrowth(jobsDir, c)
@@ -148,6 +151,9 @@ func observeJobStorage(ctx context.Context, jobsDir, excludeID string) (jobStora
 			return err
 		}
 		o.growth = jobStorageAdd(o.growth, growth)
+		if growth > 0 {
+			o.growthClaims[path] = c.JobID
+		}
 		return nil
 	})
 	if os.IsNotExist(err) && len(ids) == 0 {
@@ -162,6 +168,10 @@ func observeJobStorage(ctx context.Context, jobsDir, excludeID string) (jobStora
 		}
 	}
 	return o, nil
+}
+
+func jobMayGrow(c jobClaim, live bool) bool {
+	return live || (!c.VerifiedStopped && (c.State == "launching" || c.State == "claimed" && c.CaptureBytes != 0))
 }
 
 // Even a not-yet-visible launch may have reached PID1. Count its
@@ -217,9 +227,98 @@ func conservativeJobGrowthReserve(ctx context.Context, jobsDir, excludeID string
 	return jobStorageAdd(legacyUnknownJobReserve(), growth), errors.Join(firstErr, err)
 }
 
+// jobStorageReserveContext is shared by audit and synchronous spool admission.
+// An unavailable PID1 inventory can use a complete conservative claim scan;
+// a malformed/unclassified protected inventory cannot establish its reserve.
+func jobStorageReserveContext(ctx context.Context, jobsDir string) (reserve int64, reliable bool, err error) {
+	observed, err := observeJobStorage(ctx, jobsDir, "")
+	if err == nil {
+		return observed.growthReserve(), true, nil
+	}
+	if observed.inventoryKnown {
+		return 0, false, err
+	}
+	reserve, fallbackErr := conservativeJobGrowthReserve(ctx, jobsDir, "")
+	if fallbackErr != nil {
+		return 0, false, errors.Join(err, fallbackErr)
+	}
+	return reserve, false, nil
+}
+
+// The initial observation recovers legacy or interrupted lazy rings. Later
+// ordinary audit events inspect only outstanding growth locators, never the
+// retained history. New lazy obligations are published before dispatch under
+// the same lock; physical allocations require no additional reservation.
+func (s *Server) auditJobStorageReserve() (int64, error) {
+	s.jobReserveMu.Lock()
+	defer s.jobReserveMu.Unlock()
+	ctx := context.Background()
+	jobsDir := filepath.Join(s.cfg.StateDir, "jobs")
+	if s.jobReserveClaims == nil {
+		observed, err := observeJobStorage(ctx, jobsDir, "")
+		if err != nil {
+			if observed.inventoryKnown {
+				return 0, err
+			}
+			reserve, fallbackErr := conservativeJobGrowthReserve(ctx, jobsDir, "")
+			if fallbackErr != nil {
+				return 0, errors.Join(err, fallbackErr)
+			}
+			// Do not initialize from an incomplete live inventory.
+			return reserve, nil
+		}
+		s.jobReserveClaims = observed.growthClaims
+		return observed.growthReserve(), nil
+	}
+	if len(s.jobReserveClaims) == 0 {
+		return jobStateOverheadBytes, nil
+	}
+	ids, err := activeAgentUnitIDsContext(ctx)
+	if err != nil {
+		// The existing conservative fallback is safe only on a complete scan.
+		return conservativeJobGrowthReserve(ctx, jobsDir, "")
+	}
+	active := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		active[id] = true
+	}
+	reserve := jobStateOverheadBytes
+	for path, id := range s.jobReserveClaims {
+		c, found, err := readJobClaim(path)
+		if err != nil {
+			return 0, err
+		}
+		if !found {
+			// Only root-controlled retention removes a protected claim.
+			// Missing live identity, however, cannot establish a reservation.
+			if active[id] {
+				return 0, fmt.Errorf("active lazy job %s lost its protected claim", id)
+			}
+			delete(s.jobReserveClaims, path)
+			continue
+		}
+		if c.JobID != id {
+			return 0, fmt.Errorf("lazy job %s protected identity changed", id)
+		}
+		if !jobMayGrow(c, active[id]) {
+			delete(s.jobReserveClaims, path)
+			continue
+		}
+		growth, err := jobClaimGrowth(jobsDir, c)
+		if err != nil {
+			return 0, err
+		}
+		if growth == 0 {
+			delete(s.jobReserveClaims, path)
+		}
+		reserve = jobStorageAdd(reserve, growth)
+	}
+	return reserve, nil
+}
+
 // Called after files and the protected claimed record exist, before dispatch.
 // The shared spool lock serializes actual allocation and disk observation.
-func (s *Server) reserveJobRings(paths []string, capacity int64) error {
+func (s *Server) reserveJobRings(paths []string, capacity int64, claimPath string) error {
 	if !validJobCaptureBytes(capacity) || (len(paths) != 1 && len(paths) != 2) {
 		return errors.New("invalid persistent job ring capacity")
 	}
@@ -232,6 +331,9 @@ func (s *Server) reserveJobRings(paths []string, capacity int64) error {
 	// view. New launch still passed the separate trusted activity admission.
 	reserve := observed.growthReserve()
 	if err != nil {
+		if observed.inventoryKnown {
+			return fmt.Errorf("job storage obligations unavailable: %w", err)
+		}
 		reserve, err = conservativeJobGrowthReserve(context.Background(), jobsDir, id)
 		if err != nil {
 			return fmt.Errorf("job storage obligations unavailable: %w", err)
@@ -247,29 +349,37 @@ func (s *Server) reserveJobRings(paths []string, capacity int64) error {
 		return fmt.Errorf("job rings need %d bytes while preserving growth and overhead; %d available, %d required", need, free, required)
 	}
 	for _, path := range paths {
-		if err := s.prepareJobRing(path, capacity, len(paths) == 1, reserve); err != nil {
+		if err := s.prepareJobRing(path, capacity, len(paths) == 1, claimPath, id); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-func (s *Server) prepareJobRing(path string, capacity int64, merged bool, reserve int64) error {
+func (s *Server) prepareJobRing(path string, capacity int64, merged bool, claimPath, id string) error {
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err := unix.Fallocate(int(f.Fd()), 0, 0, capacity+jobLogHeaderSize); err != nil {
+	allocate := func(fd int, size int64) error { return unix.Fallocate(fd, 0, 0, size) }
+	if s.jobRingAllocateTestHook != nil {
+		allocate = s.jobRingAllocateTestHook
+	}
+	if err := allocate(int(f.Fd()), capacity+jobLogHeaderSize); err != nil {
 		// Existing merged Bash jobs worked on filesystems without fallocate.
 		// Keep that native path, with the protected claim accounting for its
-		// outstanding growth and the audit reserve raised before dispatch.
+		// outstanding growth and the audit observer enabled before dispatch.
 		// Structured jobs already required physical allocation for stderr.
 		if !merged || !(errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS)) {
 			return fmt.Errorf("reserve job ring blocks: %w", err)
 		}
-		if s.audit != nil {
-			s.audit.EnsureSafetyReserve(jobStorageAdd(reserve, capacity+jobLogHeaderSize))
+		s.jobReserveMu.Lock()
+		if claimPath == "" {
+			s.jobReserveClaims = nil
+		} else if s.jobReserveClaims != nil {
+			s.jobReserveClaims[claimPath] = id
 		}
+		s.jobReserveMu.Unlock()
 	}
 	if err := writeJobLogHeader(f, jobLogHeader{Capacity: capacity}); err != nil {
 		return err

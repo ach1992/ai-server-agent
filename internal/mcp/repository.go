@@ -41,7 +41,7 @@ type WorktreeRemoveInput struct {
 func (s *Server) registerRepositoryTools() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "repository_discover",
-		Description: "Discover local Git repositories/worktrees with resumable pages; path scopes the scan, after continues a consumed page, remote_identity filters local results; no network fetch.",
+		Description: "Local Git repositories/worktrees; path/remote_identity filters, after for consumed pages. Recover job_id JSON via job_output before continuing. No fetch.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RepositoryDiscoverInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{

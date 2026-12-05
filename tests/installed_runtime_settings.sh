@@ -659,4 +659,52 @@ assert_job_output "$rollback_ordinary" ordinary ""
 job_ids=()
 echo 'INSTALLED_STRUCTURED_JOB_STABLE_ROLLBACK_PASS previous=v0.1.31 completed=preserved active=preserved ordinary=admitted reupgrade=verified'
 
+# Authenticate through the actual installed MCP and deliberately consume only
+# result.content[0].text. One item exceeds the minimum text fallback budget.
+# Its exact data and continuation must survive without any larger setting.
+set_runtime text_fallback_bytes 4096
+repo_scope="$fixture/discovery"
+sudo -u aiworker mkdir -p "$repo_scope/a-large" "$repo_scope/z-small"
+for repo in a-large z-small; do
+  sudo -u aiworker git -C "$repo_scope/$repo" init -q
+  sudo -u aiworker git -C "$repo_scope/$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
+done
+for i in $(seq 1 40); do
+  sudo -u aiworker git -C "$repo_scope/a-large" remote add "remote-$i" "https://example.invalid/organization/$(printf 'project-%.0s' {1..12})$i.git"
+done
+head="$(sudo -u aiworker git -C "$repo_scope/a-large" rev-parse HEAD)"
+mcp_call repository_discover "$(jq -cn --arg path "$repo_scope" '{path:$path,limit:1}')"
+check_ok 'Oversized discovery record'
+jq -er '.result.content[0].text' "$scratch/response" > "$scratch/discovery-envelope"
+[ "$(wc -c < "$scratch/discovery-envelope")" -le 4097 ] || fail 'Oversized text envelope'
+artifact="$(jq -er 'select(.ok and .truncated and .repository_next_after==null and .delivery.original_ok==true) | .job_id' "$scratch/discovery-envelope")"
+expected_bytes="$(jq -er '.bytes_seen' "$scratch/discovery-envelope")"
+[[ "$artifact" =~ ^[0-9]+$ ]] || fail 'Missing recoverable discovery artifact'
+[ "$expected_bytes" -gt 4096 ] || fail 'Fixture did not exceed text budget'
+offset=0
+: > "$scratch/discovery-record"
+while :; do
+  mcp_call job_output "$(jq -cn --arg id "$artifact" --argjson offset "$offset" '{job_id:$id,offset:$offset,limit:256}')"
+  jq -er '.result.content[0].text' "$scratch/response" > "$scratch/discovery-chunk"
+  python3 - "$scratch/discovery-chunk" "$scratch/discovery-record" "$offset" <<'PY'
+import base64,json,sys
+r=json.load(open(sys.argv[1])); off=int(sys.argv[3])
+assert r["ok"] and r["next_offset"]>off and not r.get("retention_truncated")
+v=r["output"]
+b=base64.b64decode(v) if r["output_encoding"]=="base64" else v.encode("utf-8")
+assert len(b)==r["next_offset"]-off
+with open(sys.argv[2],"ab") as f:f.write(b)
+PY
+  offset="$(jq -er '.next_offset' "$scratch/discovery-chunk")"
+  if jq -e '.eof==true' "$scratch/discovery-chunk" >/dev/null; then break; fi
+  [ "$offset" -lt "$expected_bytes" ] || fail 'Discovery artifact failed to terminate'
+done
+[ "$(wc -c < "$scratch/discovery-record")" -eq "$expected_bytes" ] || fail 'Incomplete discovery artifact'
+jq -e --arg root "$repo_scope" --arg head "$head" '.ok and .repository_scan_root==$root and (.repositories|length)==1 and .repositories[0].root==($root+"/a-large") and .repositories[0].head==$head and (.repositories[0].remotes|length)==40' "$scratch/discovery-record" >/dev/null || fail 'Recovered repository identity incomplete'
+after="$(jq -er '.repository_next_after' "$scratch/discovery-record")"
+mcp_call repository_discover "$(jq -cn --arg path "$repo_scope" --arg after "$after" '{path:$path,after:$after,limit:1}')"
+jq -er '.result.content[0].text' "$scratch/response" | jq -e --arg root "$repo_scope" '.ok and (.repositories|length)==1 and .repositories[0].root==($root+"/z-small") and .repository_next_after==null' >/dev/null || fail 'Continuation after large record skipped data'
+reset_runtime text_fallback_bytes
+printf 'INSTALLED_DISCOVERY_TEXT_RECOVERY_PASS bytes=%s remotes=40 limit=1 continuation=verified\n' "$expected_bytes"
+
 printf 'INSTALLED_RUNTIME_CONFIG_ACCEPTANCE_PASS worker_slots=64_config_8_real task_slots=64_config_8_to_1_real old_tasks=preserved service_slots=64_config_2_to_3_to_1_real old_services=preserved transfer_staging_bytes=bounded transfer_sessions=bounded abort=recovered timeout=set_reset rollback=verified authenticated_client=yes\n'

@@ -839,7 +839,7 @@ func (s *Server) repositoryDiscoverContext(parent context.Context, req Request) 
 	seen := map[string]bool{}
 	// The configured text response budget is a target for a usable page,
 	// not a maximum repository size. Always allow one item so a large
-	// repository can be inspected through structuredContent.
+	// repository can be inspected through the existing retained artifact.
 	budget := max(1, min(s.cfg.EffectiveRuntime().TextFallbackBytes, maxExecutorResponseBytes)-2048)
 	used := 0
 	full := func() bool { return len(resp.Repositories)+len(resp.RepositoryErrors) >= limit }
@@ -982,7 +982,11 @@ func (s *Server) repositoryDiscoverContext(parent context.Context, req Request) 
 		resp.DiscoveryTruncated = true
 		resp.Status = "partial"
 	}
-	return resp
+	// A single legitimate record (or cursor/path metadata) may exceed the
+	// text budget. Retain the exact serialized page, including both cursors,
+	// scope and errors. Do not advertise the forward cursor outside that
+	// artifact: the client must consume its data before advancing.
+	return s.retainInventoryPage(parent, resp, "repository", true)
 }
 
 func (s *Server) repositoryInspectContext(parent context.Context, req Request) Response {

@@ -385,7 +385,7 @@ func TestPersistentConfigured64TaskServiceInventoryAndDownscale(t *testing.T) {
 			t.Fatalf("downscaled %s admission did not fail early: %+v reserve=%d", kind, blocked, reserve)
 		}
 	}
-	if audit := jobAuditSafetyReserveAtStartup(s.cfg); audit != want {
+	if audit := requireJobStorageReserve(t, s.cfg); audit != want {
 		t.Fatalf("downscale audit reserve %d must include surviving 128 jobs (%d)", audit, want)
 	}
 }
@@ -403,7 +403,7 @@ func TestPersistentServiceConfiguredAdmissionDiskAndAuditFallback(t *testing.T) 
 	s.cfg.Runtime = &runtime
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	mockActiveUnits(t)
-	if got := jobAuditSafetyReserveAtStartup(s.cfg); got != jobStateOverheadBytes {
+	if got := requireJobStorageReserve(t, s.cfg); got != jobStateOverheadBytes {
 		t.Fatalf("healthy default audit reserve %d ignored low configured capacity", got)
 	}
 	ids := []string{"1", "2"}
@@ -425,7 +425,7 @@ func TestPersistentServiceConfiguredAdmissionDiskAndAuditFallback(t *testing.T) 
 		t.Fatalf("fourth service admitted: %+v", blocked)
 	}
 	runtime.PersistentServiceSlots = 1
-	if got := jobAuditSafetyReserveAtStartup(s.cfg); got != jobStateOverheadBytes+3*(maxJobLogBytes+jobLogHeaderSize) {
+	if got := requireJobStorageReserve(t, s.cfg); got != jobStateOverheadBytes+3*(maxJobLogBytes+jobLogHeaderSize) {
 		t.Fatalf("audit reserve lost service high-water after downscale: %d", got)
 	}
 	mockBin := t.TempDir()
@@ -435,7 +435,7 @@ exit 9
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", mockBin+":"+os.Getenv("PATH"))
-	if got := jobAuditSafetyReserveAtStartup(s.cfg); got != legacyUnknownJobReserve() {
+	if got := requireJobStorageReserve(t, s.cfg); got != legacyUnknownJobReserve() {
 		t.Fatalf("unknown systemd inventory lowered audit safety reserve: %d", got)
 	}
 }

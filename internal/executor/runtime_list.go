@@ -100,7 +100,7 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 	// budget; no total inventory count is capped by this page size.
 	budget := max(1, s.cfg.EffectiveRuntime().TextFallbackBytes-2048)
 	limit = min(limit, max(defaultRuntimePageSize, budget/64))
-	page := runtimePage{after: after, limit: limit}
+	page := runtimePage{limit: limit, budget: budget}
 	now := time.Now().UTC()
 	response := Response{
 		OK:              true,
@@ -132,60 +132,103 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 	if err := trustedDir(jobsDir); err != nil {
 		return jobStateError("runtime_unavailable", err)
 	}
-	ids, err := activeAgentUnitIDsContext(ctx)
+	ids, inventoryErr := activeAgentUnitIDsContext(ctx)
 	active := make(map[string]bool, len(ids))
-	if err != nil {
-		response.Truncated = true // the active state and capacity are not established
+	for _, id := range ids {
+		active[id] = true
+	}
+	membership := runtimeMembership(ids, inventoryErr == nil)
+	if inventoryErr != nil {
+		after.Drift = true
+		response.RuntimeObservationIncomplete = true
 		if ctx.Err() != nil {
+			response.Truncated = true
 			return response
 		}
-	} else {
-		for _, id := range ids {
-			active[id] = true
-		}
+	}
+	if after.Membership == "" {
+		after.Membership = membership
+	} else if membership != after.Membership {
+		// Keep making historical progress. On a changed live set, include
+		// active records encountered in history instead of skipping any that
+		// may not have been emitted during the earlier live phase.
+		after.Drift = true
 	}
 	dir := filepath.Join(jobsDir, "claims")
+	// Only cache bounded live claim locators, never historical records.
+	// Each cached claim is re-read and validated before capacity is reported.
+	activeClaims := s.runtimeActiveClaimHints(dir, active)
 	seen := map[string]bool{}
-	activeClaims := map[string]jobClaim{}
-	readErr := scanJobClaims(ctx, dir, func(_ string, claim jobClaim, claimErr error) error {
-		if claimErr != nil {
-			response.Truncated = true
+	ambiguousActive := map[string]bool{}
+	onChange := func() { after.Drift = true }
+	observeClaim := func(name string, live bool) error {
+		if s.runtimeClaimReadTestHook != nil {
+			if err := s.runtimeClaimReadTestHook(ctx, name); err != nil {
+				return err
+			}
+		}
+		path := filepath.Join(dir, name)
+		claim, found, err := readJobClaim(path)
+		if err != nil {
+			after.Partial, after.ClaimsIncomplete = true, true
+			return nil
+		}
+		if !found {
+			after.Drift = true
 			return nil
 		}
 		id := claim.JobID
-		if seen[id] {
-			response.Truncated = true
+		if _, err := safeID(id); err != nil {
+			after.Partial, after.ClaimsIncomplete = true, true
 			return nil
 		}
-		seen[id] = true
 		if active[id] {
-			activeClaims[id] = claim
+			if old, ok := activeClaims[id]; ambiguousActive[id] || ok && old.path != path {
+				after.Partial, after.ClaimsIncomplete = true, true
+				ambiguousActive[id] = true
+				delete(activeClaims, id)
+			} else {
+				activeClaims[id] = runtimeActiveClaim{path: path, claim: claim}
+			}
+		}
+		if live && !active[id] || !live && active[id] && !after.Drift {
+			return nil
 		}
 		if req.Kind == "terminal" || claim.PrincipalID != req.PrincipalID || claim.PrincipalClass != req.PrincipalClass {
 			return nil
 		}
 		if claim.Workspace == "" || (claim.Kind != "task" && claim.Kind != "service") {
-			response.Truncated = true
+			after.Partial = true
 			return nil
 		}
-		if workspace != "" && workspace != claim.Workspace {
+		if workspace != "" && workspace != claim.Workspace || req.Kind != "" && req.Kind != claim.Kind {
 			return nil
 		}
-		if req.Kind != "" && req.Kind != claim.Kind {
+		if seen[id] {
+			// A duplicate protected identity is not two distinct Jobs.
+			// During a changed live sequence it may be a prior live item.
+			if !after.Drift {
+				after.Partial = true
+			}
 			return nil
 		}
 		status := "unknown"
 		switch {
 		case active[id]:
 			status = "active"
-		case err != nil:
+		case inventoryErr != nil:
 		case claim.State == "failed":
 			status = "failed"
 		case claim.State == "claimed":
 			status = "pending"
+		case claim.State == "launching" && !claim.VerifiedStopped:
+			// A worker status alone cannot resolve an uncertain dispatch.
 		default:
-			value, _, readErr := s.readJobStatusValue(filepath.Join(jobsDir, id+".status"))
-			if readErr == nil && value != "" {
+			value, readErr := s.readRuntimeJobStatus(filepath.Join(jobsDir, id+".status"))
+			if readErr != nil && !os.IsNotExist(readErr) {
+				after.Partial = true
+			}
+			if readErr == nil {
 				if _, parseErr := strconv.Atoi(value); parseErr == nil {
 					status = "completed"
 				}
@@ -194,18 +237,99 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 				status = "stopped"
 			}
 		}
-		page.offer(RuntimeEntry{Kind: claim.Kind, ID: id, Workspace: claim.Workspace, Status: status, CreatedAt: claim.CreatedAt, Label: claim.Label, Root: claim.Root})
+		if err := page.offer(RuntimeEntry{Kind: claim.Kind, ID: id, Workspace: claim.Workspace, Status: status, CreatedAt: claim.CreatedAt, Label: claim.Label, Root: claim.Root}); err != nil {
+			return err
+		}
+		seen[id] = true
 		return nil
-	})
-	if readErr != nil && !os.IsNotExist(readErr) {
-		response.Truncated = true
-		if ctx.Err() == nil {
-			return jobStateError("runtime_unavailable", readErr)
+	}
+
+	advance := func(phase string) {
+		after.Phase = phase
+		after.Directory = runtimeDirectoryCursor{}
+		if phase == "history" {
+			after.Directory = after.LiveDirectory
+			after.Directory.Offset = 0
+			after.LiveDirectory = runtimeDirectoryCursor{}
 		}
 	}
-	capacity.StateReliable = err == nil && !response.Truncated
+	finished := false
+	for !finished {
+		var done, changed bool
+		var scanErr error
+		switch after.Phase {
+		case "live":
+			if len(ids) == 0 || inventoryErr != nil {
+				done = true
+			} else {
+				done, changed, scanErr = scanRuntimeDirectory(ctx, dir, &after.Directory, onChange, func(name string) error {
+					return observeClaim(name, true)
+				})
+			}
+			if done {
+				after.LiveDirectory = after.Directory
+				if len(activeClaims) != len(active) {
+					after.Drift = true
+				}
+				advance("terminal")
+			}
+		case "terminal":
+			if req.Kind != "" && req.Kind != "terminal" {
+				done = true
+			} else {
+				recordsDir := filepath.Join(s.cfg.StateDir, "terminal-sessions")
+				done, changed, scanErr = scanRuntimeDirectory(ctx, recordsDir, &after.Directory, onChange, func(name string) error {
+					entry, found, err := s.runtimeTerminalEntry(ctx, recordsDir, name, req, workspace, now)
+					if err != nil {
+						after.Partial = true
+						return nil
+					}
+					if found {
+						return page.offer(entry)
+					}
+					return nil
+				})
+			}
+			if done {
+				if req.Kind == "terminal" {
+					finished = true
+				} else {
+					advance("history")
+				}
+			}
+		case "history":
+			done, changed, scanErr = scanRuntimeDirectory(ctx, dir, &after.Directory, onChange, func(name string) error {
+				return observeClaim(name, false)
+			})
+			finished = done
+		}
+		if changed {
+			after.Drift = true
+		}
+		if scanErr != nil {
+			if errors.Is(scanErr, errRuntimeDirectoryChanged) {
+				response.RuntimeObservationIncomplete = true
+				response.OperatorHint = "Runtime inventory directory was replaced; restart with after omitted. Earlier pages are not a snapshot."
+				finished = true
+			} else if errors.Is(scanErr, errRuntimePageFull) {
+				// The rejected item has not advanced the native cookie.
+			} else if ctx.Err() != nil {
+				response.RuntimeObservationIncomplete = true
+				response.TimedOut = errors.Is(ctx.Err(), context.DeadlineExceeded)
+			} else {
+				response.RuntimeObservationIncomplete = true
+				response.OperatorHint = "Runtime inventory unavailable: " + scanErr.Error()
+				// Do not invent a cursor past an unobserved directory error.
+				finished = true
+			}
+			break
+		}
+	}
+	s.rememberRuntimeActiveClaims(active, activeClaims)
+	capacity.StateReliable = inventoryErr == nil && !after.ClaimsIncomplete && !after.Drift
 	for _, id := range ids {
-		claim, found := activeClaims[id]
+		entry, found := activeClaims[id]
+		claim := entry.claim
 		if !found || (claim.Kind != "task" && claim.Kind != "service") || claim.Workspace == "" {
 			capacity.UnclassifiedActive++
 			capacity.StateReliable = false
@@ -217,95 +341,133 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 			capacity.ServicesActive++
 		}
 	}
-
-	if req.Kind == "" || req.Kind == "terminal" {
-		recordsDir := filepath.Join(s.cfg.StateDir, "terminal-sessions")
-		if err := trustedDir(recordsDir); err == nil {
-			entries, overflow, readErr := readDirBounded(recordsDir, maxConfigurableStdioSessions*4)
-			if readErr != nil {
-				response.Truncated = true
-			} else if overflow {
-				response.Truncated = true
-			} else {
-				for _, entry := range entries {
-					if ctx.Err() != nil {
-						response.Truncated = true
-						break
-					}
-					if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-						continue
-					}
-					id := strings.TrimSuffix(entry.Name(), ".json")
-					if !validTerminalID(id) {
-						response.Truncated = true
-						continue
-					}
-					f, openErr := os.OpenFile(filepath.Join(recordsDir, entry.Name()), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
-					if openErr != nil {
-						response.Truncated = true
-						continue
-					}
-					fi, statErr := f.Stat()
-					var rec terminalRecord
-					valid := statErr == nil && fi.Mode().IsRegular() && fi.Mode().Perm() == 0600 && fi.Size() <= 4096
-					if valid {
-						st, ok := fi.Sys().(*syscall.Stat_t)
-						valid = ok && st.Uid == uint32(os.Geteuid())
-					}
-					if valid {
-						data, readErr := io.ReadAll(io.LimitReader(f, 4097))
-						valid = readErr == nil && len(data) <= 4096 && json.Unmarshal(data, &rec) == nil
-					}
-					_ = f.Close()
-					if !valid {
-						response.Truncated = true
-						continue
-					}
-					// Never offer root-PTY discovery or cross-principal records.
-					if rec.OwnerID != req.PrincipalID || rec.OwnerClass != req.PrincipalClass || rec.Root {
-						continue
-					}
-					if workspace != "" && rec.Workspace != workspace {
-						continue
-					}
-					if rec.ID != id || !validTerminalRecordVersion(rec) || !rec.Scoped || rec.Lifecycle != "active" ||
-						!validTmuxSessionName(rec.Name) || !validTmuxPaneID(rec.Pane) ||
-						!filepath.IsAbs(rec.Workspace) || filepath.Clean(rec.Workspace) != rec.Workspace ||
-						rec.ExpiresAt.IsZero() || !rec.ExpiresAt.After(now) ||
-						!passiveWorkerTerminalSocketPresent(s.cfg.StateDir, rec) {
-						continue
-					}
-					status := "active"
-					if err := s.verifyRuntimeTerminalBackend(ctx, rec.Name, rec.Version); err != nil {
-						status = "unknown"
-						if ctx.Err() != nil {
-							response.Truncated = true
-						}
-					}
-					createdAt := rec.CreatedAt
-					if rec.Version == 1 {
-						createdAt = rec.ExpiresAt.Add(-maxStdioSessionAge)
-					}
-					page.offer(RuntimeEntry{
-						Kind: "terminal", ID: rec.ID, Workspace: rec.Workspace, Status: status,
-						CreatedAt: createdAt.UTC().Format(time.RFC3339Nano),
-						ExpiresAt: rec.ExpiresAt.UTC().Format(time.RFC3339),
-					})
-				}
-			}
-		} else if !os.IsNotExist(err) {
-			response.Truncated = true
+	response.RuntimeObservationIncomplete = response.RuntimeObservationIncomplete || after.Partial || after.Drift
+	if !finished {
+		next := runtimePageCursor(prefix, after)
+		response.RuntimeNextAfter = &next
+	}
+	response.Truncated = !finished || response.RuntimeObservationIncomplete
+	if response.OperatorHint == "" {
+		if after.Drift {
+			response.OperatorHint = "Live membership or directory changed during pagination. Continue to inspect history; deduplicate by kind and ID and restart for a fresh observation if needed."
+		} else if after.Partial {
+			response.OperatorHint = "Some protected records or status observations were unavailable; unknown status is not completion. Use exact job_status or retry a fresh observation."
+		} else if response.RuntimeObservationIncomplete {
+			response.OperatorHint = "Observation stopped at its deadline or PID1 was unavailable. Consume this page, then continue with runtime_next_after; retry if no progress."
 		}
 	}
-	if ctx.Err() != nil {
-		response.Truncated = true
-		capacity.StateReliable = false
+	page.finish(&response)
+	return s.retainInventoryPage(parent, response, "runtime", false)
+}
+
+type runtimeActiveClaim struct {
+	path  string
+	claim jobClaim
+}
+
+func (s *Server) runtimeActiveClaimHints(dir string, active map[string]bool) map[string]runtimeActiveClaim {
+	s.runtimeActiveMu.Lock()
+	hints := make(map[string]string, len(active))
+	for id := range active {
+		if path, ok := s.runtimeActivePaths[id]; ok {
+			hints[id] = path
+		}
 	}
-	if response.Truncated {
-		response.OperatorHint = "Runtime observation is incomplete; retry the same page or narrow workspace/kind after reconciling unavailable records. Do not advance over unobserved entries."
+	s.runtimeActiveMu.Unlock()
+	observed := make(map[string]runtimeActiveClaim, len(hints))
+	for id, path := range hints {
+		if filepath.Dir(path) != dir {
+			continue
+		}
+		c, found, err := readJobClaim(path)
+		if err == nil && found && c.JobID == id {
+			observed[id] = runtimeActiveClaim{path: path, claim: c}
+		}
 	}
-	page.finish(&response, prefix, budget)
-	return response
+	return observed
+}
+func (s *Server) rememberRuntimeActiveClaims(active map[string]bool, observed map[string]runtimeActiveClaim) {
+	s.runtimeActiveMu.Lock()
+	defer s.runtimeActiveMu.Unlock()
+	s.runtimeActivePaths = make(map[string]string, len(active))
+	for id := range active {
+		if entry, ok := observed[id]; ok {
+			s.runtimeActivePaths[id] = entry.path
+		}
+	}
+}
+
+// Passive inventory does not wait on a worker-owned status lock. Deliver the
+// protected identity with unknown status, and allow exact status reconciliation.
+func (s *Server) readRuntimeJobStatus(path string) (string, error) {
+	f, err := s.openJobFile(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		return "", err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	b, err := io.ReadAll(io.LimitReader(f, 65))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > 64 {
+		return "", errors.New("job status exceeds size limit")
+	}
+	value := strings.TrimSpace(string(b))
+	if value != "" && value != jobStatusUnknown && value != jobStatusStopped {
+		if _, err := strconv.Atoi(value); err != nil {
+			return "", err
+		}
+	}
+	return value, nil
+}
+
+func (s *Server) runtimeTerminalEntry(ctx context.Context, recordsDir, name string, req Request, workspace string, now time.Time) (RuntimeEntry, bool, error) {
+	id := strings.TrimSuffix(name, ".json")
+	if !validTerminalID(id) {
+		return RuntimeEntry{}, false, errors.New("invalid Terminal record identity")
+	}
+	f, err := os.OpenFile(filepath.Join(recordsDir, name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return RuntimeEntry{}, false, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	var rec terminalRecord
+	valid := err == nil && fi.Mode().IsRegular() && fi.Mode().Perm() == 0600 && fi.Size() <= 4096
+	if valid {
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		valid = ok && st.Uid == uint32(os.Geteuid())
+	}
+	if valid {
+		data, readErr := io.ReadAll(io.LimitReader(f, 4097))
+		valid = readErr == nil && len(data) <= 4096 && json.Unmarshal(data, &rec) == nil
+	}
+	if !valid {
+		return RuntimeEntry{}, false, errors.New("invalid protected Terminal record")
+	}
+	if rec.OwnerID != req.PrincipalID || rec.OwnerClass != req.PrincipalClass || rec.Root ||
+		workspace != "" && rec.Workspace != workspace ||
+		rec.ID != id || !validTerminalRecordVersion(rec) || !rec.Scoped || rec.Lifecycle != "active" ||
+		!validTmuxSessionName(rec.Name) || !validTmuxPaneID(rec.Pane) ||
+		!filepath.IsAbs(rec.Workspace) || filepath.Clean(rec.Workspace) != rec.Workspace ||
+		rec.ExpiresAt.IsZero() || !rec.ExpiresAt.After(now) ||
+		!passiveWorkerTerminalSocketPresent(s.cfg.StateDir, rec) {
+		return RuntimeEntry{}, false, nil
+	}
+	status := "active"
+	if err := s.verifyRuntimeTerminalBackend(ctx, rec.Name, rec.Version); err != nil {
+		status = "unknown"
+	}
+	createdAt := rec.CreatedAt
+	if rec.Version == 1 {
+		createdAt = rec.ExpiresAt.Add(-maxStdioSessionAge)
+	}
+	return RuntimeEntry{Kind: "terminal", ID: rec.ID, Workspace: rec.Workspace, Status: status,
+		CreatedAt: createdAt.UTC().Format(time.RFC3339Nano), ExpiresAt: rec.ExpiresAt.UTC().Format(time.RFC3339)}, true, nil
 }
 
 func (s *Server) verifyRuntimeTerminalBackend(ctx context.Context, name string, version int) error {

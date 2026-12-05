@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ach1992/ai-server-agent/internal/config"
 	"github.com/ach1992/ai-server-agent/internal/localmcp"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -51,6 +52,18 @@ func runLocalMCPFixture() int {
 	server.AddTool(&mcp.Tool{Name: "large", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return &mcp.CallToolResult{StructuredContent: map[string]any{"payload": strings.Repeat("x", maxSyncOutputBytes+1000)}}, nil
 	})
+	for _, name := range []string{"overspool", "large_tool_error"} {
+		server.AddTool(&mcp.Tool{Name: name, InputSchema: map[string]any{"type": "object"}}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			n := maxSyncOutputBytes + 8192
+			if name == "overspool" {
+				n = 8 << 20
+			}
+			if err := os.WriteFile("local-mcp-"+name+"-executed", []byte("once"), 0600); err != nil {
+				return nil, err
+			}
+			return &mcp.CallToolResult{IsError: name == "large_tool_error", StructuredContent: map[string]any{"payload": strings.Repeat("x", n)}}, nil
+		})
+	}
 	server.AddTool(&mcp.Tool{Name: "diagnostic", InputSchema: map[string]any{"type": "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		_, _ = io.WriteString(os.Stderr, "fixture dependency warning; token=fixture-diagnostic-value\n")
 		return &mcp.CallToolResult{StructuredContent: map[string]any{"ok": true}}, nil
@@ -685,4 +698,102 @@ func TestLocalMCPInstalledTelyx(t *testing.T) {
 		}
 		check(t, localmcp.Target{Endpoint: "http://localhost:80/mcp", UnixSocket: socket})
 	})
+}
+
+func TestLocalMCPObservedOutcomeSurvivesCaptureFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name, tool, status, code string
+		lock, deny               bool
+	}{
+		{"over_limit", "overspool", "completed", "output_limit_exceeded", false, false},
+		{"disk_refusal", "large_tool_error", "tool_error", "output_capture_unavailable", false, true},
+		{"cancel_spool_wait", "large_tool_error", "tool_error", "output_capture_unavailable", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, owner, workspace := testStdioBroker(t)
+			jobs := filepath.Join(s.cfg.StateDir, "jobs")
+			if err := os.Mkdir(jobs, 0711); err != nil {
+				t.Fatal(err)
+			}
+			mockActiveUnits(t)
+			rt := config.DefaultRuntimeSettings()
+			rt.SyncOutputSpoolMiB = 8
+			s.cfg.Runtime = &rt
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := localMCPRequest(t, s, owner, "open", &localmcp.Target{Executable: exe, Args: []string{"local-mcp-fixture"}}, "", nil)
+			if !open.OK {
+				t.Fatalf("open: %+v", open)
+			}
+			owner.SessionID = open.SessionID
+			defer localMCPRequest(t, s, owner, "close", nil, "", nil)
+			if tc.deny {
+				s.syncSpoolReserveCheckTestHook = func(string, int64) (bool, int64, error) { return false, 0, nil }
+			}
+			waiting := make(chan struct{}, 1)
+			if tc.lock {
+				s.syncSpoolWaitTestHook = func() {
+					select {
+					case waiting <- struct{}{}:
+					default:
+					}
+				}
+				s.syncSpoolMu.Lock()
+			}
+			owner.Action = "local_mcp"
+			owner.LocalMCP = &LocalMCPSpec{Operation: "call", Tool: tc.tool, Arguments: json.RawMessage("{}")}
+			owner.TimeoutMS = 8000
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan Response, 1)
+			start := time.Now()
+			go func() { done <- s.localMCPAction(ctx, owner) }()
+			if tc.lock {
+				select {
+				case <-waiting:
+					cancel()
+				case <-time.After(5 * time.Second):
+					s.syncSpoolMu.Unlock()
+					t.Fatal("capture did not reach contended spool lock")
+				}
+			}
+			var r Response
+			select {
+			case r = <-done:
+			case <-time.After(6 * time.Second):
+				if tc.lock {
+					s.syncSpoolMu.Unlock()
+				}
+				t.Fatal("capture did not respect request cancellation")
+			}
+			if tc.lock {
+				s.syncSpoolMu.Unlock()
+			}
+			if r.OK || r.Status != "output_incomplete" || r.ErrorCode != tc.code || r.Delivery == nil || r.Delivery.OriginalStatus != tc.status || r.Delivery.OriginalOK != (tc.status == "completed") || r.SessionID != owner.SessionID || r.LocalMCPIdentity == nil || r.JobID != "" || r.BytesSeen <= 0 || r.BytesSeen != r.BytesReturned+r.OmittedBytes || r.OutputRecoveryError == "" {
+				t.Fatalf("downstream outcome or accounting lost: status=%s code=%s delivery=%+v session=%s bytes=%d/%d/%d error=%q", r.Status, r.ErrorCode, r.Delivery, r.SessionID, r.BytesSeen, r.BytesReturned, r.OmittedBytes, r.Error)
+			}
+			if tc.deny && !strings.Contains(r.OutputRecoveryError, "disk capacity is insufficient") {
+				t.Fatal("disk cause lost")
+			}
+			if tc.lock && !strings.Contains(r.OutputRecoveryError, "context canceled") {
+				t.Fatalf("cancel cause lost: %q", r.OutputRecoveryError)
+			}
+			if _, err := os.Stat(filepath.Join(workspace, "local-mcp-"+tc.tool+"-executed")); err != nil {
+				t.Fatal("downstream execution evidence missing")
+			}
+			if len(syncSpoolMarkerIDs(t, jobs)) != 0 {
+				t.Fatal("partial spool leaked")
+			}
+			status := localMCPRequest(t, s, owner, "status", nil, "", nil)
+			if status.Status != "outcome_uncertain" {
+				t.Fatalf("incomplete framing reused: %+v", status)
+			}
+			if again := localMCPRequest(t, s, owner, "call", nil, tc.tool, json.RawMessage("{}")); again.OK || again.ErrorCode != "local_mcp_session_unavailable" {
+				t.Fatal("unsafe replay")
+			}
+			t.Logf("LOCAL_MCP_CAPTURE_FAILURE_PASS case=%s observed=%s declared=%d returned=%d duration=%s", tc.name, tc.status, r.BytesSeen, r.BytesReturned, time.Since(start))
+		})
+	}
 }

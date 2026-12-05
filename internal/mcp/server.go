@@ -409,7 +409,7 @@ func (s *Server) registerTools() {
 		return s.responseResult(resp)
 	})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "runtime_list", Description: "Read-only paged listing of this principal's tasks/services and worker Terminals, optionally by workspace/kind. Continue with runtime_next_after as after. Includes truncated/unknown status; use browser_status for Browser.", Annotations: annotations(true, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "runtime_list", Description: "Paged own tasks/services and worker Terminals; workspace/kind filter, partial/unknown state. Consume page (job_id: job_output JSON), then runtime_next_after as after. Browser: browser_status.", Annotations: annotations(true, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input RuntimeListInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "runtime_list", Workspace: input.Workspace, Kind: input.Kind, RuntimeAfter: input.After, Limit: input.Limit})
 			if err != nil {

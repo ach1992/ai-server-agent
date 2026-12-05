@@ -3,21 +3,35 @@ package executor
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/ach1992/ai-server-agent/internal/audit"
 	"github.com/ach1992/ai-server-agent/internal/config"
+	"golang.org/x/sys/unix"
 )
+
+func requireJobStorageReserve(t *testing.T, cfg config.Config) int64 {
+	t.Helper()
+	n, _, err := jobStorageReserveContext(context.Background(), filepath.Join(cfg.StateDir, "jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
 
 func TestJobStorageCapacitySurvivesSettingsChange(t *testing.T) {
 	s, jobs, _ := verifiedStopFixture(t)
 	s.workerGID = uint32(os.Getegid())
 	paths := jobPathsFor(jobs, "123")
 	capBytes := int64(12 << 20)
-	if err := s.prepareJobFilesWithCapture(paths, Request{Command: "true"}, capBytes); err != nil {
+	if err := s.prepareJobFilesWithCapture(paths, Request{Command: "true"}, capBytes, ""); err != nil {
 		t.Fatal(err)
 	}
 	before, err := os.Stat(paths.log)
@@ -105,7 +119,7 @@ func TestJobStorageGrowthCountsActualObligations(t *testing.T) {
 		}
 	}
 	p := jobPathsFor(jobs, "102")
-	if err := s.prepareJobFilesWithCapture(p, Request{Command: "true"}, capBytes); err != nil {
+	if err := s.prepareJobFilesWithCapture(p, Request{Command: "true"}, capBytes, ""); err != nil {
 		t.Fatal(err)
 	}
 	mockActiveUnits(t, "101", "102")
@@ -271,7 +285,7 @@ func TestJobStorageIndependentStructuredRings(t *testing.T) {
 	s.workerGID = uint32(os.Getegid())
 	p := jobPathsFor(jobs, "987")
 	capBytes := int64(2 << 20)
-	if err := s.prepareJobFilesWithCapture(p, Request{Program: &ProgramSpec{}}, capBytes); err != nil {
+	if err := s.prepareJobFilesWithCapture(p, Request{Program: &ProgramSpec{}}, capBytes, ""); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{p.log, p.stderr} {
@@ -294,5 +308,276 @@ func TestJobStorageIndependentStructuredRings(t *testing.T) {
 	stderr := s.jobOutputBounded(Request{JobID: "987", JobStream: "stderr", Limit: 100})
 	if !stdout.OK || !stderr.OK || stdout.Output != filepath.Base(p.log) || stderr.Output != filepath.Base(p.stderr) {
 		t.Fatalf("mixed streams: %+v %+v", stdout, stderr)
+	}
+}
+
+func TestRuntimeDiscoveryProgressAcrossObservationDeadlines(t *testing.T) {
+	s, state, root := newSharedRuntimeTestServer(t)
+	jobs := filepath.Join(state, "jobs")
+	claims := filepath.Join(jobs, "claims")
+	if err := os.MkdirAll(claims, 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	const total = 120
+	for i := 1; i <= total; i++ {
+		id := fmt.Sprint(i)
+		fixtureRuntimeClaim(t, claims, id, "owner", "task", root, now)
+		if err := os.WriteFile(jobPathsFor(jobs, id).status, []byte("0\n"), 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fixtureRuntimeClaim(t, claims, "999", "other", "task", root, now)
+	f, err := os.OpenFile(jobPathsFor(jobs, "2").status, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	mockActiveUnits(t, "1")
+	s.runtimeListObservationTimeoutTest = 55 * time.Millisecond
+	reads := 0
+	s.runtimeClaimReadTestHook = func(ctx context.Context, _ string) error {
+		reads++
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Millisecond):
+			return nil
+		}
+	}
+	req := Request{PrincipalID: "owner", PrincipalClass: "direct", Workspace: root, Kind: "task", Limit: 17}
+	seen := map[string]string{}
+	pages, wireBytes, deadlines := 0, 0, 0
+	capacityReliable := false
+	for {
+		r := s.runtimeList(req)
+		pages++
+		b, _ := json.Marshal(r)
+		wireBytes += len(b)
+		if !r.OK || r.RuntimeCapacity == nil || pages > 100 {
+			t.Fatalf("progress failed: page=%d %+v", pages, r)
+		}
+		if r.TimedOut {
+			deadlines++
+			if !r.RuntimeObservationIncomplete {
+				t.Fatal("deadline presented as complete")
+			}
+		}
+		if r.RuntimeCapacity.StateReliable {
+			capacityReliable = true
+			if r.RuntimeCapacity.TasksActive != 1 {
+				t.Fatal("incorrect active capacity")
+			}
+		}
+		for _, e := range r.RuntimeEntries {
+			if _, ok := seen[e.ID]; ok || e.ID == "999" {
+				t.Fatalf("duplicate or unowned record %s", e.ID)
+			}
+			if len(seen) == 0 && e.ID != "1" {
+				t.Fatalf("active phase lost: %s", e.ID)
+			}
+			seen[e.ID] = e.Status
+		}
+		if r.RuntimeNextAfter == nil {
+			if !r.RuntimeObservationIncomplete {
+				t.Fatal("locked record was not marked incomplete")
+			}
+			break
+		}
+		if *r.RuntimeNextAfter == req.RuntimeAfter {
+			t.Fatal("no native cursor progress")
+		}
+		req.RuntimeAfter = *r.RuntimeNextAfter
+		if pages == 1 {
+			for _, bad := range []Request{
+				{PrincipalID: "other", PrincipalClass: "direct", Workspace: root, Kind: "task", RuntimeAfter: req.RuntimeAfter},
+				{PrincipalID: "owner", PrincipalClass: "direct", Workspace: root, Kind: "service", RuntimeAfter: req.RuntimeAfter},
+				{PrincipalID: "owner", PrincipalClass: "direct", Kind: "task", RuntimeAfter: req.RuntimeAfter},
+			} {
+				if s.runtimeList(bad).OK {
+					t.Fatal("cursor accepted for changed scope")
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			got := s.runtimeListContext(ctx, req)
+			if got.RuntimeNextAfter != nil && *got.RuntimeNextAfter != req.RuntimeAfter {
+				t.Fatal("canceled scan consumed records")
+			}
+		}
+	}
+	if len(seen) != total || seen["2"] != "unknown" || seen["1"] != "active" || !capacityReliable || deadlines < 2 || reads > 3*(total+1) {
+		t.Fatalf("progress coverage=%d busy=%s reliable=%t reads=%d deadlines=%d", len(seen), seen["2"], capacityReliable, reads, deadlines)
+	}
+	t.Logf("RUNTIME_PROGRESS_PASS records=%d pages=%d inspections=%d old_full_scan_inspections=%d serialized_bytes=%d deadline_pages=%d", len(seen), pages, reads, pages*(total+1), wireBytes, deadlines)
+	// A new live member between pages cannot be mistaken for a stable
+	// snapshot or silently skipped in the history phase.
+	s.runtimeClaimReadTestHook = nil
+	s.runtimeListObservationTimeoutTest = 0
+	req.RuntimeAfter = ""
+	req.Limit = 1
+	r := s.runtimeList(req)
+	if r.RuntimeNextAfter == nil {
+		t.Fatal("missing continuation")
+	}
+	req.RuntimeAfter = *r.RuntimeNextAfter
+	mockActiveUnits(t, "1", "3")
+	r = s.runtimeList(req)
+	if !r.OK || !r.RuntimeObservationIncomplete || !r.Truncated || !strings.Contains(r.OperatorHint, "changed") {
+		t.Fatalf("changed membership concealed: %+v", r)
+	}
+}
+
+func TestJobStorageLazyAuditReserveReconcilesActualGrowth(t *testing.T) {
+	s, jobs, claims := verifiedStopFixture(t)
+	s.workerGID = uint32(os.Getegid())
+	path := filepath.Join(claims, "job-700.json")
+	c := jobClaim{Version: 1, JobID: "700", Fingerprint: "lazy", State: "claimed", Workspace: "/tmp", Kind: "task", CaptureBytes: 2 << 20, CaptureStreams: 1}
+	// Establish the normal zero-obligation fast path before lazy admission.
+	if n, err := s.auditJobStorageReserve(); err != nil || n != jobStateOverheadBytes {
+		t.Fatalf("initial reserve=%d %v", n, err)
+	}
+	if err := createJobClaim(path, c); err != nil {
+		t.Fatal(err)
+	}
+	s.jobRingAllocateTestHook = func(int, int64) error { return unix.EOPNOTSUPP }
+	paths := jobPathsFor(jobs, c.JobID)
+	if err := s.prepareJobFilesWithCapture(paths, Request{Command: "true"}, c.CaptureBytes, path); err != nil {
+		t.Fatal(err)
+	}
+	c.State = "started"
+	if err := updateJobClaim(path, c); err != nil {
+		t.Fatal(err)
+	}
+	mockActiveUnits(t, c.JobID)
+	reserve := func(s *Server) int64 {
+		t.Helper()
+		n, err := s.auditJobStorageReserve()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	initial := reserve(s)
+	if initial <= jobStateOverheadBytes {
+		t.Fatal("lazy growth not reserved")
+	}
+	w, err := newJobLogWriter(paths.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write(bytes.Repeat([]byte("x"), 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	partial := reserve(s)
+	if partial >= initial || partial != jobStateOverheadBytes+jobRingGrowth(paths.log, c.CaptureBytes) {
+		t.Fatalf("stale reserve initial=%d partial=%d", initial, partial)
+	}
+	logpath := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := audit.New(logpath).Write(audit.Entry{Action: "fixture", Phase: "start"}); err != nil {
+		t.Fatal(err)
+	}
+	logger := audit.NewWithKeyAndReserveProvider(logpath, logpath+".key", s.auditJobStorageReserve)
+	if err := logger.Write(audit.Entry{Action: "fixture", Phase: "start"}); err != nil {
+		t.Fatal(err)
+	}
+	// A surviving legacy lazy ring without explicit capacity must be
+	// rediscovered after restart, not treated as physically allocated.
+	legacy := jobClaim{Version: 1, JobID: "701", Fingerprint: "legacy", State: "started", Workspace: "/tmp", Kind: "task"}
+	if err := createJobClaim(filepath.Join(claims, "job-701.json"), legacy); err != nil {
+		t.Fatal(err)
+	}
+	legacyPaths := jobPathsFor(jobs, "701")
+	if err := os.WriteFile(legacyPaths.log, []byte("legacy output"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	mockActiveUnits(t, "700", "701")
+	restarted := &Server{cfg: s.cfg}
+	if got := reserve(restarted); got != partial+jobRingGrowth(legacyPaths.log, maxJobLogBytes) {
+		t.Fatalf("startup legacy growth=%d", got)
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mockActiveUnits(t)
+	if err := logger.WriteCompletion(audit.Entry{Action: "fixture", Phase: "complete"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := reserve(s); got != jobStateOverheadBytes {
+		t.Fatalf("stale terminal obligation=%d", got)
+	}
+	if got := reserve(restarted); got != jobStateOverheadBytes {
+		t.Fatalf("stale restart obligation=%d", got)
+	}
+	if err := logger.Write(audit.Entry{Action: "fixture", Phase: "start"}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("AUDIT_LAZY_RESERVE_PASS initial=%d partially_allocated=%d completed=%d", initial, partial, jobStateOverheadBytes)
+}
+
+func TestJobStorageMalformedInventoryDoesNotEstablishReserve(t *testing.T) {
+	s, jobs, claims := verifiedStopFixture(t)
+	if err := os.WriteFile(filepath.Join(claims, "corrupt.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := jobStorageReserveContext(context.Background(), jobs); err == nil {
+		t.Fatal("malformed inventory accepted")
+	}
+	if _, err := s.auditJobStorageReserve(); err == nil {
+		t.Fatal("audit accepted incomplete inventory")
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if _, _, err := jobStorageReserveContext(context.Background(), jobs); err == nil {
+		t.Fatal("conservative fallback lost inventory error")
+	}
+	if _, err := s.auditJobStorageReserve(); err == nil {
+		t.Fatal("audit silently accepted fallback error")
+	}
+	capture := newSyncOutputCapture(s)
+	if _, err := capture.Write(bytes.Repeat([]byte("x"), maxSyncOutputBytes+1)); err == nil || capture.jobID != "" || len(syncSpoolMarkerIDs(t, jobs)) != 0 {
+		t.Fatalf("spool accepted partial inventory: %v id=%s", err, capture.jobID)
+	}
+}
+
+func TestJobStorageLegacyPreflightUnresolvedDefaultLaunch(t *testing.T) {
+	s, jobs, claims := verifiedStopFixture(t)
+	c := jobClaim{Version: 1, JobID: "900", Fingerprint: "original-operation", State: "launching", Workspace: "/tmp", Kind: "task", CaptureBytes: maxJobLogBytes, CaptureStreams: 1}
+	path := filepath.Join(claims, "job-900.json")
+	if err := createJobClaim(path, c); err != nil {
+		t.Fatal(err)
+	}
+	paths := jobPathsFor(jobs, "900")
+	for _, status := range []string{"0\n", jobStatusUnknown + "\n"} {
+		if err := os.WriteFile(paths.status, []byte(status), 0640); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := os.ReadFile(path)
+		if err := ValidateLegacyJobStorage(s.cfg); err == nil || !strings.Contains(err.Error(), "unresolved launch") {
+			t.Fatalf("unsafe downgrade accepted: %v", err)
+		}
+		after, _ := os.ReadFile(path)
+		if !bytes.Equal(before, after) {
+			t.Fatal("preflight changed recovery identity")
+		}
+	}
+	// Native verified stop (protected claim) resolves ambiguity; ordinary
+	// active/started jobs are not rejected merely for existing.
+	c.VerifiedStopped = true
+	if err := updateJobClaim(path, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateLegacyJobStorage(s.cfg); err != nil {
+		t.Fatalf("resolved launch rejected: %v", err)
 	}
 }

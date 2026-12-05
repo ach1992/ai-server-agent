@@ -29,12 +29,13 @@ const (
 var ErrDegraded = errors.New("audit logger is degraded until executor restart after audit-path recovery")
 
 type Logger struct {
-	path           string
-	keyPath        string
-	allowKeyCreate bool
-	maxFileBytes   int64
-	maxFiles       int
-	safetyReserve  int64
+	path            string
+	keyPath         string
+	allowKeyCreate  bool
+	maxFileBytes    int64
+	maxFiles        int
+	safetyReserve   int64
+	reserveProvider func() (int64, error)
 
 	mu       sync.Mutex
 	key      []byte
@@ -95,23 +96,13 @@ func NewWithKey(path, keyPath string) *Logger {
 	}
 }
 
-func NewWithKeyAndReserve(path, keyPath string, safetyReserve int64) *Logger {
+// NewWithKeyAndReserveProvider reuses the existing audit admission lock.
+// The provider must not acquire the logger lock and must report incomplete
+// storage evidence as an error, not a trustworthy reserve.
+func NewWithKeyAndReserveProvider(path, keyPath string, provider func() (int64, error)) *Logger {
 	logger := NewWithKey(path, keyPath)
-	if safetyReserve > logger.safetyReserve {
-		logger.safetyReserve = safetyReserve
-	}
+	logger.reserveProvider = provider
 	return logger
-}
-
-// EnsureSafetyReserve raises the existing audit floor before dispatching a
-// job whose filesystem cannot preallocate its merged stream. The normal
-// physically reserved path needs no adjustment. Restart recomputes exposure.
-func (l *Logger) EnsureSafetyReserve(n int64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if n > l.safetyReserve {
-		l.safetyReserve = n
-	}
 }
 
 func (l *Logger) Write(e Entry) error {
@@ -316,7 +307,15 @@ func (l *Logger) validateParentLocked() error {
 }
 
 func (l *Logger) ensureDiskReserveLocked() error {
-	if l.safetyReserve <= 0 {
+	reserve := l.safetyReserve
+	if l.reserveProvider != nil {
+		required, err := l.reserveProvider()
+		if err != nil {
+			return fmt.Errorf("inspect outstanding audit storage obligations: %w", err)
+		}
+		reserve = max(reserve, required)
+	}
+	if reserve <= 0 {
 		return nil
 	}
 	var stat syscall.Statfs_t
@@ -324,8 +323,8 @@ func (l *Logger) ensureDiskReserveLocked() error {
 		return fmt.Errorf("inspect audit filesystem capacity: %w", err)
 	}
 	free := int64(stat.Bavail) * int64(stat.Bsize)
-	if free < l.safetyReserve {
-		return fmt.Errorf("audit filesystem is below the %d-byte safety reserve (%d bytes available)", l.safetyReserve, free)
+	if free < reserve {
+		return fmt.Errorf("audit filesystem is below the %d-byte safety reserve (%d bytes available)", reserve, free)
 	}
 	return nil
 }

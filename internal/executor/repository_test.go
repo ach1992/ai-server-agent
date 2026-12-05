@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -780,5 +781,46 @@ func TestRepositoryDiscoveryCancelledDoesNotClaimComplete(t *testing.T) {
 	resp := s.repositoryDiscoverContext(ctx, Request{})
 	if resp.OK && !resp.DiscoveryTruncated {
 		t.Fatalf("cancelled scan claimed completeness: %+v", resp)
+	}
+}
+
+func TestRepositoryDiscoveryOversizedRecordRecovery(t *testing.T) {
+	s, root := repositoryTestServer(t)
+	s.cfg.StateDir = t.TempDir()
+	if err := os.Mkdir(filepath.Join(s.cfg.StateDir, "jobs"), 0711); err != nil {
+		t.Fatal(err)
+	}
+	mockActiveUnits(t)
+	rt := config.DefaultRuntimeSettings()
+	rt.TextFallbackBytes = 4096
+	s.cfg.Runtime = &rt
+	first, last := filepath.Join(root, "a-large"), filepath.Join(root, "z-small")
+	head := initFixtureRepo(t, first)
+	initFixtureRepo(t, last)
+	for i := 0; i < 40; i++ {
+		fixtureGit(t, first, "remote", "add", fmt.Sprintf("remote-%02d", i), fmt.Sprintf("https://example.invalid/organization/%s-%02d.git", strings.Repeat("project-", 12), i))
+	}
+	r := s.repositoryDiscoverContext(context.Background(), Request{Limit: 1})
+	wire, _ := json.Marshal(r)
+	if !r.OK || r.JobID == "" || len(wire) > 4096 || r.RepositoryNextAfter != nil || r.Delivery == nil || !r.Truncated {
+		t.Fatalf("no bounded retained page: %+v", r)
+	}
+	var page Response
+	if err := json.Unmarshal(recoverLocalMCPJSON(t, s, r), &page); err != nil || len(page.Repositories) != 1 || page.Repositories[0].Root != first || page.Repositories[0].Head != head || len(page.Repositories[0].Remotes) != 40 || page.RepositoryNextAfter == nil || page.RepositoryScanRoot != root {
+		t.Fatalf("incomplete record recovery: err=%v records=%d", err, len(page.Repositories))
+	}
+	next := s.repositoryDiscoverContext(context.Background(), Request{Limit: 1, RepositoryAfter: *page.RepositoryNextAfter})
+	if !next.OK || len(next.Repositories) != 1 || next.Repositories[0].Root != last || next.RepositoryNextAfter != nil {
+		t.Fatalf("continuation after artifact: %+v", next)
+	}
+	t.Logf("REPOSITORY_OVERSIZED_RECOVERY_PASS record_bytes=%d envelope=%d remotes=40 continuation=verified", r.BytesSeen, len(wire))
+	// An oversized error is a record too. It must not disappear in a
+	// fallback which tells a limit=1 caller to request a smaller page.
+	cursor := "next-error"
+	errPage := Response{OK: true, Status: "partial", RepositoryScanRoot: root, RepositoryNextAfter: &cursor, RepositoryErrors: []RepositoryDiscoveryError{{Path: first, ErrorCode: "test", Error: strings.Repeat("diagnostic ", 600)}}}
+	r = s.retainInventoryPage(context.Background(), errPage, "repository", true)
+	var recovered Response
+	if r.JobID == "" || r.RepositoryNextAfter != nil || json.Unmarshal(recoverLocalMCPJSON(t, s, r), &recovered) != nil || len(recovered.RepositoryErrors) != 1 || recovered.RepositoryErrors[0] != errPage.RepositoryErrors[0] || recovered.RepositoryNextAfter == nil || *recovered.RepositoryNextAfter != cursor {
+		t.Fatal("oversized error recovery lost evidence")
 	}
 }

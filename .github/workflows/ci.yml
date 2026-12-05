@@ -514,9 +514,9 @@ jobs:
           # outstanding growth. Keep the dispatch and synchronous spool paths
           # tied to the shared reserve, rather than checking a retired formula.
           grep -qF 's.checkPersistentJobAdmission(' internal/executor/jobs.go
-          grep -qF 's.reserveJobRings(rings, captureBytes)' internal/executor/jobs.go
+          grep -qF 's.reserveJobRings(rings, captureBytes, claimPath)' internal/executor/jobs.go
           grep -qF 'jobStateHasReserve(jobsDir, required)' internal/executor/job_storage.go
-          grep -qF 'jobAuditSafetyReserveAtStartupContext(ctx, w.server.cfg)' internal/executor/sync_output.go
+          grep -qF 'jobStorageReserveContext(ctx, jobsDir)' internal/executor/sync_output.go
           grep -qF 'lifecycleManagementLockPath' internal/executor/jobs.go
           grep -qF 'syscall.LOCK_SH|syscall.LOCK_NB' internal/executor/jobs.go
           grep -qF 'removeTerminalCommandHandoff' internal/executor/jobs.go

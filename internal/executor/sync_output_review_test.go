@@ -26,7 +26,7 @@ func reviewSyncServer(t *testing.T) *Server {
 func TestSyncSpoolCapacityFailureIdentifiesAffectedFilesystem(t *testing.T) {
 	s := reviewSyncServer(t)
 	jobsDir := filepath.Join(s.cfg.StateDir, "jobs")
-	reserve := jobAuditSafetyReserveAtStartup(s.cfg) + (int64(s.cfg.EffectiveRuntime().SyncOutputSpoolMiB) << 20)
+	reserve := requireJobStorageReserve(t, s.cfg) + (int64(s.cfg.EffectiveRuntime().SyncOutputSpoolMiB) << 20)
 	const free int64 = 12345
 	checked := false
 	s.syncSpoolReserveCheckTestHook = func(path string, requested int64) (bool, int64, error) {
@@ -273,7 +273,7 @@ func TestSyncOutputCommitBeforeMarkerCleanupRetainsCompleteJob(t *testing.T) {
 func TestSyncOutputConcurrentDiskReservationsAndRelease(t *testing.T) {
 	s := reviewSyncServer(t)
 	dir := filepath.Join(s.cfg.StateDir, "jobs")
-	base := jobAuditSafetyReserveAtStartup(s.cfg)
+	base := requireJobStorageReserve(t, s.cfg)
 	const room = int64(12 << 20)
 	// A controlled fake free-space envelope counts real fallocated file
 	// sizes. Two 8 MiB spools must not each pass a stale 12 MiB budget.

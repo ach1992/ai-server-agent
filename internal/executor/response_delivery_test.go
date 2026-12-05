@@ -83,7 +83,7 @@ func TestSemanticReportRetentionFailurePreservesEvidence(t *testing.T) {
 	checked := false
 	s.syncSpoolReserveCheckTestHook = func(_ string, reserve int64) (bool, int64, error) {
 		checked = true
-		if want := jobAuditSafetyReserveAtStartup(s.cfg) + int64(len(raw)); reserve != want {
+		if want := requireJobStorageReserve(t, s.cfg) + int64(len(raw)); reserve != want {
 			t.Fatalf("known report reserved %d; want %d", reserve, want)
 		}
 		return false, 12345, nil

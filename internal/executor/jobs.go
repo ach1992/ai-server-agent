@@ -289,7 +289,7 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 			return jobStateError("job_state_unavailable", err)
 		}
 	}
-	if err := s.prepareJobFilesWithCapture(paths, req, captureBytes); err != nil {
+	if err := s.prepareJobFilesWithCapture(paths, req, captureBytes, claimPath); err != nil {
 		s.failJobClaim(claimPath, &claim)
 		cleanupJobPaths(paths)
 		return jobStateError("job_prepare_failed", err)
@@ -445,7 +445,12 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 		return *blocked
 	}
 
-	if err := s.prepareJobFilesWithCapture(paths, req, captureBytes); err != nil {
+	claim.CaptureBytes = captureBytes
+	claim.CaptureStreams = jobStreamCount(req.Program != nil)
+	if err := updateJobClaim(claimPath, claim); err != nil {
+		return jobStateError("job_state_unavailable", err)
+	}
+	if err := s.prepareJobFilesWithCapture(paths, req, captureBytes, claimPath); err != nil {
 		claim.State = "failed"
 		_ = updateJobClaim(claimPath, claim)
 		return jobStateError("job_prepare_failed", err)
@@ -454,8 +459,6 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 	// A crash before this write remains safely retryable; after it,
 	// uncertain delivery is never blindly retried.
 	claim.State = "launching"
-	claim.CaptureBytes = captureBytes
-	claim.CaptureStreams = jobStreamCount(req.Program != nil)
 	if err := updateJobClaim(claimPath, claim); err != nil {
 		cleanupJobPaths(paths)
 		return jobStateError("job_state_unavailable", err)
@@ -620,10 +623,10 @@ func (s *Server) ensureJobState() (string, string, error) {
 }
 
 func (s *Server) prepareJobFiles(paths jobPaths, req Request) error {
-	return s.prepareJobFilesWithCapture(paths, req, int64(s.cfg.EffectiveRuntime().EffectiveJobCaptureMiB())<<20)
+	return s.prepareJobFilesWithCapture(paths, req, int64(s.cfg.EffectiveRuntime().EffectiveJobCaptureMiB())<<20, "")
 }
 
-func (s *Server) prepareJobFilesWithCapture(paths jobPaths, req Request, captureBytes int64) error {
+func (s *Server) prepareJobFilesWithCapture(paths jobPaths, req Request, captureBytes int64, claimPath string) error {
 	fileUID, fileGID := uint32(0), uint32(0)
 	if !req.Root {
 		fileUID, fileGID = s.workerUID, s.workerGID
@@ -646,7 +649,7 @@ func (s *Server) prepareJobFilesWithCapture(paths jobPaths, req Request, capture
 	if req.Program != nil {
 		rings = append(rings, paths.stderr)
 	}
-	if err := s.reserveJobRings(rings, captureBytes); err != nil {
+	if err := s.reserveJobRings(rings, captureBytes, claimPath); err != nil {
 		cleanupJobPaths(paths)
 		return err
 	}
@@ -887,7 +890,7 @@ func (s *Server) recordVerifiedJobStop(id string, hasStatusRecord bool) error {
 }
 
 func readJobClaim(path string) (jobClaim, bool, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return jobClaim{}, false, nil
@@ -1233,18 +1236,6 @@ func persistentJobAdmissionForCapture(jobsDir string, taskLimit, serviceLimit in
 // cannot be established; ordinary admission uses actual ring obligations.
 func legacyUnknownJobReserve() int64 {
 	return int64(maxPersistentJobClaims)*maxJobLogBytes + jobStateOverheadBytes
-}
-
-func jobAuditSafetyReserveAtStartup(cfg config.Config) int64 {
-	return jobAuditSafetyReserveAtStartupContext(context.Background(), cfg)
-}
-func jobAuditSafetyReserveAtStartupContext(ctx context.Context, cfg config.Config) int64 {
-	observed, err := observeJobStorage(ctx, filepath.Join(cfg.StateDir, "jobs"), "")
-	if err != nil {
-		reserve, _ := conservativeJobGrowthReserve(ctx, filepath.Join(cfg.StateDir, "jobs"), "")
-		return reserve
-	}
-	return observed.growthReserve()
 }
 
 func jobStateHasReserve(path string, reserve int64) (bool, int64, error) {
