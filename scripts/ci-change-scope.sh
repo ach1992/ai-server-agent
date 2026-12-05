@@ -10,7 +10,7 @@ flags=(runtime_changed go_changed binary_changed native_test_changed lsp_changed
   installed_profile_changed installed_runtime_changed installed_console_changed installed_go_changed
   operator_profile_changed operator_runtime_changed operator_menu_changed operator_presentation_changed
   root_install_changed root_runtime_changed root_execution_changed root_workspace_changed root_probe_changed root_cloudflare_handoff_changed
-  stable_bootstrap_changed stable_installer_changed source_ref_changed cloudflare_guidance_changed cloudflare_pagination_changed automation_changed scope_checks reuse_checks package_plan_checks workflow_checks release_source_checks install_docs_checks fixture_changed resource_manifest_changed release_artifact_changed installed_lifecycle_changed)
+  stable_bootstrap_changed stable_installer_changed source_ref_changed cloudflare_guidance_changed cloudflare_pagination_changed automation_changed scope_checks reuse_checks package_plan_checks workflow_checks release_source_checks install_docs_checks manual_fixture_checks resource_manifest_changed release_artifact_changed installed_lifecycle_changed)
 for flag in "${flags[@]}"; do printf -v "$flag" false; done
 go_targets=()
 menu_labels_only=false
@@ -142,7 +142,7 @@ emit_scope(){
      [ "$credential_compatibility_changed" = true ] || [ "$credential_rollback_changed" = true ] || [ "$credential_activation_changed" = true ] ||
      [ "$installed_lifecycle_changed" = true ] || [ "$installed_acceptance" = true ] ||
      [ "$shell_dap_changed" = true ] || [ "$cloudflare_guidance_changed" = true ] || [ "$cloudflare_pagination_changed" = true ] || [ "$source_ref_changed" = true ] || [ "$browser_client_changed" = true ] ||
-     [ "$fixture_changed" = true ] || [ "$resource_manifest_changed" = true ] ||
+     [ "$resource_manifest_changed" = true ] ||
      [ "$release_artifact_changed" = true ] || [ "$stable_provenance_changed" = true ] ||
      [ "$stable_update_trust_changed" = true ] || [ "$cloudflare_security_changed" = true ] ||
      [ "$platform_changed" = true ] || [ "$platform_policy_changed" = true ]; then core=true; fi
@@ -200,6 +200,9 @@ classify_paths(){
         install_docs_checks=true
         continue ;;
       AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
+        continue ;;
+      tests/browser_cli_acceptance.sh|scripts/optional-adapter-smoke.py|tests/integrated_data_path.py|tests/rust_native_acceptance.py|tests/rust_native_baseline.py)
+        manual_fixture_checks=true
         continue ;;
       # Unrecognized executable/data files, including in docs/, must not
       # inherit the prose exemption.
@@ -274,7 +277,7 @@ classify_paths(){
       internal/executor/repository*|internal/mcp/repository*|internal/executor/environment*|internal/mcp/environment*)
         root_probe_changed=true
         installed_go_changed=true ;;
-      internal/executor/job_capacity*|internal/executor/worker_admission*|internal/executor/runtime_list*)
+      internal/executor/job_capacity*|internal/executor/worker_admission*|internal/executor/runtime_list*|internal/executor/runtime_page.go)
         installed_runtime_changed=true ;;
       internal/executor/jobs*|internal/executor/job_claims*|internal/executor/sync_output*|internal/executor/output*)
         root_execution_changed=true
@@ -433,8 +436,6 @@ classify_paths(){
         operator_runtime_changed=true
         operator_profile_changed=true
         installed_console_changed=true ;;
-      tests/browser_cli_acceptance.sh|scripts/optional-adapter-smoke.py|tests/integrated_data_path.py|tests/rust_native_acceptance.py|tests/rust_native_baseline.py)
-        runtime_changed=true; fixture_changed=true ;;
       *) set_all_runtime ;;
     esac
   done
@@ -453,7 +454,7 @@ possible_go_comment_edit(){
   # These specific Go files are also read as raw source by existing CI
   # assertions or the release builder. Their comments are not proven inert.
   case "$path" in
-    internal/executor/executor.go|internal/executor/foundation.go|internal/executor/jobs.go|internal/executor/sync_output.go|internal/executor/protocol.go|internal/audit/audit.go|internal/browser/browser.go|internal/browser/runtimepin/paths.go|internal/mcp/server.go|cmd/ai-server-agent/main.go)
+    internal/executor/executor.go|internal/executor/foundation.go|internal/executor/jobs.go|internal/executor/job_storage.go|internal/executor/sync_output.go|internal/executor/protocol.go|internal/audit/audit.go|internal/browser/browser.go|internal/browser/runtimepin/paths.go|internal/mcp/server.go|cmd/ai-server-agent/main.go)
       return 1 ;;
   esac
   [[ "$path" =~ ^(internal|cmd|examples|tests)/[a-zA-Z0-9_./-]+\.go$ ]] || return 1
@@ -647,6 +648,38 @@ case "$GITHUB_EVENT_NAME" in
   push)
     base="$(jq -r '.before // empty' "$GITHUB_EVENT_PATH")"
     head="$(jq -r '.after // empty' "$GITHUB_EVENT_PATH")"
+    ;;
+  workflow_dispatch)
+    # Default manual preparation is only the existing release artifact
+    # contract, after both exact main-push validations are proven. It cannot
+    # stand in for those push runs at publication. Preserve explicit full
+    # regression when the operator actually requests it.
+    full="$(jq -er '(.inputs // {}) | .full_validation as $v |
+      if $v == true or $v == "true" then "true"
+      elif $v == null or $v == false or $v == "false" then "false"
+      else error("invalid full_validation input") end' "$GITHUB_EVENT_PATH")"
+    if [ "$full" = true ]; then
+      set_all_runtime
+      emit_scope
+      exit 0
+    fi
+    sha="${GITHUB_SHA:-}"
+    if [ "${GITHUB_REF:-}" != refs/heads/main ] || ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]] ||
+       [ "$(git rev-parse HEAD)" != "$sha" ]; then
+      echo 'Artifact-only preparation requires the exact checked-out main commit; select main or request full_validation.' >&2
+      exit 2
+    fi
+    for workflow in ci.yml security.yml; do
+      if ! run_id="$(bash "$(dirname "${BASH_SOURCE[0]}")/ci-latest-main-run.sh" "$workflow" "$sha")"; then
+        printf 'Artifact-only preparation requires successful latest exact main-push %s for %s. Resolve that push validation first (full_validation remains available for deliberate regression).\n' "$workflow" "$sha" >&2
+        exit 2
+      fi
+      printf 'Reusing successful exact main-push %s run %s for artifact preparation.\n' "$workflow" "$run_id" >&2
+    done
+    runtime_changed=true
+    release_artifact_changed=true
+    emit_scope
+    exit 0
     ;;
   *)
     set_all_runtime

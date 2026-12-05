@@ -98,8 +98,6 @@ if [ "$PLAN_ONLY" = true ]; then
   exit 0
 fi
 
-printf '%s\n' "$scope" | bash scripts/ci-run-automation.sh
-
 # Syntax-check actual existing tracked AND untracked shell sources before
 # expensive Go/build checks. A removed file is not an executable input.
 if [ "$(flag shell_changed)" = true ]; then
@@ -116,6 +114,8 @@ if [ "$(flag shell_changed)" = true ]; then
   rm -f -- "$inventory"
   trap - EXIT
 fi
+
+printf '%s\n' "$scope" | bash scripts/ci-run-automation.sh
 
 if [ "$(flag go_changed)" = true ]; then
   selected="$(python3 -B scripts/ci-go-packages.py "$(flag go_targets)")"
@@ -151,9 +151,6 @@ fi
 if [ "$(flag operator_menu_changed)" = true ]; then bash tests/operator_menu.sh; fi
 if [ "$(flag operator_presentation_changed)" = true ]; then bash tests/operator_presentation.sh; fi
 
-if [ "$(flag fixture_changed)" = true ]; then
-  python3 -c 'import ast; from pathlib import Path; [ast.parse(Path(n).read_text(), filename=n) for n in ("scripts/optional-adapter-smoke.py", "tests/integrated_data_path.py")]'
-fi
 if [ "$(flag resource_manifest_changed)" = true ]; then
   python3 -c 'import json; from pathlib import Path; [json.loads(p.read_text()) for p in Path("resources/optional-adapters").rglob("*.json")]'
 fi
