@@ -88,6 +88,18 @@ for path in .github/workflows/ci.yml docs/executable.sh new-unknown-root-file.co
   check 'runtime_changed=true go_changed=true browser_flow_changed=true platform_changed=true root_trust_security_changed=true stable_provenance_changed=true' "$path"
 done
 
+# Native Tunnel proof follows the actual privileged lifecycle, not menu
+# presentation or unrelated runtime acceptance.
+for path in update.sh uninstall.sh install.sh tunnel.sh manage.sh ensure-lifecycle-lock.sh tests/openai_tunnel.sh tests/openai_tunnel_native.py tests/openai_tunnel_installed.py; do
+  check 'tunnel_lifecycle_changed=true installed_lifecycle_changed=true arm64_lifecycle_changed=true core_changed=true' "$path"
+done
+for path in update.sh uninstall.sh tests/openai_tunnel_installed.py; do
+  check 'operator_menu_changed=false installed_runtime_changed=false installed_console_changed=false' "$path"
+done
+for path in README.md docs/OPERATIONS.md tests/operator_menu.sh tests/operator_presentation.sh tests/installed_runtime_settings.sh internal/localmcp/client.go; do
+  check 'tunnel_lifecycle_changed=false' "$path"
+done
+
 # Scope independence: each bounded fixture selects its own evidence.
 check 'go_targets=test:internal/browser browser_flow_changed=false core_changed=false' internal/browser/browser_test.go
 check 'go_targets=test:internal/executor installed_runtime_changed=false installed_acceptance=false browser_flow_changed=false terminal_changed=false lsp_changed=false sql_changed=false core_changed=false' internal/executor/capacity_regression_test.go
@@ -190,7 +202,7 @@ sed -i "s/ui_option 1 'Status and health'/ui_option 1 'View status and health'/"
 git -C "$range_tmp" add manage.sh
 git -C "$range_tmp" commit -qm menu-copy
 range_output="$(cd "$range_tmp" && bash "$SCOPE" --range "$manager_base" HEAD)"
-for expected in operator_presentation_changed=true operator_menu_changed=false installed_acceptance=false root_trust_security_changed=false cloudflare_security_changed=false arm64_lifecycle_changed=false; do
+for expected in operator_presentation_changed=true operator_menu_changed=false tunnel_lifecycle_changed=false installed_acceptance=false root_trust_security_changed=false cloudflare_security_changed=false arm64_lifecycle_changed=false; do
   grep -Fxq "$expected" <<<"$range_output"
 done
 copy_head="$(git -C "$range_tmp" rev-parse HEAD)"

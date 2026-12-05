@@ -189,7 +189,7 @@ verify_privileged_install_targets(){
   verify_privileged_install_path "$MANAGE_BIN" file
   verify_privileged_install_path /usr/local/lib directory
   verify_privileged_install_path "$LIB_DIR" directory
-  for installed_helper in manage.sh update.sh uninstall.sh ensure-lifecycle-lock.sh; do
+  for installed_helper in manage.sh tunnel.sh update.sh uninstall.sh ensure-lifecycle-lock.sh; do
     # When the Agent library directory does not yet exist, the helper
     # checks are performed after its secure creation and before writing.
     if [ -d "$LIB_DIR" ]; then
@@ -252,10 +252,10 @@ verify_privileged_search_path(){
 verify_privileged_command_targets(){
   local command_name selected real type_name
   for command_name in \
-    apt-get awk bash base64 cat chmod chown cp curl cut date dirname dpkg env \
+    apt-get awk bash base64 cat chmod chown cmp cp curl cut date dirname dpkg env \
     find flock getent git grep groupadd groupdel head hostname id install jq ln mkdir \
     mktemp mv od openssl readlink rm runuser sed sha256sum sleep sort stat \
-    systemctl tail tar tee timeout tr uname useradd userdel usermod xz; do
+    sync systemctl tail tar tee timeout tr uname useradd userdel usermod xz; do
     type_name="$(builtin type -t -- "$command_name" 2>/dev/null || true)"
     [[ "$type_name" != function && "$type_name" != alias ]] ||
       root_path_violation "Refusing shell override of root command: $command_name"
@@ -478,7 +478,11 @@ verify_privileged_install_targets
 verify_isolated_browser_account_ids
 if [ "$CHECK_ONLY" -eq 1 ]; then log "Compatibility and privileged install-path checks passed: $PRETTY_NAME, $ARCH, systemd available."; exit 0; fi
 
+# OPENAI_TUNNEL_LIFECYCLE_V1: preserve/verify optional managed Tunnel.
 acquire_lifecycle_lock
+if [ -e "$CONTROL_DIR/openai-tunnel-transaction" ] || [ -L "$CONTROL_DIR/openai-tunnel-transaction" ]; then
+  die "Resolve the protected Tunnel transaction with the installed manager Repair before reinstall/update."
+fi
 if [ -s "$CONFIG_FILE" ]; then FRESH_INSTALL=0; fi
 
 export DEBIAN_FRONTEND=noninteractive
@@ -547,6 +551,14 @@ fi
 if [ "$FRESH_INSTALL" -eq 0 ]; then
   PREVIOUS_CREDENTIAL_STORE="$(json_string_value credential_store_file)"
   existing_listen="$(json_string_value listen_address)"
+  if [ "$(jq -r '.active_provider // empty' "$MANAGED_STATE" 2>/dev/null || true)" = openai-tunnel ]; then
+    if [[ "$existing_listen" != 127.0.0.1:* ]] || [ -n "$(json_string_value tls_cert_file)" ] ||
+       [ "${AI_SERVER_AGENT_BIND_MODE:-local}" != local ] ||
+       [ "${AI_SERVER_AGENT_PORT:-${existing_listen##*:}}" != "${existing_listen##*:}" ] ||
+       [ -n "${AI_SERVER_AGENT_TLS_CERT_FILE:-}" ] || [ -n "${AI_SERVER_AGENT_TLS_KEY_FILE:-}" ]; then
+      die "A managed OpenAI Tunnel is selected. Use the installed connection manager to change its listener/topology before reinstalling."
+    fi
+  fi
   if [ -z "${AI_SERVER_AGENT_BIND_MODE+x}" ]; then case "$existing_listen" in 0.0.0.0:*) MODE=public ;; *) MODE=local ;; esac; fi
   if [ -z "${AI_SERVER_AGENT_PORT+x}" ]; then existing_port="${existing_listen##*:}"; [[ "$existing_port" =~ ^[0-9]+$ ]] && PORT="$existing_port"; fi
   [ -n "${AI_SERVER_AGENT_TLS_CERT_FILE+x}" ] || TLS_CERT_FILE="$(json_string_value tls_cert_file)"
@@ -860,6 +872,10 @@ EOF_INSTALLED_LIFECYCLE_PREFLIGHT
       printf 'verify_privileged_install_path %q file\n' "$INSTALL_BIN"
       printf '[ ! -e %q ] || [ -x %q ] || root_path_violation %q\n' \
         "$INSTALL_BIN" "$INSTALL_BIN" "Installed Agent binary is not executable: $INSTALL_BIN"
+      printf 'verify_privileged_install_path %q file\n' "$MANAGE_BIN"
+      printf 'verify_privileged_install_path %q directory\n' "$LIB_DIR"
+      printf 'verify_privileged_install_path %q file\n' "$LIB_DIR/manage.sh"
+      printf 'verify_privileged_install_path %q file\n' "$LIB_DIR/tunnel.sh"
     elif [ "$helper" = ensure-lifecycle-lock.sh ]; then
       # Root Executor startup must verify the active binary before the lock
       # helper performs any filesystem mutation.
@@ -882,8 +898,9 @@ EOF_INSTALLED_LIFECYCLE_PREFLIGHT
 # INSTALLED_PRIVILEGED_LIFECYCLE_TRUST_V1: guarded installed helpers and both systemd startup paths.
 install_helpers(){
   local root="$1"
-  [ -f "$root/manage.sh" ] && [ -f "$root/update.sh" ] && [ -f "$root/uninstall.sh" ] && [ -f "$root/ensure-lifecycle-lock.sh" ] || die "release/source payload is missing management helpers"
+  [ -f "$root/manage.sh" ] && [ -f "$root/tunnel.sh" ] && [ -f "$root/update.sh" ] && [ -f "$root/uninstall.sh" ] && [ -f "$root/ensure-lifecycle-lock.sh" ] || die "release/source payload is missing management helpers"
   install -o root -g root -m 0700 "$root/manage.sh" "$LIB_DIR/manage.sh"
+  install -o root -g root -m 0700 "$root/tunnel.sh" "$LIB_DIR/tunnel.sh"
   install_privileged_lifecycle_helper "$root" update.sh
   install_privileged_lifecycle_helper "$root" uninstall.sh
   install_privileged_lifecycle_helper "$root" ensure-lifecycle-lock.sh
@@ -929,7 +946,7 @@ MANAGE_IMPL=/usr/local/lib/ai-server-agent/manage.sh
 verify_privileged_install_path /usr/local/sbin/ai-server-agent-manage file
 verify_privileged_install_path /usr/local/lib/ai-server-agent directory
 verify_privileged_install_path /usr/local/bin/ai-server-agent file
-for helper in manage.sh update.sh uninstall.sh ensure-lifecycle-lock.sh; do
+for helper in manage.sh tunnel.sh update.sh uninstall.sh ensure-lifecycle-lock.sh; do
   verify_privileged_install_path "/usr/local/lib/ai-server-agent/$helper" file
 done
 LOCK_DIR=/run/lock/ai-server-agent
@@ -1345,11 +1362,12 @@ manage_connection_setup(){
 
 if [ "$NONINTERACTIVE" = "1" ]; then
   case "$SETUP_MODE" in
-    ""|keep) ;;
+    ""|keep) if [ "$(jq -r '.active_provider // empty' "$MANAGED_STATE" 2>/dev/null || true)" = openai-tunnel ]; then "$MANAGE_BIN" tunnel-resume; fi ;;
+    openai-tunnel) "$MANAGE_BIN" configure-openai-tunnel ;;
     local) "$MANAGE_BIN" configure-local ;;
     cloudflare) manage_connection_setup configure-cloudflare ;;
     manual) "$MANAGE_BIN" configure-manual-tls ;;
-    *) die "AI_SERVER_AGENT_SETUP_MODE must be local, cloudflare, manual, keep, or empty" ;;
+    *) die "AI_SERVER_AGENT_SETUP_MODE must be openai-tunnel, local, cloudflare, manual, keep, or empty" ;;
   esac
 elif [ "$FRESH_INSTALL" -eq 1 ] && installer_has_interactive_tty && [ -z "${AI_SERVER_AGENT_BIND_MODE+x}" ]; then
   if ! manage_connection_setup first-run; then
@@ -1357,6 +1375,8 @@ elif [ "$FRESH_INSTALL" -eq 1 ] && installer_has_interactive_tty && [ -z "${AI_S
     warn "Core installation succeeded, but connection setup was not completed. The Agent remains installed and healthy in its last verified mode."
     warn "Resume setup with: sudo ai-server-agent-manage"
   fi
+elif [ "$FRESH_INSTALL" -eq 0 ] && [ "$(jq -r '.active_provider // empty' "$MANAGED_STATE" 2>/dev/null || true)" = openai-tunnel ]; then
+  "$MANAGE_BIN" tunnel-resume
 fi
 
 if [ "$MCP_CREDENTIAL_ORIGIN" = fresh ] && [ "$NONINTERACTIVE" != "1" ] && installer_has_interactive_tty; then

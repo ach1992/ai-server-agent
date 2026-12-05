@@ -148,7 +148,18 @@ if [ "$(flag operator_runtime_changed)" = true ] || [ "$(flag operator_profile_c
     ASA_PROFILE_TEST_BINARY="$fixture/ai-server-agent" bash tests/environment_profiles.sh
   fi
 fi
-if [ "$(flag operator_menu_changed)" = true ]; then bash tests/operator_menu.sh; fi
+if [ "$(flag operator_menu_changed)" = true ]; then
+  bash tests/operator_menu.sh
+fi
+if [ "$(flag tunnel_lifecycle_changed)" = true ]; then
+  if [ "$(id -u)" = 0 ]; then
+    bash tests/openai_tunnel.sh
+  elif command -v unshare >/dev/null && unshare -Ur true 2>/dev/null; then
+    unshare -Ur bash tests/openai_tunnel.sh
+  else
+    echo 'Managed Tunnel permission fixture deferred to disposable CI root runner.'
+  fi
+fi
 if [ "$(flag operator_presentation_changed)" = true ]; then bash tests/operator_presentation.sh; fi
 
 if [ "$(flag resource_manifest_changed)" = true ]; then

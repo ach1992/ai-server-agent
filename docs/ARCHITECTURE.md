@@ -197,6 +197,12 @@ The default local endpoint binds to loopback and remains bearer-authenticated. T
 
 The operator supplies an existing certificate/key pair. The manager validates hostname/key pairing, installs them under `/etc/ai-server-agent/tls`, switches the Agent to public/native TLS, restarts services, and restores the previous local TLS/config state if activation fails.
 
+### Agent-managed OpenAI Secure MCP Tunnel
+
+This optional integration runs a version-pinned official OpenAI narrow Runtime as its own systemd service, with DynamicUser, LoadCredential, root-protected source secrets, local-only MCP target and Unix-domain health socket. Agent protocol, root/worker boundaries and direct authentication are unchanged. The nonsecret provider and Tunnel ID/principal live in managed state, with separate root-only Runtime key and local Authorization header files. The named credential store retains the verifier record. OpenAI grants control who may invoke the shared dedicated Agent principal; Agent does not receive per-user OpenAI attribution. No reverse proxy, public listener, inbound health port, remote CRUD, Admin credential or changes to ports 80/443 are required.
+
+A lifecycle-locked local rollback snapshot covers prior connection/config/credential/secret/unit state, and historical downgrade captures the exact installed lifecycle before handing off to the older installer. Failed handoff restores and verifies that lifecycle before reactivating the Tunnel; an incomplete recovery remains protected and suspended. Native systemd dependencies pull in the enabled Tunnel on core start, but not after explicit disable. Same healthy listener switching preserves core processes. The manager commits after local authentication, Runtime readiness and actual successful polling. Local recovery and remote readiness are distinct. Runtime archive and executable bytes are pinned to reviewed provenance; cached verified payloads are reused. Switching, repair, update, safe uninstall and purge manage only the owned local service. External/operator-managed tunnels are not adopted. See [Operations](OPERATIONS.md#agent-managed-openai-secure-mcp-tunnel).
+
 ### Guided Cloudflare
 
 The Cloudflare path manages only the selected MCP hostname. It may create/reconcile:

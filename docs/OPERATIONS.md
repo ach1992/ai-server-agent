@@ -116,10 +116,11 @@ Services:
 
 A successful core install is independent from public connection setup. The wizard offers:
 
-1. **Cloudflare domain** — guided hostname-scoped HTTPS setup;
-2. **Local/private** — keep the Agent loopback-only;
-3. **Existing certificate** — advanced manual native TLS;
-4. **Configure later** — finish the healthy core installation now and run management later.
+1. **OpenAI Secure MCP Tunnel** — optional Agent-managed official outbound Runtime;
+2. **Cloudflare domain** — guided hostname-scoped HTTPS setup (unchanged default on Enter);
+3. **Local/private** — keep the Agent loopback-only;
+4. **Existing certificate** — advanced manual native TLS;
+0. **Configure later** — finish the healthy core installation now and run management later.
 
 Choosing **Configure later** is not an installation failure.
 
@@ -134,6 +135,33 @@ sudo ai-server-agent-manage
 The interactive manager shows the verified installed build, server identity/purpose and non-secret connection details in its header. Use **0/Back** to leave a menu, **b** to cancel setup inputs before any commit, or **No** to decline a confirmation. An invalid choice stays in the menu. Failed actions report their result and keep the console usable when the manager is still installed. The menus use text-backed semantic signals (`INFO`, `SUCCESS`, `WARNING`, `ERROR`) and consistent choice coloring: cyan navigation/action, yellow for caution, red for destructive operations; `NO_COLOR` and non-TTY output remain readable without ANSI. Verify the actual version/identity shown in the header; repeatable test procedures and limitations are in [Testing](TESTING.md#operator-console--first-run-ux-acceptance); bounded installed-console acceptance completed under [closed Issue #147](https://github.com/ach1992/ai-server-agent/issues/147) and shipped in immutable Stable v0.1.18. Do not repeat its installed fault-injection cases on an occupied host. Run `ai-server-agent-manage help` to inspect the command groups without opening the interactive menu. When a one-line installer streams script bytes through stdin, the interactive flow still detects a real controlling terminal on stdout/stderr; a fully detached or redirected process will not be asked for input. Before interactive runtime/purpose edits or update/repair, the manager asks for explicit confirmation; noninteractive subcommands retain their existing calling contracts.
 
 **Ctrl+C** cancels a running *read-only* view (status/inspection) or a pending menu selection without ending the manager. In contrast, runtime/profile/credential/connection changes, Cloudflare transactions, updates, repair and uninstall may be holding a lifecycle lock, committing configuration, changing remote resources or restarting services. These protected operations **do not accept Ctrl+C cancellation mid-change**, because interruption could bypass rollback/recovery. Cancel at an offered input/confirmation, or let the protected action finish; if it fails, check its recovery/status message before retrying. Closing the terminal, killing the manager, or losing SSH cannot be assumed to roll back an active transaction. For unattended automation, use the documented noninteractive subcommands, whose existing exit/signal contracts are unchanged.
+
+## Agent-managed OpenAI Secure MCP Tunnel
+
+The official narrow Runtime is an optional connection service; no changes to Agent protocol or direct-mode limits. Follow [OpenAI's guide](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) for Tunnel creation and workspace association, then run `sudo ai-server-agent-manage configure-openai-tunnel` (option 1). Supply the existing Tunnel ID and a restricted Runtime API key with Tunnels Read and Use. An Admin key is not needed. The manager uses the current Agent port, keeps the listener on IPv4 loopback, verifies local Bearer auth and preserves other direct named credentials. The separate generated Tunnel principal is shared by permitted remote callers under the OpenAI access-grant model. See [ChatGPT setup](CONNECT_CHATGPT.md#agent-managed-secure-mcp-tunnel).
+
+Noninteractive setup uses the nonsecret ID and an absolute path to a root-owned regular 0600 input file (no symlink/hardlink or writable/untrusted parent directories). Create the file using approved local secret handling, not command-line key material:
+
+```bash
+sudo env AI_SERVER_AGENT_TUNNEL_ID=tunnel_YOUR_ID \
+  AI_SERVER_AGENT_TUNNEL_KEY_FILE=/root/openai-tunnel-key \
+  ai-server-agent-manage configure-openai-tunnel
+```
+
+Replace `tunnel_YOUR_ID` with the actual ID. The noninteractive installer supports `AI_SERVER_AGENT_SETUP_MODE=openai-tunnel` with these inputs. Blank interactive key input or omission of the key-file input reuses the protected key only for the same ID. Reconfigure explicitly to change IDs, rotate the Runtime key or replace a revoked/rotated Tunnel bearer. Repair does not silently re-enable revoked access. The input file remains the operator's responsibility.
+
+The manager stores `runtime-key` and `local-authorization` under `/etc/ai-server-agent/control/openai-tunnel/` (root-only directory 0700, files 0600). The existing verifier store and managed state hold nonsecret metadata/digests, not raw secrets. Other direct Bearer plaintext remains unrecoverable. The Runtime receives service-private credential files via systemd LoadCredential and file references, not raw arguments or environment variables. `ai-server-agent-tunnel.service` runs with a dynamic non-root identity, private Unix health socket, no TCP health listener. The pinned Runtime comes from the reviewed [official release](https://github.com/openai/tunnel-client/releases/tag/v0.0.22), with verified archive and extracted executable hashes for AMD64/ARM64; no full CLI or latest-version auto-install.
+
+Status separates core services, local authentication, process, liveness, readiness and last successful poll. Inspect upgrade advice and non-raw Runtime diagnostics through `sudo journalctl -u ai-server-agent-tunnel.service`. Repair first verifies the core and, if healthy, restarts/revalidates only the Tunnel. A failed activation restores prior local state; an upstream outage/invalid prior key can still leave it unready. A protected transaction remains if local recovery is not verified; reconcile it with Repair before conflicting protected changes. An enabled Tunnel follows core stop/start and recovery through native systemd dependencies; a disabled Tunnel is not reactivated by core start. Switching to Local on the same healthy listener preserves the core processes, configuration and credential store; changes to the listener still activate and verify the core. Switching away retains Tunnel configuration for explicit reselection. Resolve any pending Cloudflare transaction before its dependent Tunnel recovery. Ordinary Cloudflare cleanup first reconciles a pending Tunnel snapshot so restored ownership metadata cannot resurrect resources already removed.
+
+Normal update/reinstall preserves protected configuration and verifies the compatible pinned Runtime. An upstream outage or invalid key is reported as unverified connectivity. Use the connection manager, not a direct installer listener override, to change topology while a Tunnel is selected. The current updater suspends/removes its owned unit before executing a compatible pre-Tunnel target, retaining protected configuration for later explicit reselection. The root-only rollback journal captures the exact prior executable, lifecycle helpers, core units and install-state along with connection state. If a historical installer fails after replacing them, recovery restores and verifies the prior installed lifecycle before reactivating the Tunnel. Incomplete recovery retains the protected journal and leaves the Tunnel suspended rather than starting it with an incompatible manager. If the installed manager was replaced, inspect the retained recovery implementation and its ownership and use:
+
+```bash
+sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /bin/bash -p \
+  /etc/ai-server-agent/control/openai-tunnel-transaction/recovery-manage.sh tunnel-recover
+```
+
+Use this only for the retained legacy-rollback journal. Completed snapshots are detached atomically; interrupted cleanup is reconciled on the next compatible Repair or transaction. Local restoration does not prove remote polling. Safe uninstall removes the owned unit and Runtime, retaining protected configuration/credentials with existing Agent data. Purge removes local secrets and metadata as well. Neither deletes the remote Tunnel object or unrelated external tunnel services. Remote object and key lifecycle remain operator responsibilities.
 
 ## Guided Cloudflare setup
 
@@ -446,7 +474,7 @@ Purge intentionally preserves:
 - `/srv/ai-workspace`
 - the `aiworker` user and group (the Agent-owned `aibrowser` identity is removed on purge)
 
-Purge does **not** silently delete Cloudflare resources. If recorded Cloudflare resources should be removed, run `cloudflare-cleanup` through the supported management path first.
+Purge does **not** silently delete Cloudflare resources or remote OpenAI Tunnel objects. If recorded Cloudflare resources should be removed, run `cloudflare-cleanup` through the supported management path first.
 
 ## Security model
 

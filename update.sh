@@ -85,7 +85,13 @@ load_install_state(){
 load_install_state "$INSTALL_STATE"
 CHANNEL="${AI_SERVER_AGENT_UPDATE_CHANNEL:-${CHANNEL:-source}}"
 case "$CHANNEL" in stable|source) ;; *) cli_error "Invalid update channel: $CHANNEL"; exit 1 ;; esac
-if [ "$PLAN_ONLY" -eq 0 ]; then acquire_lifecycle_lock; fi
+if [ "$PLAN_ONLY" -eq 0 ]; then
+  acquire_lifecycle_lock
+  if [ -e /etc/ai-server-agent/control/openai-tunnel-transaction ] || [ -L /etc/ai-server-agent/control/openai-tunnel-transaction ]; then
+    cli_error "Resolve the protected Tunnel transaction with Repair before updating."
+    exit 1
+  fi
+fi
 
 urlencode_ref(){
   local input="$1" output="" ch hex i
@@ -226,6 +232,54 @@ verify_downloaded_installer_job_storage_compatibility(){
   }
 }
 
+# A historical target cannot remove or recover the new service. Suspend
+# only the exact owned unit after target trust/credential/storage checks.
+# The manager durably snapshots the exact prior installed lifecycle before
+# suspension. Its retained recovery implementation survives helper replacement.
+prepare_tunnel_legacy_target(){
+  local candidate="$1" state=/etc/ai-server-agent/managed.json
+  grep -Fq 'OPENAI_TUNNEL_LIFECYCLE_V1:' "$candidate" && return 0
+  if [ "$(jq -r '.active_provider // empty' "$state" 2>/dev/null || true)" != openai-tunnel ]; then
+    [ -f /etc/systemd/system/ai-server-agent-tunnel.service ] &&
+      [ ! -L /etc/systemd/system/ai-server-agent-tunnel.service ] &&
+      grep -Fxq '# AI Server Agent managed OpenAI Secure MCP Tunnel v1' /etc/systemd/system/ai-server-agent-tunnel.service || return 0
+  fi
+  /usr/local/sbin/ai-server-agent-manage tunnel-legacy-prepare
+  LEGACY_TUNNEL=1
+}
+run_legacy_tunnel_recovery(){
+  local journal=/etc/ai-server-agent/control/openai-tunnel-transaction file mode
+  [ "$(readlink -f -- "$journal")" = "$journal" ] &&
+    [ -d "$journal" ] && [ ! -L "$journal" ] &&
+    [ "$(stat -c '%u:%g:%a' "$journal")" = 0:0:700 ] || return 1
+  for file in "$journal/recovery-manage.sh" "$journal/tunnel.sh"; do
+    [ -f "$file" ] && [ ! -L "$file" ] &&
+      [ "$(stat -c '%u:%g:%h' "$file")" = 0:0:1 ] || return 1
+    mode="$(stat -c '%a' "$file")" || return 1
+    [[ "$mode" =~ ^[0-7]{3}$ ]] && (( (8#$mode & 0022) == 0 )) || return 1
+  done
+  /bin/bash -p "$journal/recovery-manage.sh" "$@"
+}
+run_target_installer(){
+  local rc=0
+  if "$@"; then
+    if [ "$LEGACY_TUNNEL" = 1 ]; then
+      run_legacy_tunnel_recovery tunnel-legacy-commit || return 1
+      cli_message INFO "Older Agent installed; Tunnel service removed locally, configuration retained for a compatible reinstall."
+    fi
+  else
+    rc=$?
+    if [ "$LEGACY_TUNNEL" = 1 ]; then
+      if run_legacy_tunnel_recovery tunnel-recover; then
+        cli_message WARNING "Target install failed; previous installed lifecycle and local Tunnel configuration were recovered; inspect status for upstream readiness."
+      else
+        cli_error "Target install failed and Tunnel recovery is unverified. The root-only snapshot and recovery implementation remain under /etc/ai-server-agent/control/openai-tunnel-transaction; see the operator guide."
+      fi
+    fi
+    return "$rc"
+  fi
+}
+LEGACY_TUNNEL=0
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 if [ "$CHANNEL" = "stable" ]; then
   release_json="$(verified_stable_release_json "$TARGET_VERSION")"
@@ -276,9 +330,10 @@ if [ "$CHANNEL" = "stable" ]; then
   chmod +x "$TMP/install.sh"
   verify_downloaded_installer_credential_compatibility "$TMP/install.sh"
   verify_downloaded_installer_job_storage_compatibility "$TMP/install.sh"
+  prepare_tunnel_legacy_target "$TMP/install.sh"
   AI_SERVER_AGENT_NONINTERACTIVE=1 \
   AI_SERVER_AGENT_SETUP_MODE=keep \
-    bash "$TMP/install.sh"
+    run_target_installer bash "$TMP/install.sh"
 else
   curl -fsSLG \
     -H 'Accept: application/vnd.github.raw+json' \
@@ -289,12 +344,13 @@ else
   chmod +x "$TMP/install.sh"
   verify_downloaded_installer_credential_compatibility "$TMP/install.sh"
   verify_downloaded_installer_job_storage_compatibility "$TMP/install.sh"
+  prepare_tunnel_legacy_target "$TMP/install.sh"
   AI_SERVER_AGENT_VERSION="$TARGET_VERSION" \
   AI_SERVER_AGENT_REF="$TARGET_REF" \
   AI_SERVER_AGENT_TRACK_REF="$TARGET_TRACK_REF" \
   AI_SERVER_AGENT_NONINTERACTIVE=1 \
   AI_SERVER_AGENT_SETUP_MODE=keep \
-    bash "$TMP/install.sh"
+    run_target_installer bash "$TMP/install.sh"
 fi
 
 sleep 1
