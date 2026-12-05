@@ -64,23 +64,40 @@ tunnel_unit_owned(){
     grep -Fxq "$TUNNEL_MARKER" "$TUNNEL_UNIT"
 }
 tunnel_unit_available(){
-  local fragment
+  local fragment load
   [ -d "$(dirname "$TUNNEL_UNIT")" ] && [ ! -L "$(dirname "$TUNNEL_UNIT")" ] &&
     [ "$(stat -c '%u' "$(dirname "$TUNNEL_UNIT")")" = 0 ] &&
     [ -z "$(find "$(dirname "$TUNNEL_UNIT")" -maxdepth 0 -perm /022 -print)" ] || return 1
   fragment="$(systemctl show -p FragmentPath --value "$TUNNEL_SERVICE")" || return 1
   if [ -e "$TUNNEL_UNIT" ] || [ -L "$TUNNEL_UNIT" ]; then
-    tunnel_unit_owned && { [ -z "$fragment" ] || [ "$fragment" = "$TUNNEL_UNIT" ]; }
-  else
-    [ -z "$fragment" ]
+    tunnel_unit_owned || return 1
+    if [ "$fragment" = "$TUNNEL_UNIT" ]; then return 0; fi
   fi
+  # An active/transient same-name unit can have no file fragment. Only a
+  # positively absent and quiescent native unit is available for adoption.
+  load="$(systemctl show -p LoadState --value "$TUNNEL_SERVICE")" || return 1
+  [ -z "$fragment" ] && [ "$load" = not-found ] && tunnel_quiescent
+}
+# A unit rejected by systemd's parser is already stopped, but
+# systemctl stop/disable --now can return 5 for that never-loaded unit.
+# Verify actual quiescence independently of parser/load success.
+tunnel_quiescent(){
+  local state main control job
+  state="$(systemctl show -p ActiveState --value "$TUNNEL_SERVICE")" || return 1
+  case "$state" in inactive|failed) ;; *) return 1;; esac
+  main="$(systemctl show -p MainPID --value "$TUNNEL_SERVICE")" || return 1
+  control="$(systemctl show -p ControlPID --value "$TUNNEL_SERVICE")" || return 1
+  job="$(systemctl show -p Job --value "$TUNNEL_SERVICE")" || return 1
+  [ "$main" = 0 ] && [ "$control" = 0 ] && { [ -z "$job" ] || [ "$job" = 0 ]; }
 }
 tunnel_stop_owned(){
   tunnel_unit_available || { warn "Tunnel unit name is occupied by an unowned or unsafe unit; left untouched."; return 1; }
   if [ ! -e "$TUNNEL_UNIT" ]; then return 0; fi
-  systemctl disable --now "$TUNNEL_SERVICE" || return 1
-  case "$(systemctl is-active "$TUNNEL_SERVICE" 2>/dev/null || true)" in inactive|failed) ;; *) return 1;; esac
-  [ "$(systemctl show -p MainPID --value "$TUNNEL_SERVICE")" = 0 ] || return 1
+  systemctl disable "$TUNNEL_SERVICE" || return 1
+  if ! tunnel_quiescent; then
+    systemctl stop "$TUNNEL_SERVICE" || return 1
+  fi
+  tunnel_quiescent || return 1
   case "$(systemctl is-enabled "$TUNNEL_SERVICE" 2>/dev/null || true)" in disabled|static) return 0;; *) return 1;; esac
 }
 tunnel_pin(){
@@ -262,7 +279,7 @@ UMask=0077
 LoadCredential=runtime-key:$TUNNEL_DIR/runtime-key
 LoadCredential=local-authorization:$TUNNEL_DIR/local-authorization
 ExecStartPre=/usr/bin/sha256sum -c $TUNNEL_PAYLOAD/SHA256SUMS
-ExecStart=$TUNNEL_BIN run --control-plane.base-url=https://api.openai.com --control-plane.tunnel-id=$id --control-plane.api-key=file:%d/runtime-key --mcp.server-url=url=http://127.0.0.1:$port/mcp,channel=main "--mcp.extra-headers=Authorization: file:%d/local-authorization" "--mcp.discovery-extra-headers=Authorization: file:%d/local-authorization" --mcp.oauth-discovery=disabled --mcp.startup-wait-timeout=60s --health.unix-socket=$TUNNEL_SOCKET --log.http-raw-unsafe=false
+ExecStart=$TUNNEL_BIN run --control-plane.base-url=https://api.openai.com --control-plane.tunnel-id=$id --control-plane.api-key=file:\${CREDENTIALS_DIRECTORY}/runtime-key --mcp.server-url=url=http://127.0.0.1:$port/mcp,channel=main "--mcp.extra-headers=Authorization: file:\${CREDENTIALS_DIRECTORY}/local-authorization" "--mcp.discovery-extra-headers=Authorization: file:\${CREDENTIALS_DIRECTORY}/local-authorization" --mcp.oauth-discovery=disabled --mcp.startup-wait-timeout=60s --health.unix-socket=$TUNNEL_SOCKET --log.http-raw-unsafe=false
 Restart=always
 RestartSec=2
 
@@ -412,8 +429,10 @@ tunnel_restore(){
     fi
   done
   systemctl daemon-reload || return 1
-  if [ "$changed" = yes ]; then credential_restart_and_wait || return 1; fi
-  credential_health || return 1
+  if [ "$changed" = yes ] || ! systemctl is-active --quiet ai-server-agent.service || ! credential_health; then
+    credential_restart_and_wait || return 1
+  fi
+  systemctl is-active --quiet ai-server-agent.service && credential_health || return 1
   if [ "$(cat "$TUNNEL_TXN/was-enabled")" = yes ]; then systemctl enable "$TUNNEL_SERVICE" || return 1; fi
   if [ "$(cat "$TUNNEL_TXN/was-active")" = yes ]; then
     if token="$(tunnel_local_token)" && tunnel_verify_local "$token"; then
@@ -446,8 +465,11 @@ tunnel_start_verify(){
   local id="$1" port="$2" token="$3"
   tunnel_verify_local "$token" || die "Local MCP authentication/initialize was not verified."
   tunnel_write_unit "$id" "$port" || die "Could not stage the protected Tunnel service."
-  systemctl daemon-reload
-  systemctl enable --now "$TUNNEL_SERVICE"
+  systemctl daemon-reload || die "Could not reload the generated Tunnel unit."
+  if ! systemctl enable --now "$TUNNEL_SERVICE"; then
+    tunnel_process_status
+    die "Could not activate the generated Tunnel unit. Inspect its native systemd diagnostics."
+  fi
   if ! tunnel_wait_ready; then
     tunnel_process_status
     die "Tunnel readiness or a successful OpenAI poll was not verified. Check Tunnel ID, Runtime API key, permissions and outbound HTTPS."

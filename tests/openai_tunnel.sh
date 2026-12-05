@@ -65,14 +65,19 @@ systemctl(){
     show:-p)
       case "$3" in
         FragmentPath) if [ -f "$TUNNEL_UNIT" ]; then printf '%s\n' "$TUNNEL_UNIT"; fi ;;
+        LoadState) if [ -f "$TUNNEL_UNIT" ] || [ -e "$TMP/transient" ]; then echo loaded; else echo not-found; fi ;;
         MainPID) if [ -e "$TMP/active" ]; then echo 12345; else echo 0; fi ;;
+        ControlPID) echo 0 ;;
+        Job) if [ -e "$TMP/queued" ]; then echo 123; fi ;;
+        ActiveState) if [ -e "$TMP/active" ]; then echo active; else echo inactive; fi ;;
         *) return 1 ;;
       esac ;;
-    is-active:--quiet) [ -e "$TMP/active" ] ;;
+    is-active:--quiet) if [ "$3" = "$TUNNEL_SERVICE" ]; then [ -e "$TMP/active" ]; else return 0; fi ;;
     is-active:*) if [ -e "$TMP/active" ]; then echo active; else echo inactive; return 3; fi ;;
     is-enabled:--quiet) [ -e "$TMP/enabled" ] ;;
     is-enabled:*) if [ -e "$TMP/enabled" ]; then echo enabled; else echo disabled; return 1; fi ;;
-    disable:--now) rm -f "$TMP/active" "$TMP/enabled" ;;
+    disable:*) rm -f "$TMP/enabled" ;;
+    stop:*) [ ! -e "$TMP/bad-setting" ] || return 5; rm -f "$TMP/active" "$TMP/queued" ;;
     enable:--now) touch "$TMP/active" "$TMP/enabled" ;;
     enable:*) touch "$TMP/enabled" ;;
     start:*) touch "$TMP/active" ;;
@@ -92,6 +97,9 @@ printf 'external unit\n' > "$TUNNEL_UNIT"; chmod 644 "$TUNNEL_UNIT"
 if (configure_openai_tunnel) > "$TMP/foreign.log" 2>&1; then echo 'foreign unit adopted' >&2; exit 1; fi
 grep -Fxq 'external unit' "$TUNNEL_UNIT"
 rm "$TUNNEL_UNIT"
+touch "$TMP/transient"
+if (configure_openai_tunnel) > "$TMP/foreign.log" 2>&1; then echo 'foreign transient unit adopted' >&2; exit 1; fi
+rm "$TMP/transient"
 
 configure_openai_tunnel > "$TMP/configure.log"
 tunnel_active
@@ -108,6 +116,21 @@ grep -qF -- '--health.unix-socket=' "$TUNNEL_UNIT"
 grep -qF -- 'DynamicUser=yes' "$TUNNEL_UNIT"
 grep -qF -- 'LoadCredential=local-authorization:' "$TUNNEL_UNIT"
 grep -qF -- 'LoadCredential=runtime-key:' "$TUNNEL_UNIT"
+grep -qF -- 'file:${CREDENTIALS_DIRECTORY}/runtime-key' "$TUNNEL_UNIT"
+grep -qF -- 'file:${CREDENTIALS_DIRECTORY}/local-authorization' "$TUNNEL_UNIT"
+! grep -qF -- 'file:%d/' "$TUNNEL_UNIT"
+# A parser-rejected, never-loaded unit cannot be stopped on systemd 249.
+# Still prove no running/queued process and disabled state before cleanup.
+rm -f "$TMP/active"
+touch "$TMP/bad-setting"
+tunnel_stop_owned
+[ ! -e "$TMP/enabled" ]
+touch "$TMP/queued"
+if tunnel_stop_owned; then echo 'queued stop incorrectly accepted' >&2; exit 1; fi
+rm "$TMP/bad-setting"
+tunnel_stop_owned
+[ ! -e "$TMP/queued" ]
+systemctl enable --now "$TUNNEL_SERVICE"
 ! grep -qF -- 'synthetic-runtime-key' "$TUNNEL_UNIT" "$MANAGED_STATE" "$CREDENTIAL_STORE" "$TMP/configure.log"
 ! grep -qF -- "$token" "$TUNNEL_UNIT" "$MANAGED_STATE" "$CREDENTIAL_STORE" "$TMP/configure.log"
 [ "$(grep -c '^agent-restart$' "$TMP/events")" = 1 ]

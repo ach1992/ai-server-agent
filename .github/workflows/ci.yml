@@ -777,6 +777,10 @@ jobs:
           sudo test -x /usr/local/lib/ai-server-agent/update.sh
           sudo test -x /usr/local/lib/ai-server-agent/ensure-lifecycle-lock.sh
           sudo jq -e '.channel == "source" and .version == "source"' /etc/ai-server-agent/control/install-state.json >/dev/null
+          if [ "${{ needs.change-scope.outputs.operator_menu_changed }}" = true ]; then
+            sudo env ASA_DISPOSABLE_TUNNEL_ACCEPTANCE=1 ASA_TUNNEL_LEGACY_ACCEPTANCE=1 python3 -B tests/openai_tunnel_installed.py
+            sudo env AI_SERVER_AGENT_BINARY=/run/asa-trusted-source-bin/ai-server-agent AI_SERVER_AGENT_NONINTERACTIVE=1 bash install.sh
+          fi
           # R2: real operator configuration followed by normal state-preserving
           # installer invocation, using the already-built exact-source binary.
           identity_before="$(sudo jq -c '[.listen_address,.mcp_path,.auth_mode,.credential_store_file,.tls_cert_file,.tls_key_file,.instance_id]' /etc/ai-server-agent/config.json)"
@@ -1310,9 +1314,6 @@ jobs:
           if [ "${{ needs.change-scope.outputs.installed_console_changed }}" = true ]; then
             printf 'INSTALLED_ACCEPTANCE_STAGE=console START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             ASA_DISPOSABLE_OPERATOR_ACCEPTANCE=1 bash tests/installed_operator_console.sh
-          fi
-          if [ "${{ needs.change-scope.outputs.operator_menu_changed }}" = true ]; then
-            sudo env ASA_DISPOSABLE_TUNNEL_ACCEPTANCE=1 python3 -B tests/openai_tunnel_installed.py
           fi
           unset profile_bearer
           rm -f -- "$profile_credential_log"
