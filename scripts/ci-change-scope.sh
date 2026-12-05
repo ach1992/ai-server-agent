@@ -277,6 +277,17 @@ classify_paths(){
       internal/executor/repository*|internal/mcp/repository*|internal/executor/environment*|internal/mcp/environment*)
         root_probe_changed=true
         installed_go_changed=true ;;
+      internal/localmcp/*.go|internal/executor/local_mcp.go)
+        # The local client is consumed by the worker-side MCP implementation,
+        # not by the unrelated installer, Browser or SQL/LSP runtimes. Go's
+        # import graph selects every downstream package; the real root proof
+        # and installed MCP identity/catalog/call/cleanup prove its boundary.
+        root_execution_changed=true
+        installed_runtime_changed=true ;;
+      internal/mcp/local_mcp.go)
+        # Public Local MCP registration/forwarding is exercised by the
+        # installed authenticated runtime fixture and affected Go tests.
+        installed_runtime_changed=true ;;
       internal/executor/job_capacity*|internal/executor/worker_admission*|internal/executor/runtime_list*|internal/executor/runtime_page.go)
         installed_runtime_changed=true ;;
       internal/executor/jobs*|internal/executor/job_claims*|internal/executor/sync_output*|internal/executor/output*)

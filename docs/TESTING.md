@@ -70,7 +70,12 @@ an unhandled check flag is an error. Manual Python and shell fixture edits
 receive syntax checks in that same lightweight consumer, including both
 Rust native fixtures. They do not allocate a product build or a separate
 core acceptance runner. The optional resource JSON manifests retain
-their affected-package validation. README/Operations edits run only a
+their affected-package validation. The worker Local MCP client uses
+affected Go packages, the real root worker-identity proof and installed
+Local MCP runtime acceptance. Changes confined to public Local MCP
+registration/forwarding use affected Go packages and installed runtime
+acceptance; shared protocol or broker changes still select their broader
+dependencies. README/Operations edits run only a
 focused literal installer-command trust check in the existing classifier,
 not Stable provisioning or product tests. Local dirty classification preserves
 staged/unstaged modes and actual file types and syntax-checks new shell inputs;

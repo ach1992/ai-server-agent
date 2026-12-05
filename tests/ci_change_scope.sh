@@ -72,6 +72,12 @@ for path in tests/integrated_data_path.py tests/rust_native_acceptance.py tests/
   check 'manual_fixture_checks=true runtime_changed=false core_changed=false go_changed=false shell_changed=false root_trust_security_changed=false' "$path"
 done
 check 'go_targets=test:internal/executor root_execution_changed=true root_trust_security_changed=true core_changed=false' internal/executor/program_test.go
+for path in internal/localmcp/client.go internal/executor/local_mcp.go; do
+  check "go_targets=source:${path%/*} binary_changed=true installed_runtime_changed=true root_execution_changed=true root_trust_security_changed=true browser_flow_changed=false lsp_changed=false sql_changed=false terminal_changed=false transfer_changed=false installed_lifecycle_changed=false credential_changed=false root_install_changed=false platform_changed=false" "$path"
+done
+check 'go_targets=source:internal/mcp installed_runtime_changed=true root_execution_changed=false root_trust_security_changed=false browser_flow_changed=false lsp_changed=false sql_changed=false installed_lifecycle_changed=false credential_changed=false' internal/mcp/local_mcp.go
+# A mixed change to the shared broker must not inherit Local MCP's narrower route.
+check 'browser_flow_changed=true lsp_changed=true terminal_changed=true transfer_changed=true sql_changed=true root_trust_security_changed=true installed_lifecycle_changed=true' internal/localmcp/client.go internal/executor/sessions.go
 check 'runtime_changed=true automation_changed=true go_changed=true go_targets=all lsp_changed=true browser_flow_changed=true platform_changed=true arm64_lifecycle_changed=true cloudflare_security_changed=true root_trust_security_changed=true stable_provenance_changed=true stable_update_trust_changed=true' scripts/ci-change-scope.sh
 for path in .github/workflows/ci.yml docs/executable.sh new-unknown-root-file.conf internal/new-security-unknown/file.go; do
   check 'runtime_changed=true go_changed=true browser_flow_changed=true platform_changed=true root_trust_security_changed=true stable_provenance_changed=true' "$path"
