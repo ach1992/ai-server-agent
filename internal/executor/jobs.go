@@ -281,7 +281,7 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 	}
 
 	captureBytes := int64(s.cfg.EffectiveRuntime().EffectiveJobCaptureMiB()) << 20
-	if blocked = s.checkPersistentJobAdmission(jobsDir, req.Kind, captureBytes, req.hasSeparateJobStreams(), ""); blocked != nil {
+	if blocked = s.checkPersistentJobAdmission(jobsDir, req.Kind, captureBytes, req.hasSeparateJobStreams(), "", req.planMetadataBytes()); blocked != nil {
 		return *blocked
 	}
 
@@ -467,7 +467,7 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 	if captureBytes == 0 {
 		captureBytes = maxJobLogBytes
 	}
-	if blocked := s.checkPersistentJobAdmission(jobsDir, kind, captureBytes, req.hasSeparateJobStreams(), claim.JobID); blocked != nil {
+	if blocked := s.checkPersistentJobAdmission(jobsDir, kind, captureBytes, req.hasSeparateJobStreams(), claim.JobID, req.planMetadataBytes()); blocked != nil {
 		blocked.JobID = claim.JobID
 		blocked.IdempotentReplay = true
 		return *blocked
@@ -1149,6 +1149,10 @@ func terminalJobResponse(status, jobID string) Response {
 // Corrupt/missing extension evidence affects this job's result, not admission
 // of unrelated Bash jobs by either version.
 func (s *Server) jobTerminalResponse(statusPath, status, jobID string) Response {
+	return s.jobTerminalResponseForRequest(statusPath, status, jobID, Request{JobID: jobID})
+}
+
+func (s *Server) jobTerminalResponseForRequest(statusPath, status, jobID string, req Request) Response {
 	resp := terminalJobResponse(status, jobID)
 	if !resp.OK {
 		return resp
@@ -1165,7 +1169,7 @@ func (s *Server) jobTerminalResponse(statusPath, status, jobID string) Response 
 		if !found {
 			return unknownJobLaunchResponse(jobID, "protected plan claim unavailable; aggregate completion cannot be proven")
 		}
-		return s.attachPlanStatus(resp, Request{JobID: jobID}, c)
+		return s.attachPlanStatus(resp, req, c)
 	}
 	if os.IsNotExist(err) {
 		if _, statErr := os.Lstat(paths.stderr); os.IsNotExist(statErr) {
@@ -1242,11 +1246,11 @@ func persistentJobAdmissionResponseWithReserveCheckAndLimits(jobsDir string, tas
 	return persistentJobAdmissionForCapture(jobsDir, taskLimit, serviceLimit, kind, maxJobLogBytes, 1, "", reserveCheck)
 }
 
-func (s *Server) checkPersistentJobAdmission(jobsDir, kind string, capture int64, program bool, excludeID string) *Response {
-	return persistentJobAdmissionForCapture(jobsDir, s.persistentTaskCapacity(), s.persistentServiceCapacity(), kind, capture, jobStreamCount(program), excludeID, jobStateHasReserve)
+func (s *Server) checkPersistentJobAdmission(jobsDir, kind string, capture int64, program bool, excludeID string, metadata ...int64) *Response {
+	return persistentJobAdmissionForCapture(jobsDir, s.persistentTaskCapacity(), s.persistentServiceCapacity(), kind, capture, jobStreamCount(program), excludeID, jobStateHasReserve, metadata...)
 }
 
-func persistentJobAdmissionForCapture(jobsDir string, taskLimit, serviceLimit int, kind string, capture int64, streams int, excludeID string, reserveCheck func(string, int64) (bool, int64, error)) *Response {
+func persistentJobAdmissionForCapture(jobsDir string, taskLimit, serviceLimit int, kind string, capture int64, streams int, excludeID string, reserveCheck func(string, int64) (bool, int64, error), metadata ...int64) *Response {
 	if taskLimit < 1 || taskLimit > maxActivePersistentJobs {
 		taskLimit = config.DefaultRuntimeSettings().PersistentTaskSlots
 	}
@@ -1274,13 +1278,16 @@ func persistentJobAdmissionForCapture(jobsDir string, taskLimit, serviceLimit in
 		return &resp
 	}
 	reserve := jobStorageAdd(counts.growthReserve(), (capture+jobLogHeaderSize)*int64(streams))
+	for _, size := range metadata {
+		reserve = jobStorageAdd(reserve, size)
+	}
 	ok, free, err := reserveCheck(jobsDir, reserve)
 	if err != nil {
 		resp := jobStateError("job_state_unavailable", err)
 		return &resp
 	}
 	if !ok {
-		return &Response{Error: fmt.Sprintf("job state filesystem has %d bytes available; %d required for existing growth, the requested rings and safety overhead", free, reserve), ReasonCode: "resource_limit", ErrorCode: "resource_limit", ErrorClass: "resource", Retryable: true, Status: "disk_pressure"}
+		return &Response{Error: fmt.Sprintf("job state filesystem has %d bytes available; %d required for existing growth, the requested rings, metadata and safety overhead", free, reserve), ReasonCode: "resource_limit", ErrorCode: "resource_limit", ErrorClass: "resource", Retryable: true, Status: "disk_pressure"}
 	}
 	return nil
 }
@@ -1521,6 +1528,23 @@ func cleanupExpiredProgramExtensionsContext(ctx context.Context, jobsDir string,
 		if !expired {
 			continue
 		}
+		// A surviving plan claim is recovery evidence even when the primary
+		// files disappeared unexpectedly. Ordinary set expiry removes the
+		// claim and files together; orphan cleanup must not erase this prefix.
+		if strings.HasSuffix(name, ".plan-manifest") || strings.HasSuffix(name, ".plan-journal") {
+			claim, _, found, err := findJobClaimForID(filepath.Join(jobsDir, "claims"), id)
+			if err != nil {
+				return err
+			}
+			if found && claim.PlanStages > 0 && claim.State != "failed" {
+				continue
+			}
+		} else if _, err := os.Lstat(paths.planManifest); err == nil {
+			// Let the plan-specific path decide whether the set is an orphan.
+			continue
+		} else if !os.IsNotExist(err) {
+			return err
+		}
 		active, err := jobUnitActiveContext(ctx, id)
 		if err != nil {
 			return err
@@ -1610,6 +1634,10 @@ func retainedArtifactResponse(jobID string) Response {
 // Terminal status is numeric runner exit evidence. The affirmative stop is
 // separately recorded in the protected, atomically replaced Executor claim.
 func (s *Server) jobTerminalReplayResponse(statusPath, jobID string) (Response, bool) {
+	return s.jobTerminalReplayResponseForRequest(statusPath, jobID, Request{JobID: jobID})
+}
+
+func (s *Server) jobTerminalReplayResponseForRequest(statusPath, jobID string, req Request) (Response, bool) {
 	status, _, err := s.readJobStatusValue(statusPath)
 	if err != nil && !os.IsNotExist(err) {
 		return jobStateError("job_status_unavailable", err), true
@@ -1642,7 +1670,7 @@ func (s *Server) jobTerminalReplayResponse(statusPath, jobID string) (Response, 
 		return jobStateError("job_status_unavailable", err), true
 	}
 	if status != "" && status != jobStatusUnknown && status != jobStatusStopped {
-		return s.jobTerminalResponse(statusPath, status, jobID), true
+		return s.jobTerminalResponseForRequest(statusPath, status, jobID, req), true
 	}
 	if verified {
 		return verifiedJobStopResponse(jobID), true

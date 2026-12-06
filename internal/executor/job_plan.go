@@ -97,6 +97,13 @@ func isStartJobAction(action string) bool {
 	return action == "start_job" || action == JobPlanStartAction
 }
 
+func (req Request) planMetadataBytes() int64 {
+	if req.Plan == nil {
+		return 0
+	}
+	return planMetadataSize(len(req.Plan.Stages))
+}
+
 func planMetadataSize(count int) int64 {
 	return int64(count) * (planManifestSize + 2*planEventSize)
 }

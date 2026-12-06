@@ -432,7 +432,7 @@ func (s *Server) jobStatus(req Request) Response {
 	}
 	// Retained plan metadata is identified by the protected claim. Existing
 	// raw Job ID access is intentionally unchanged.
-	if resp.JobPlan != nil && req.StageAfter == 0 && req.Limit == 0 && req.StageID == "" {
+	if resp.JobPlan != nil {
 		return resp
 	}
 	if resp.Status != "completed" || req.Action == JobPlanStatusAction || resp.JobPlan != nil {
@@ -466,7 +466,7 @@ func (s *Server) jobStatusBase(req Request) Response {
 	defer s.jobsMu.Unlock()
 	jobsDir := filepath.Join(s.cfg.StateDir, "jobs")
 	paths := jobPathsFor(jobsDir, id)
-	if terminal, found := s.jobTerminalReplayResponse(paths.status, id); found {
+	if terminal, found := s.jobTerminalReplayResponseForRequest(paths.status, id, req); found {
 		return terminal
 	}
 
@@ -493,7 +493,7 @@ func (s *Server) jobStatusBase(req Request) Response {
 			if err := removeTerminalCommandHandoff(paths.command); err != nil {
 				return jobStateError("job_status_unavailable", err)
 			}
-			terminal, _ := s.jobTerminalReplayResponse(paths.status, id)
+			terminal, _ := s.jobTerminalReplayResponseForRequest(paths.status, id, req)
 			return terminal
 		}
 	}

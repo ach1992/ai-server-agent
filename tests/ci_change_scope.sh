@@ -68,7 +68,7 @@ check 'runtime_changed=false automation_changed=true scope_checks=false reuse_ch
 check 'runtime_changed=false automation_changed=true scope_checks=false reuse_checks=false package_plan_checks=true' scripts/ci-go-packages.py
 check 'runtime_changed=false automation_changed=true scope_checks=true reuse_checks=false package_plan_checks=false' scripts/dev-check.sh
 check 'resource_manifest_changed=true go_changed=true go_targets=test:internal/systemexec binary_changed=false browser_flow_changed=false lsp_changed=false root_trust_security_changed=false' resources/optional-adapters/profiles/linux-amd64/rust-lsp.json
-for path in tests/integrated_data_path.py tests/rust_native_acceptance.py tests/rust_native_baseline.py tests/browser_cli_acceptance.sh scripts/optional-adapter-smoke.py; do
+for path in tests/integrated_data_path.py tests/job_plan_acceptance.py tests/rust_native_acceptance.py tests/rust_native_baseline.py tests/browser_cli_acceptance.sh scripts/optional-adapter-smoke.py; do
   check 'manual_fixture_checks=true runtime_changed=false core_changed=false go_changed=false shell_changed=false root_trust_security_changed=false' "$path"
 done
 check 'go_targets=test:internal/executor root_execution_changed=true root_trust_security_changed=true core_changed=false' internal/executor/program_test.go
@@ -497,7 +497,7 @@ grep -Fq 'syntax error' <<< "$broken"
 rm "$local_repo/tests/untracked-broken.sh"
 # Every real manual fixture is syntax-checked by the common consumer; changing only
 # a fixture must not require a product build or a hosted behavioral suite.
-for fixture in tests/browser_cli_acceptance.sh scripts/optional-adapter-smoke.py tests/integrated_data_path.py tests/rust_native_acceptance.py tests/rust_native_baseline.py; do
+for fixture in tests/browser_cli_acceptance.sh scripts/optional-adapter-smoke.py tests/integrated_data_path.py tests/job_plan_acceptance.py tests/rust_native_acceptance.py tests/rust_native_baseline.py; do
   cp "$ROOT/$fixture" "$local_repo/$fixture"
 done
 manual_plan="$(bash "$SCOPE" --files tests/rust_native_acceptance.py)"

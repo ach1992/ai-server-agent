@@ -121,7 +121,7 @@ type JobStatusInput struct {
 	JobID   string `json:"job_id" jsonschema:"Persistent job id"`
 	StageID string `json:"stage_id,omitempty" jsonschema:"Select one exact plan stage instead of a page"`
 	After   int    `json:"after,omitempty" jsonschema:"Stage ordinal after which to resume the plan page (use job_plan.next_after)"`
-	Limit   int    `json:"limit,omitempty" jsonschema:"Requested stage receipts per page; response budget may yield fewer"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"Omit for compact summary; positive receipt page size; response budget may yield fewer"`
 }
 type JobOutputInput struct {
 	StageID string `json:"stage_id,omitempty" jsonschema:"Optional plan stage; offset remains absolute in its logical job stream"`
@@ -430,7 +430,7 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Reconcile job or retained artifact. completed has exit evidence; stopped is verified; unknown proves no completion. Plans return counts and paged receipts; select stage_id or continue after. artifact_available is non-process data.", Annotations: annotations(false, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Reconcile job or retained artifact. completed has exit evidence; stopped is verified; unknown proves no completion. Plans default to counts; select stage_id or set limit for receipts. artifact_available is non-process data.", Annotations: annotations(false, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobStatusInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			action := "job_status"
 			if input.StageID != "" || input.After != 0 || input.Limit != 0 {

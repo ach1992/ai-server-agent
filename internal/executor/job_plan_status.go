@@ -133,7 +133,7 @@ func (s *Server) readPlanStatus(c jobClaim, lifecycle string, after, limit int, 
 	if after < 0 || after > c.PlanStages || limit < 0 || (selected != "" && (after != 0 || validateJobLabel("task", selected) != nil)) {
 		return nil, errors.New("invalid stage selection or after ordinal")
 	}
-	if limit == 0 {
+	if limit == 0 && after > 0 {
 		limit = planDefaultPage
 	}
 	// Fit ordinary text clients as well as structured frames. This is a

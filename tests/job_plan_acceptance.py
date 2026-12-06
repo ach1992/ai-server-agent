@@ -6,6 +6,7 @@ service restart; no generic benchmark claims.
 import base64
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import time
@@ -86,6 +87,8 @@ def exercise(call, rpc, restart, workspace, state, worker, other_token, binary, 
     require(secondary["ok"] and secondary["job_plan"]["stages"][0]["state"] == "succeeded", "exact-ID access contract changed")
     other_output = invoke("job_output", {"job_id": job, "stage_id": "prepare"}, bearer_token=other_token)
     require(other_output["ok"] and other_output["output"] == f"{worker.pw_uid}:{workspace}", "secondary exact output/identity")
+    own = invoke("runtime_list", {"workspace": str(workspace)})
+    require(own["ok"] and any(e["id"] == job for e in own.get("runtime_entries", [])), "own plan absent from inventory")
     inv = invoke("runtime_list", {"workspace": str(workspace)}, bearer_token=other_token)
     require(inv["ok"] and all(e["id"] != job for e in inv.get("runtime_entries", [])), "foreign job leaked into scoped inventory")
     # A separate ordinary native job can run while the plan is active.
@@ -102,6 +105,11 @@ def exercise(call, rpc, restart, workspace, state, worker, other_token, binary, 
     file("release", "")
     done = wait_status(job, lambda r: r.get("status") == "completed")
     p = done["job_plan"]
+    require(not p.get("stages") and p.get("next_after") == 0, "default status not compact")
+    page = status(job, limit=2)["job_plan"]
+    require([r["id"] for r in page["stages"]] == ["prepare", "hold"] and page["next_after"] == 2, "first receipt page")
+    second = status(job, after=page["next_after"], limit=2)["job_plan"]
+    require([r["id"] for r in second["stages"]] == ["failure", "blocked"], "second receipt page")
     require(done["ok"] and done["exit_code"] == 1 and p["aggregate"] == "failed", "aggregate false success")
     require(p["counts"].get("failed") == 1 and p["counts"].get("blocked") == 1 and p["counts"].get("succeeded") == 4, "wrong stage counts")
     require((workspace / "effects").read_text() == "x" and not (workspace / "blocked-effect").exists(), "duplicate or blocked effects")
@@ -139,13 +147,31 @@ def exercise(call, rpc, restart, workspace, state, worker, other_token, binary, 
     # failure, reads its diagnostic and checks the same dependency decision.
     file("fixture_module.py", "def add(a, b):\n    return a + b\n")
     file("test_fixture_module.py", "import unittest\nfrom fixture_module import add\nclass Checks(unittest.TestCase):\n    def test_pass(self):\n        self.assertEqual(add(1, 2), 3)\n    def test_defect(self):\n        self.assertEqual(add(1, 2), 4)\n")
+    file("measure_stage.py", """import json, pathlib, resource, subprocess, sys, time
+path, cmd = sys.argv[1:]
+start = time.monotonic_ns()
+proc = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", cmd])
+wall = (time.monotonic_ns() - start) / 1e6
+ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+stats = {"wall_ms": wall, "cpu_ms": (ru.ru_utime + ru.ru_stime)*1000, "max_child_rss_kib": ru.ru_maxrss}
+try:
+    cg = next(x.split(":", 2)[2] for x in pathlib.Path("/proc/self/cgroup").read_text().splitlines() if x.startswith("0::"))
+    root = pathlib.Path("/sys/fs/cgroup") / cg.lstrip("/")
+    stats["cgroup_cpu_usec"] = int(dict(x.split() for x in (root / "cpu.stat").read_text().splitlines())["usage_usec"])
+    stats["cgroup_memory_peak_bytes"] = int((root / "memory.peak").read_text())
+except (OSError, ValueError, KeyError, StopIteration):
+    pass
+pathlib.Path(path).write_text(json.dumps(stats))
+raise SystemExit(proc.returncode)
+""")
     commands = [
         ("compile", "python3 -m py_compile fixture_module.py"),
         ("test", "python3 -m unittest -v test_fixture_module"),
         ("diagnostic", "python3 -c 'print(\"fixture-source-ready\")'"),
     ]
     def sample(strategy, iteration):
-        calls, wire, text_bytes, native_ms, ids = 0, 0, 0, 0, []
+        calls, wire, text_bytes, ids = 0, 0, 0, []
+        measured_commands = [(name, shlex.join(["python3", "measure_stage.py", f"measure-{strategy}-{iteration}-{name}.json", cmd])) for name, cmd in commands]
         def measured(name, args):
             nonlocal calls, wire, text_bytes
             r, wb, tb = call(name, args)
@@ -172,37 +198,66 @@ def exercise(call, rpc, restart, workspace, state, worker, other_token, binary, 
         if strategy == "plan":
             r = launched(plan(base["operation_id"], [
                 {"id": name, "command": cmd, **({"requires": ["compile"]} if name == "test" else {})}
-                for name, cmd in commands]))
+                for name, cmd in measured_commands]))
             terminal_r = terminal(r)
             require(terminal_r["exit_code"] == 1 and terminal_r["job_plan"]["first_failure_id"] == "test", "plan comparison lost failure")
-            native_ms = sum(x.get("duration_ms", 0) for x in terminal_r["job_plan"]["stages"])
             diagnostic = raw(r, stage_id="test")
+            time_to_diagnostic = (time.monotonic() - began) * 1000
         elif strategy == "recipe":
             # Native recipe records status for each step and conditionally
             # executes the test. Its output is a sufficient alternative here.
-            recipe = "python3 -m py_compile fixture_module.py; a=$?; printf '\\ncompile=%s\\n' \"$a\"; if test \"$a\" = 0; then python3 -m unittest -v test_fixture_module; b=$?; else b=1; fi; printf '\\ntest=%s\\n' \"$b\"; python3 -c 'print(\"fixture-source-ready\")'; c=$?; printf '\\ndiagnostic=%s\\n' \"$c\"; test \"$a$b$c\" = 000"
+            compile_cmd, test_cmd, diagnostic_cmd = [cmd for _, cmd in measured_commands]
+            recipe = compile_cmd + "; a=$?; printf '\ncompile=%s\n' \"$a\"; if test \"$a\" = 0; then " + test_cmd + "; b=$?; else b=1; fi; printf '\ntest=%s\n' \"$b\"; " + diagnostic_cmd + "; c=$?; printf '\ndiagnostic=%s\n' \"$c\"; test \"$a$b$c\" = 000"
             r = launched({**base, "command": recipe})
             require(terminal(r)["exit_code"] == 1, "recipe comparison lost failure")
             diagnostic = raw(r)
+            time_to_diagnostic = (time.monotonic() - began) * 1000
             require("compile=0" in diagnostic["output"] and "test=1" in diagnostic["output"] and "diagnostic=0" in diagnostic["output"], "recipe status report missing")
         else:
             diagnostic = None
-            for name, cmd in commands:
+            for name, cmd in measured_commands:
                 r = launched({**base, "operation_id": base["operation_id"] + "-" + name, "command": cmd})
                 t = terminal(r)
                 require(t["exit_code"] == (1 if name == "test" else 0), "separate job lost status")
                 if name == "test":
                     diagnostic = raw(r)
+                    time_to_diagnostic = (time.monotonic() - began) * 1000
         wall = round((time.monotonic() - began) * 1000, 2)
         require(diagnostic["ok"] and "AssertionError: 3 != 4" in diagnostic["output"], "comparison diagnostic fidelity")
-        disk = 0
+        disk, logical = 0, 0
         for job_id in ids:
             for f in (state / "jobs").glob(job_id + ".*"):
                 disk += f.stat().st_blocks * 512
+                logical += f.stat().st_size
+        metrics = [json.loads((workspace / f"measure-{strategy}-{iteration}-{name}.json").read_text()) for name, _ in commands]
+        cgroups = metrics if strategy == "separate" else metrics[-1:]
         return {"strategy": strategy, "iteration": iteration, "tool_calls": calls, "wall_ms": wall,
                 "wire_bytes": wire, "text_bytes": text_bytes, "diagnostic_bytes": diagnostic["bytes_returned"],
-                "allocated_artifact_bytes": disk, "plan_reported_stage_ms": native_ms if strategy == "plan" else None}
+                "allocated_artifact_bytes": disk, "logical_artifact_bytes": logical,
+                "time_to_diagnostic_ms": round(time_to_diagnostic, 2),
+                "native_critical_path_ms": round(sum(m["wall_ms"] for m in metrics), 2),
+                "native_child_cpu_ms": round(sum(m["cpu_ms"] for m in metrics), 2),
+                "max_native_child_rss_kib": max(m["max_child_rss_kib"] for m in metrics),
+                "cgroup_cpu_usec_at_last_stage": sum(m["cgroup_cpu_usec"] for m in cgroups) if all("cgroup_cpu_usec" in m for m in cgroups) else None,
+                "cgroup_memory_peak_bytes": max(m["cgroup_memory_peak_bytes"] for m in cgroups) if all("cgroup_memory_peak_bytes" in m for m in cgroups) else None}
     for i, order in enumerate((("recipe", "separate", "plan"), ("plan", "recipe", "separate"), ("separate", "plan", "recipe"))):
         for strategy in order:
             evidence.append({"sample": "native_python_comparison", **sample(strategy, i + 1)})
+    # Unexpected termination of this exact fixture unit, not a shared service.
+    interrupted_args = plan("native-plan-interruption", [
+        {"id": "first", "command": "printf x >> interrupted-effects"},
+        {"id": "hold", "command": "printf partial; touch interrupt-ready; sleep 300"},
+        {"id": "never", "command": "touch interrupt-forbidden"}])
+    interrupted = begin(interrupted_args)
+    wait_status(interrupted, lambda r: (workspace / "interrupt-ready").exists())
+    subprocess.run(["systemctl", "kill", "--kill-who=all", "--signal=SIGKILL", f"ai-job-{interrupted}.service"], check=True)
+    lost = wait_status(interrupted, lambda r: r.get("status") == "unknown")
+    require(not lost["ok"] and lost["job_plan"]["first_unknown_id"] == "hold", "interruption certified completion")
+    receipt = status(interrupted, stage_id="first")["job_plan"]["stages"][0]
+    require(receipt["state"] == "succeeded", "lost prior receipt on interruption")
+    replay = invoke("start_job", interrupted_args)
+    require(replay["job_id"] == interrupted and not replay["ok"], "interrupted plan replayed or claimed success")
+    require((workspace / "interrupted-effects").read_text() == "x" and not (workspace / "interrupt-forbidden").exists(), "interrupted effects duplicated")
+    require(not rollback_ok(), "unreconciled interrupted plan permitted rollback")
+    evidence.append({"sample": "interrupted_native_plan", "prior_receipt": "PASS", "same_operation_no_replay": "PASS", "unknown_rollback_preflight": "PASS"})
     return evidence

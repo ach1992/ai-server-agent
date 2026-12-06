@@ -85,6 +85,10 @@ func TestJobPlanReceiptAndIndexedOutput(t *testing.T) {
 	if got := runFixturePlan(paths); got != 1 {
 		t.Fatalf("aggregate=%d", got)
 	}
+	summary := s.jobStatus(Request{JobID: c.JobID})
+	if !summary.OK || summary.JobPlan == nil || len(summary.JobPlan.Stages) != 0 || summary.JobPlan.NextAfter == nil || *summary.JobPlan.NextAfter != 0 {
+		t.Fatalf("default compact plan summary %+v", summary)
+	}
 	r := s.jobStatus(Request{JobID: c.JobID, Limit: 2, Action: JobPlanStatusAction})
 	if !r.OK || r.Status != "completed" || r.ExitCode != 1 || r.JobPlan == nil {
 		t.Fatalf("status: %+v", r)
@@ -170,7 +174,7 @@ func TestJobPlanRetentionAndCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	a := s.jobStatus(Request{JobID: c.JobID})
+	a := s.jobStatus(Request{JobID: c.JobID, Limit: 3})
 	if a.OK || a.JobPlan == nil || a.JobPlan.JournalConsistent || a.JobPlan.Aggregate != "unknown" || a.JobPlan.Stages[0].State != "succeeded" || a.JobPlan.Stages[1].State != "unknown" {
 		t.Fatalf("corrupt terminal %+v / %+v", a, a.JobPlan)
 	}
@@ -236,5 +240,27 @@ func TestJobPlanLegacyRollbackPreflight(t *testing.T) {
 	mockActiveUnits(t, c.JobID)
 	if err := ValidateLegacyJobPlanStorage(s.cfg); err == nil {
 		t.Fatal("active plan permitted incompatible rollback")
+	}
+}
+
+func TestJobPlanOrphanCleanupPreservesClaimEvidence(t *testing.T) {
+	_, paths, _, _ := planFixture(t, JobStage{ID: "first", Command: "true"})
+	for _, path := range []string{paths.status, paths.log, paths.started, paths.command} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Dir(paths.status)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupExpiredProgramExtensions(dir, entries); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{paths.planManifest, paths.planJournal, paths.stderr, paths.programStatus} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("claim evidence lost: %s: %v", path, err)
+		}
 	}
 }
