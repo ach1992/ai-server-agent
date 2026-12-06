@@ -259,5 +259,10 @@ raise SystemExit(proc.returncode)
     require(replay["job_id"] == interrupted and not replay["ok"], "interrupted plan replayed or claimed success")
     require((workspace / "interrupted-effects").read_text() == "x" and not (workspace / "interrupt-forbidden").exists(), "interrupted effects duplicated")
     require(not rollback_ok(), "unreconciled interrupted plan permitted rollback")
-    evidence.append({"sample": "interrupted_native_plan", "prior_receipt": "PASS", "same_operation_no_replay": "PASS", "unknown_rollback_preflight": "PASS"})
+    reconciled = invoke("job_stop", {"job_id": interrupted})
+    require(reconciled["ok"] and reconciled["status"] == "stopped", "collected unit cannot reconcile stop")
+    recovered = status(interrupted)["job_plan"]
+    require(recovered["verified_stopped"] and recovered["counts"]["succeeded"] == 1 and recovered["counts"]["stopped"] == 1 and recovered["counts"]["not_run"] == 1, "collected-unit stop lost prior evidence")
+    require(rollback_ok(), "verified inactive plan cannot pass rollback preflight")
+    evidence.append({"sample": "interrupted_native_plan", "collected_unit_stop_reconciliation": "PASS", "prior_receipt": "PASS", "same_operation_no_replay": "PASS", "unknown_rollback_preflight": "PASS"})
     return evidence

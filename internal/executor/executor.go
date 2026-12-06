@@ -547,11 +547,24 @@ func (s *Server) jobStop(req Request) (resp Response) {
 	if er != nil {
 		if stopCtx.Err() != nil || errors.Is(er, context.DeadlineExceeded) || errors.Is(er, exec.ErrWaitDelay) {
 			resp = unknownJobLaunchResponse(id, "systemd job stop timed out; unit termination has not been verified")
-		} else {
-			resp = Response{Error: er.Error(), ReasonCode: "job_stop_failed", ErrorCode: "job_stop_failed", ErrorClass: "process", JobID: id}
+			applyOutputResult(&resp, result)
+			return resp
 		}
-		applyOutputResult(&resp, result)
-		return resp
+		// --collect can unload an interrupted plan before the explicit stop.
+		// Only a protected, previously started plan and an affirmative exact
+		// absent-unit observation qualify for reconciliation. Keep the original
+		// stop error for all other failures, and still verify inactivity below.
+		claim, found, claimErr := s.planClaim(id)
+		absent := false
+		if claimErr == nil && found && claim.State == "started" {
+			probe, probeErr := runBoundedJobSystemd(stopCtx, jobSystemdProbeTimeout, "systemctl", "show", "ai-job-"+id, "--property=LoadState", "--value", "--no-pager")
+			absent = probeErr == nil && !probe.Truncated && strings.TrimSpace(probe.Output) == "not-found"
+		}
+		if !absent || stopCtx.Err() != nil {
+			resp = Response{Error: er.Error(), ReasonCode: "job_stop_failed", ErrorCode: "job_stop_failed", ErrorClass: "process", JobID: id}
+			applyOutputResult(&resp, result)
+			return resp
+		}
 	}
 	active, verifyErr := jobUnitActiveContext(stopCtx, id)
 	if verifyErr != nil || active {

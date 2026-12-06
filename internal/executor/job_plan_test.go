@@ -264,3 +264,35 @@ func TestJobPlanOrphanCleanupPreservesClaimEvidence(t *testing.T) {
 		}
 	}
 }
+
+func TestJobPlanCollectedUnitStopReconciliation(t *testing.T) {
+	for _, tc := range []struct {
+		name, load, active string
+		want               bool
+	}{
+		{"collected", "not-found", "", true},
+		{"loaded", "loaded", "", false},
+		{"active", "not-found", "ai-job-12345.service loaded active running", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, paths, c, _ := planFixture(t, JobStage{ID: "first", Command: "true"})
+			if err := writeJobStatusText(paths.status, jobStatusUnknown); err != nil {
+				t.Fatal(err)
+			}
+			bin := t.TempDir()
+			script := "#!/bin/sh\ncase \"$1\" in\n stop) exit 5 ;;\n show) printf '%s\\n' '" + tc.load + "' ;;\n list-units) printf '%s\\n' '" + tc.active + "' ;;\n *) exit 88 ;;\nesac\n"
+			if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			r := s.jobStop(Request{JobID: c.JobID})
+			if r.OK != tc.want {
+				t.Fatalf("stop result %+v", r)
+			}
+			protected, found, err := s.planClaim(c.JobID)
+			if err != nil || !found || protected.VerifiedStopped != tc.want {
+				t.Fatalf("protected proof %+v %v", protected, err)
+			}
+		})
+	}
+}
