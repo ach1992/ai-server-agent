@@ -89,6 +89,12 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	addIdentity("session_id", resp.SessionID)
 	addIdentity("session_epoch", resp.SessionEpoch)
 	addIdentity("file_version", resp.FileVersion)
+	if resp.JobStage != nil {
+		addQuoted("stage_id", resp.JobStage.ID, 48)
+		addQuoted("stage_state", resp.JobStage.State, 48)
+		addQuoted("stage_reason", resp.JobStage.Reason, 80)
+		add(fmt.Sprintf(" stage_output_incomplete=%t", resp.JobStage.OutputIncomplete))
+	}
 	if resp.JobStream != "" {
 		addQuoted("job_stream", resp.JobStream, 32)
 	}
@@ -114,7 +120,15 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	// the familiar default-size recommendation when it fits, and derive
 	// a smaller usable retry window at the minimum configured text budget.
 	recoveryLimit := max(1, (maxBytes-2048)/6)
-	if resp.RuntimeCapacity != nil {
+	if resp.JobPlan != nil {
+		p := resp.JobPlan
+		addQuoted("plan_aggregate", p.Aggregate, 32)
+		add(fmt.Sprintf(" stage_count=%d stage_after=%d journal_consistent=%t", p.StageCount, p.After, p.JournalConsistent))
+		addQuoted("selected_stage_id", p.SelectedStageID, 48)
+		addQuoted("first_failure_id", p.FirstFailureID, 48)
+		addQuoted("first_unknown_id", p.FirstUnknownID, 48)
+		add("; stage receipts omitted from text fallback: use structuredContent or request job_status with the same after and a smaller limit, or exact stage_id; do not advance over undelivered receipts")
+	} else if resp.RuntimeCapacity != nil {
 		add("; runtime page omitted from text fallback: use structuredContent or retry the same filters and after with smaller limit; do not advance over undelivered items")
 	} else if resp.RepositoryScanRoot != "" {
 		add("; repository page omitted from text fallback: use structuredContent or retry the same path, filter and after with smaller limit; do not advance over undelivered items")
@@ -127,6 +141,9 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 		if resp.EOF != nil {
 			add(fmt.Sprintf(" eof=%t", *resp.EOF))
 		}
+		if resp.StageEffectiveOffset != nil {
+			add(fmt.Sprintf(" stage_effective_offset=%d", *resp.StageEffectiveOffset))
+		}
 		if resp.JobID != "" {
 			add(fmt.Sprintf(" available_from_offset=%d current_end=%d retention_truncated=%t",
 				resp.AvailableFromOffset, resp.CurrentEnd, resp.RetentionTruncated))
@@ -137,7 +154,7 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 			// Known base64 bytes do not have control-byte escape expansion.
 			limit = min(2048, max(1, (maxBytes-1024)*3/4))
 		}
-		add(fmt.Sprintf("; output omitted from text fallback: use structuredContent, or re-request the needed range starting at requested_offset with limit<=%d (keep file_version for files and job_stream for jobs); only continue via the consumed window's next_offset; reduce limit if still omitted", limit))
+		add(fmt.Sprintf("; output omitted from text fallback: use structuredContent, or re-request the needed range starting at requested_offset with limit<=%d (keep file_version for files and job_stream/stage_id for jobs); only continue via the consumed window's next_offset; reduce limit if still omitted", limit))
 	} else if resp.JobID != "" {
 		add(fmt.Sprintf("; output omitted from text fallback: retrieve retained output using job_output(job_id, offset=0, limit<=%d), continuing with next_offset (retention is bounded)", min(recoveryLimit, 4096)))
 	} else {

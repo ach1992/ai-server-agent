@@ -82,6 +82,13 @@ func main() {
 		fmt.Printf("%+v\n", cfg)
 	case "validate-config":
 		fmt.Println("config valid")
+	case "job-plan-storage-contract":
+		fmt.Println("job-plan-storage-v1")
+	case "validate-legacy-job-plan-storage":
+		if err := executor.ValidateLegacyJobPlanStorage(cfg); err != nil {
+			fatal("Legacy plan storage incompatible: " + err.Error())
+		}
+		fmt.Println("legacy plan rollback preflight passed; preserve needed plan receipts before switching")
 	case "job-storage-contract":
 		fmt.Println("job-storage-capacity-v1")
 	case "validate-legacy-job-storage":

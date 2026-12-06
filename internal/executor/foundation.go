@@ -747,7 +747,7 @@ func ClientCallContext(ctx context.Context, socket, token string, req Request) (
 	// Correlate only identifiers that satisfy the existing job contract.
 	// Do not echo an arbitrary unvalidated caller label in a transport error.
 	operationID := req.OperationID
-	if req.Action != "start_job" || validateOperationID(operationID) != nil {
+	if !isStartJobAction(req.Action) || validateOperationID(operationID) != nil {
 		operationID = ""
 	}
 	transportFailure := func(stage string, notStarted bool, err error) (Response, error) {

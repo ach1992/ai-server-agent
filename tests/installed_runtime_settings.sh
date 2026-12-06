@@ -263,6 +263,30 @@ check_ok 'Installed Local MCP cleanup'
 jq -e '(.result.structuredContent.runtime_entries // []) | length==0' "$scratch/response" >/dev/null || fail 'Session not reclaimed'
 local_session=""
 
+# Additive recoverable plan on the real installed candidate. Preserve
+# ordinary modes and use exact task-owned effects and indexed native output.
+plan_req="$(jq -cn --arg w "$fixture" '{workspace:$w,operation_id:"ci295-plan",plan:{version:1,stages:[{id:"build",command:"printf compiled"},{id:"test",program:{executable:"/bin/sh",args:["-c","printf assertion >&2; exit 7"]}},{id:"blocked",command:"touch plan-unexpected",requires:["test"]},{id:"diagnostic",command:"printf retained",after:["blocked"]}]}}')"
+mcp_call start_job "$plan_req"
+check_ok 'Start installed execution plan'
+plan_id="$(jq -er '.result.structuredContent.job_id' "$scratch/response")"
+[[ "$plan_id" =~ ^[0-9]+$ ]] || fail 'Invalid plan Job ID'
+job_ids+=("$plan_id")
+for attempt in $(seq 1 80); do
+  mcp_call job_status "$(jq -cn --arg id "$plan_id" '{job_id:$id}')"
+  check_ok 'Installed plan status'
+  if jq -e '.result.structuredContent.status=="completed"' "$scratch/response" >/dev/null; then break; fi
+  sleep 0.1
+done
+jq -e '.result.structuredContent | .status=="completed" and .exit_code==1 and .job_plan.aggregate=="failed" and .job_plan.counts.succeeded==2 and .job_plan.counts.failed==1 and .job_plan.counts.blocked==1 and .job_plan.first_failure_id=="test"' "$scratch/response" >/dev/null || fail 'Installed plan aggregate/receipt mismatch'
+mcp_call job_output "$(jq -cn --arg id "$plan_id" '{job_id:$id,stage_id:"test",stream:"stderr"}')"
+check_ok 'Read installed plan diagnostic'
+jq -e '.result.structuredContent | .output=="assertion" and .job_stage.id=="test" and .job_stage.exit_code==7 and .eof==true' "$scratch/response" >/dev/null || fail 'Indexed stage native diagnostic mismatch'
+sudo test ! -e "$fixture/plan-unexpected" || fail 'Blocked plan stage ran'
+mcp_call start_job "$plan_req"
+check_ok 'Replay installed execution plan'
+jq -e --arg id "$plan_id" '.result.structuredContent | .job_id==$id and .idempotent_replay==true' "$scratch/response" >/dev/null || fail 'Plan replay changed identity'
+echo 'INSTALLED_JOB_PLAN_ACCEPTANCE_PASS'
+
 # Reuse the next required runtime restart instead of another restart cycle.
 structured_req="$(jq -cn --arg w "$fixture" '{workspace:$w,operation_id:"ci279-structured-restart",program:{executable:"/bin/bash",args:["-c","cat; while test ! -e go-structured && test \"$SECONDS\" -lt 60; do sleep 0.1; done; test -e go-structured || exit 9; printf diagnostic >&2; exit 7"],stdin:"payload"}}')"
 mcp_call start_job "$structured_req"

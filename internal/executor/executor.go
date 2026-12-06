@@ -233,7 +233,7 @@ func (s *Server) handle(c net.Conn) {
 	}
 	ctx, cancel := connectionContext(c)
 	defer cancel()
-	if req.Action != "start_job" {
+	if !isStartJobAction(req.Action) {
 		req.OperationID = ""
 	}
 	if err := ensureRequestCorrelation(&req); err != nil {
@@ -274,13 +274,13 @@ func (s *Server) dispatch(req Request) Response {
 		return s.run(req)
 	case "local_mcp":
 		return s.localMCPAction(context.Background(), req)
-	case "start_job":
+	case "start_job", JobPlanStartAction:
 		return s.startJob(req)
 	case "runtime_list":
 		return s.runtimeList(req)
-	case "job_status":
+	case "job_status", JobPlanStatusAction:
 		return s.jobStatus(req)
-	case "job_output":
+	case "job_output", JobPlanOutputAction:
 		return s.jobOutput(req)
 	case "job_stop":
 		return s.jobStop(req)
@@ -426,6 +426,34 @@ func (s *Server) startJob(req Request) Response {
 	return s.startJobBounded(req)
 }
 func (s *Server) jobStatus(req Request) Response {
+	resp := s.jobStatusBase(req)
+	if _, err := safeID(req.JobID); err != nil {
+		return resp
+	}
+	// Retained plan metadata is identified by the protected claim. Existing
+	// raw Job ID access is intentionally unchanged.
+	if resp.JobPlan != nil && req.StageAfter == 0 && req.Limit == 0 && req.StageID == "" {
+		return resp
+	}
+	if resp.Status != "completed" || req.Action == JobPlanStatusAction || resp.JobPlan != nil {
+		c, found, err := s.planClaim(req.JobID)
+		if err != nil {
+			if req.Action == JobPlanStatusAction || resp.JobPlan != nil || s.hasPlanManifest(jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), req.JobID)) {
+				return jobStateError("job_plan_evidence_unavailable", err)
+			}
+			return resp
+		}
+		if !found {
+			if req.Action == JobPlanStatusAction || resp.JobPlan != nil {
+				return fileError("job_plan_evidence_unavailable", "state", errors.New("no protected execution plan claim for this job"))
+			}
+			return resp
+		}
+		return s.attachPlanStatus(resp, req, c)
+	}
+	return resp
+}
+func (s *Server) jobStatusBase(req Request) Response {
 	id, err := safeID(req.JobID)
 	if err != nil {
 		return Response{Error: err.Error(), ReasonCode: "invalid_job_id", ErrorCode: "invalid_job_id", ErrorClass: "validation"}

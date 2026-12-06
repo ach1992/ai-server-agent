@@ -1022,11 +1022,20 @@ download_release(){ (
   install_helpers "$payload_root"
 ); }
 
+# JOB_PLAN_STORAGE_CONTRACT_V1: validate active/uncertain plan jobs before incompatible replacement.
 # JOB_STORAGE_CAPACITY_CONTRACT_V1: validate actual retained storage before an older binary replaces this one.
 verify_existing_job_storage_compatibility(){
   local candidate="$1" active_contract target_contract
   [ "$FRESH_INSTALL" -eq 0 ] || return 0
   [ -x "$INSTALL_BIN" ] || return 0
+  active_contract="$("$INSTALL_BIN" -config "$CONFIG_FILE" job-plan-storage-contract 2>/dev/null)" || active_contract=""
+  if [ "$active_contract" = "job-plan-storage-v1" ]; then
+    target_contract="$("$candidate" -config "$CONFIG_FILE" job-plan-storage-contract 2>/dev/null)" || target_contract=""
+    if [ "$target_contract" != "$active_contract" ]; then
+      "$INSTALL_BIN" -config "$CONFIG_FILE" validate-legacy-job-plan-storage ||
+        die "Older target cannot reconcile existing plan jobs. Drain or reconcile exact jobs on the compatible version; no executable or services were switched."
+    fi
+  fi
   active_contract="$("$INSTALL_BIN" -config "$CONFIG_FILE" job-storage-contract 2>/dev/null)" || return 0
   [ "$active_contract" = "job-storage-capacity-v1" ] || return 0
   target_contract="$("$candidate" -config "$CONFIG_FILE" job-storage-contract 2>/dev/null)" || target_contract=""

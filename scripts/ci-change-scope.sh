@@ -206,7 +206,7 @@ classify_paths(){
         continue ;;
       AGENTS.md|SECURITY.md|LICENSE|.gitignore|docs/*.md)
         continue ;;
-      tests/browser_cli_acceptance.sh|scripts/optional-adapter-smoke.py|tests/integrated_data_path.py|tests/rust_native_acceptance.py|tests/rust_native_baseline.py)
+      tests/browser_cli_acceptance.sh|scripts/optional-adapter-smoke.py|tests/integrated_data_path.py|tests/job_plan_acceptance.py|tests/rust_native_acceptance.py|tests/rust_native_baseline.py)
         manual_fixture_checks=true
         continue ;;
       # Unrecognized executable/data files, including in docs/, must not

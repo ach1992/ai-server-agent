@@ -101,8 +101,9 @@ type StartJobInput struct {
 	Workspace   string                `json:"workspace,omitempty" jsonschema:"Optional existing worker CWD under workspace root; forbidden for root jobs"`
 	Kind        string                `json:"kind,omitempty" jsonschema:"task (default) or service; service is a long-running foreground process"`
 	Label       string                `json:"label,omitempty" jsonschema:"Non-secret label (max 48 ASCII letters/digits/dot/dash/underscore; start alphanumeric); required for service"`
-	Command     string                `json:"command,omitempty" jsonschema:"Bash command; select either command or program"`
+	Command     string                `json:"command,omitempty" jsonschema:"Bash command; exclusive with program and plan"`
 	Program     *executor.ProgramSpec `json:"program,omitempty" jsonschema:"Direct program with literal argv and optional stdin instead of Bash"`
+	Plan        *executor.JobPlan     `json:"plan,omitempty" jsonschema:"Versioned ordered worker task; exclusive with command/program/root/service"`
 	Root        bool                  `json:"root,omitempty" jsonschema:"Run as root instead of aiworker"`
 	Approval    bool                  `json:"approval,omitempty" jsonschema:"Set true only after explicit user approval when a previous call returned approval_required"`
 	OperationID string                `json:"operation_id,omitempty" jsonschema:"Optional caller-generated idempotency key; retry the same material request with the same key after a lost response"`
@@ -116,11 +117,18 @@ type RuntimeListInput struct {
 type JobInput struct {
 	JobID string `json:"job_id" jsonschema:"Persistent job id"`
 }
+type JobStatusInput struct {
+	JobID   string `json:"job_id" jsonschema:"Persistent job id"`
+	StageID string `json:"stage_id,omitempty" jsonschema:"Select one exact plan stage instead of a page"`
+	After   int    `json:"after,omitempty" jsonschema:"Stage ordinal after which to resume the plan page (use job_plan.next_after)"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"Requested stage receipts per page; response budget may yield fewer"`
+}
 type JobOutputInput struct {
-	Stream string `json:"stream,omitempty" jsonschema:"Default stdout (merged log for Bash); stderr selects the separate structured-program log"`
-	JobID  string `json:"job_id" jsonschema:"Persistent job id"`
-	Offset int64  `json:"offset,omitempty" jsonschema:"Byte offset to start reading at"`
-	Limit  int    `json:"limit,omitempty" jsonschema:"Maximum bytes to read; maximum 1048576"`
+	StageID string `json:"stage_id,omitempty" jsonschema:"Optional plan stage; offset remains absolute in its logical job stream"`
+	Stream  string `json:"stream,omitempty" jsonschema:"Default stdout (merged log for Bash); stderr selects the separate structured-program log"`
+	JobID   string `json:"job_id" jsonschema:"Persistent job id"`
+	Offset  int64  `json:"offset,omitempty" jsonschema:"Byte offset to start reading at"`
+	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum bytes to read; maximum 1048576"`
 }
 type ReadFileInput struct {
 	Path        string `json:"path" jsonschema:"Absolute host path"`
@@ -398,11 +406,15 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "start_job",
-		Description: "Start a persistent worker task or labeled service (optionally authorized root) through systemd; survives MCP disconnect. Select Bash command or direct program (argv/stdin; separate stderr via job_output). Provide stable operation_id for uncertain launch recovery; do not retry with a new ID. Bash may set task-local TMPDIR/GOTMPDIR. Launch does not prove readiness. Root jobs cannot use worker CWD.",
+		Description: "Start a persistent worker task or labeled service via systemd; survives disconnect. Choose Bash, argv program or ordered worker plan. Root requires existing authorization; no worker CWD. Use stable operation_id for recovery, never a new ID on uncertainty. Launch is not readiness.",
 		InputSchema: programSchema[StartJobInput](),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input StartJobInput) (*mcpsdk.CallToolResult, executor.Response, error) {
-		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "start_job", Command: input.Command, Program: input.Program, Workspace: input.Workspace, Kind: input.Kind, Label: input.Label, Root: input.Root, Approval: input.Approval, OperationID: input.OperationID})
+		action := "start_job"
+		if input.Plan != nil {
+			action = executor.JobPlanStartAction
+		}
+		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: action, Command: input.Command, Program: input.Program, Plan: input.Plan, Workspace: input.Workspace, Kind: input.Kind, Label: input.Label, Root: input.Root, Approval: input.Approval, OperationID: input.OperationID})
 		if err != nil {
 			return executorTransportErrorResult(err)
 		}
@@ -418,20 +430,31 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Read/reconcile Job or retained artifact. completed has real exit evidence; artifact_available is non-process data (exit_code=-1, process_started=false); stopped is a verified stop; unknown never proves completion.", Annotations: annotations(false, false, true, false)},
-		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobInput) (*mcpsdk.CallToolResult, executor.Response, error) {
-			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "job_status", JobID: input.JobID})
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Reconcile job or retained artifact. completed has exit evidence; stopped is verified; unknown proves no completion. Plans return counts and paged receipts; select stage_id or continue after. artifact_available is non-process data.", Annotations: annotations(false, false, true, false)},
+		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobStatusInput) (*mcpsdk.CallToolResult, executor.Response, error) {
+			action := "job_status"
+			if input.StageID != "" || input.After != 0 || input.Limit != 0 {
+				action = executor.JobPlanStatusAction
+			}
+			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: action, JobID: input.JobID, StageID: input.StageID, StageAfter: input.After, Limit: input.Limit})
 			if err != nil {
 				return executorTransportErrorResult(err)
 			}
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_output", Description: "Read an offset window of a persistent job or retained synchronous output. Default log is stdout for a structured job, merged output for Bash; select stream=stderr for the separate structured job stderr.", Annotations: annotations(true, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_output", Description: "Read retained job/synchronous output by absolute byte offset. Bash merges streams; program stderr is separate. Optional stage_id restricts a plan read to that stage; EOF marks the finalized window.", Annotations: annotations(true, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobOutputInput) (*mcpsdk.CallToolResult, executor.Response, error) {
-			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "job_output", JobID: input.JobID, JobStream: input.Stream, Offset: input.Offset, Limit: input.Limit})
+			action := "job_output"
+			if input.StageID != "" {
+				action = executor.JobPlanOutputAction
+			}
+			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: action, JobID: input.JobID, JobStream: input.Stream, StageID: input.StageID, Offset: input.Offset, Limit: input.Limit})
 			if err != nil {
 				return executorTransportErrorResult(err)
+			}
+			if input.StageID != "" && resp.OK && (resp.JobStage == nil || resp.JobStage.ID != input.StageID) {
+				return s.responseResult(executor.Response{JobID: input.JobID, Error: "executor did not confirm requested stage attribution", ErrorCode: "job_stage_output_unavailable", ReasonCode: "job_stage_output_unavailable", ErrorClass: "compatibility"})
 			}
 			if input.Stream == "stderr" && resp.OK && resp.JobStream != "stderr" {
 				return s.responseResult(executor.Response{Error: "executor did not confirm the separate stderr stream", ErrorCode: "job_stream_unavailable", ReasonCode: "job_stream_unavailable", ErrorClass: "compatibility"})

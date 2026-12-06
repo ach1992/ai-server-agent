@@ -67,7 +67,7 @@ def running(response):
     return response.get("ok") and "ActiveState=active" in response.get("status", "").splitlines()
 
 
-def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_native_cancel_only=False, rust_dap_workspace=None):
+def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_native_cancel_only=False, rust_dap_workspace=None, plan_only=False):
     require(os.geteuid() == 0, "requires root on a dedicated non-production test host")
     candidate = Path(candidate).resolve(strict=True)
     require(candidate.is_file() and os.access(candidate, os.X_OK), "candidate must be executable")
@@ -106,7 +106,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
         # The fixture server runs as aiworker. Its private credentials are unrelated
         # to the installed Agent and are never printed or retained after cleanup.
         token = secrets.token_hex(32)
-        other_token = secrets.token_hex(32) if terminal_only else None
+        other_token = secrets.token_hex(32) if terminal_only or plan_only else None
         for name in ("bearer", "executor-token"):
             path = root / name
             path.write_text(token)
@@ -133,7 +133,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
             cfg["executor_service_unit"] = executor_unit
         if rust_native_cancel_only:
             cfg["runtime"] = {"command_timeout_seconds": 10}
-        if terminal_only:
+        if terminal_only or plan_only:
             # Exercise the production named-principal credential boundary,
             # without touching any installed credential store or recording
             # either raw bearer in fixture files.
@@ -270,6 +270,30 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
             require(init.get("serverInfo", {}).get("name") == "ai-server-agent", "wrong endpoint")
             tools, _ = rpc("tools/list")
             require(any(tool["name"] == "browser_status" for tool in tools["tools"]), "candidate tools missing")
+            if plan_only:
+                from job_plan_acceptance import exercise
+                def restart():
+                    nonlocal server, executor
+                    stop(server)
+                    stop(executor)
+                    executor = launch("executor")
+                    def ready():
+                        if executor.poll() is not None:
+                            raise RuntimeError("isolated Executor exited")
+                        try:
+                            with socket.socket(socket.AF_UNIX) as conn:
+                                conn.connect(str(root / "executor.sock"))
+                            return True
+                        except OSError:
+                            return False
+                    wait_for(ready)
+                    server = launch("serve")
+                    wait_for(healthy)
+                    rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                      "clientInfo": {"name": "fresh-plan-recovery", "version": "1"}})
+                evidence.extend(exercise(call, rpc, restart, workspace, state, worker, other_token, binary, config, tools))
+                terminal_mode_success = True
+                return
             for name, args in (
                 ("run_command", {"command": alias}),
                 ("run_program", {"program": {"executable": alias}}),
@@ -722,7 +746,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
         if safe_to_remove:
             shutil.rmtree(tmp)
             if terminal_mode_success:
-                print(json.dumps({"result": "PASS", "mode": "isolated_rust_dap" if rust_dap_workspace is not None else ("isolated_rust_cancellation" if rust_native_cancel_only else "isolated_terminal"),
+                print(json.dumps({"result": "PASS", "mode": "isolated_job_plan" if plan_only else ("isolated_rust_dap" if rust_dap_workspace is not None else ("isolated_rust_cancellation" if rust_native_cancel_only else "isolated_terminal")),
                                   "candidate_sha256": binary_hash, "evidence": evidence}, indent=2))
         else:
             print("fixture retained for safe recovery:", tmp, file=sys.stderr)
@@ -732,6 +756,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--terminal-only", action="store_true")
+    parser.add_argument("--plan-only", action="store_true", help="staged job lifecycle and native comparison on isolated PID1")
     parser.add_argument("--rust-native-toolchain", type=Path,
                         help="existing native worker Rust toolchain directory; fixture-only Rustup link")
     parser.add_argument("--rust-native-cancel-only", action="store_true",
@@ -739,6 +764,8 @@ if __name__ == "__main__":
     parser.add_argument("--rust-dap-workspace", type=Path,
                         help="isolated worker-owned prebuilt probe/probe.rs with matching DWARF paths")
     args = parser.parse_args()
+    if args.plan_only and (args.terminal_only or args.rust_native_toolchain is not None or args.rust_dap_workspace is not None):
+        parser.error("--plan-only is a separate fixture mode")
     if args.rust_dap_workspace is not None and (not args.terminal_only or args.rust_native_toolchain is not None):
         parser.error("--rust-dap-workspace requires --terminal-only, without --rust-native-toolchain")
     if args.rust_native_cancel_only and args.rust_native_toolchain is None:
@@ -748,4 +775,4 @@ if __name__ == "__main__":
             parser.error("--rust-native-toolchain requires --terminal-only and an absolute directory")
     main(args.candidate, terminal_only=args.terminal_only,
          rust_native_toolchain=args.rust_native_toolchain,
-         rust_native_cancel_only=args.rust_native_cancel_only, rust_dap_workspace=args.rust_dap_workspace)
+         rust_native_cancel_only=args.rust_native_cancel_only, rust_dap_workspace=args.rust_dap_workspace, plan_only=args.plan_only)

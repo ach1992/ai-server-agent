@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/config"
+	"github.com/ach1992/ai-server-agent/internal/policy"
 )
 
 const (
@@ -107,6 +108,8 @@ type jobPaths struct {
 	log           string
 	stderr        string
 	programStatus string
+	planManifest  string
+	planJournal   string
 	status        string
 	started       string
 }
@@ -126,6 +129,7 @@ type jobClaim struct {
 	// Root Executor proof; never sourced from a worker-writable .status file.
 	CaptureBytes    int64 `json:"capture_bytes,omitempty"` // Root-owned admission-time stream capacity; zero denotes a legacy claim.
 	CaptureStreams  int   `json:"capture_streams,omitempty"`
+	PlanStages      int   `json:"plan_stages,omitempty"`
 	VerifiedStopped bool  `json:"verified_stopped,omitempty"`
 }
 
@@ -149,7 +153,16 @@ type completedJobArtifact struct {
 }
 
 func (s *Server) startJobBounded(req Request) (resp Response) {
-	if bad := executionInputError(req); bad != nil {
+	if req.Plan != nil {
+		if req.Command != "" || req.Program != nil || req.Root || (req.Kind != "" && req.Kind != "task") || req.ParseJSON || req.CredentialRef != "" || req.AuditAction != "" {
+			return fileError("invalid_job_plan_mode", "validation", errors.New("a plan selects ordinary worker task execution, exclusively of command/program/root/service/protected credential modes"))
+		}
+		if err := req.Plan.validate(); err != nil {
+			return fileError("invalid_job_plan", "validation", err)
+		}
+	} else if req.Action == JobPlanStartAction {
+		return fileError("invalid_job_plan", "validation", errors.New("plan is required"))
+	} else if bad := executionInputError(req); bad != nil {
 		return *bad
 	}
 	if req.Program != nil && (req.ParseJSON || req.CredentialRef != "") {
@@ -158,7 +171,21 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 	if req.Root && req.Workspace != "" {
 		return fileError("invalid_workspace", "validation", errors.New("worker workspace cannot be supplied for a root job"))
 	}
-	dec := s.executionPolicy(req, "/root")
+	// Evaluate every executable intent under the existing worker policy
+	// before any claim, storage allocation or systemd dispatch.
+	var dec policy.Decision
+	if req.Plan != nil {
+		for _, stage := range req.Plan.Stages {
+			child := req
+			child.Plan, child.Command, child.Program = nil, stage.Command, stage.Program
+			dec = s.executionPolicy(child, req.Workspace)
+			if !dec.Allowed || dec.RequiresApproval {
+				return Response{Error: "stage " + stage.ID + ": " + dec.Reason, ReasonCode: "policy_denied", ErrorCode: "policy_denied", ErrorClass: "policy"}
+			}
+		}
+	} else {
+		dec = s.executionPolicy(req, "/root")
+	}
 	if !dec.Allowed {
 		return Response{Error: dec.Reason, ReasonCode: "policy_denied", ErrorCode: "policy_denied", ErrorClass: "policy"}
 	}
@@ -254,7 +281,7 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 	}
 
 	captureBytes := int64(s.cfg.EffectiveRuntime().EffectiveJobCaptureMiB()) << 20
-	if blocked = s.checkPersistentJobAdmission(jobsDir, req.Kind, captureBytes, req.Program != nil, ""); blocked != nil {
+	if blocked = s.checkPersistentJobAdmission(jobsDir, req.Kind, captureBytes, req.hasSeparateJobStreams(), ""); blocked != nil {
 		return *blocked
 	}
 
@@ -273,7 +300,10 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 		Kind:           req.Kind,
 		Label:          req.Label,
 		CaptureBytes:   captureBytes,
-		CaptureStreams: jobStreamCount(req.Program != nil),
+		CaptureStreams: jobStreamCount(req.hasSeparateJobStreams()),
+	}
+	if req.Plan != nil {
+		claim.PlanStages = len(req.Plan.Stages)
 	}
 	if claimPath != "" {
 		if err := createJobClaim(claimPath, claim); err != nil {
@@ -437,14 +467,17 @@ func (s *Server) resumeClaimedJob(req Request, jobsDir, claimPath string, claim 
 	if captureBytes == 0 {
 		captureBytes = maxJobLogBytes
 	}
-	if blocked := s.checkPersistentJobAdmission(jobsDir, kind, captureBytes, req.Program != nil, claim.JobID); blocked != nil {
+	if blocked := s.checkPersistentJobAdmission(jobsDir, kind, captureBytes, req.hasSeparateJobStreams(), claim.JobID); blocked != nil {
 		blocked.JobID = claim.JobID
 		blocked.IdempotentReplay = true
 		return *blocked
 	}
 
 	claim.CaptureBytes = captureBytes
-	claim.CaptureStreams = jobStreamCount(req.Program != nil)
+	claim.CaptureStreams = jobStreamCount(req.hasSeparateJobStreams())
+	if req.Plan != nil {
+		claim.PlanStages = len(req.Plan.Stages)
+	}
 	if err := updateJobClaim(claimPath, claim); err != nil {
 		return jobStateError("job_state_unavailable", err)
 	}
@@ -507,7 +540,9 @@ func (s *Server) launchPreparedJobWithTimeout(req Request, paths jobPaths, id st
 		"--status-file", paths.status,
 		"--started-file", paths.started,
 	)
-	if req.Program != nil {
+	if req.Plan != nil {
+		args = append(args, "--plan", "--stderr-file", paths.stderr)
+	} else if req.Program != nil {
 		args = append(args, "--program", "--stderr-file", paths.stderr)
 	}
 
@@ -630,7 +665,7 @@ func (s *Server) prepareJobFilesWithCapture(paths jobPaths, req Request, capture
 	}
 	created := []string{}
 	files := []string{paths.log, paths.status, paths.started, paths.command}
-	if req.Program != nil {
+	if req.hasSeparateJobStreams() {
 		files = append(files, paths.stderr, paths.programStatus)
 	}
 	for _, path := range files {
@@ -643,10 +678,10 @@ func (s *Server) prepareJobFilesWithCapture(paths jobPaths, req Request, capture
 		created = append(created, path)
 	}
 	rings := []string{paths.log}
-	if req.Program != nil {
+	if req.hasSeparateJobStreams() {
 		rings = append(rings, paths.stderr)
 	}
-	if err := s.reserveJobRings(rings, captureBytes, claimPath); err != nil {
+	if err := s.reserveJobStorage(rings, captureBytes, claimPath, req.Plan); err != nil {
 		cleanupJobPaths(paths)
 		return err
 	}
@@ -659,7 +694,9 @@ func (s *Server) prepareJobFilesWithCapture(paths jobPaths, req Request, capture
 		cleanupJobPaths(paths)
 		return err
 	}
-	if req.Program != nil {
+	if req.Plan != nil {
+		err = json.NewEncoder(f).Encode(req.Plan)
+	} else if req.Program != nil {
 		err = json.NewEncoder(f).Encode(req.Program)
 	} else {
 		_, err = io.WriteString(f, req.Command)
@@ -684,6 +721,8 @@ func jobPathsFor(jobsDir, id string) jobPaths {
 		log:           filepath.Join(jobsDir, id+".log"),
 		stderr:        filepath.Join(jobsDir, id+".stderr.log"),
 		programStatus: filepath.Join(jobsDir, id+".program-status"),
+		planManifest:  filepath.Join(jobsDir, id+".plan-manifest"),
+		planJournal:   filepath.Join(jobsDir, id+".plan-journal"),
 		status:        filepath.Join(jobsDir, id+".status"),
 		started:       filepath.Join(jobsDir, id+".started"),
 	}
@@ -691,7 +730,7 @@ func jobPathsFor(jobsDir, id string) jobPaths {
 
 func removeJobPaths(paths jobPaths) error {
 	var firstErr error
-	for _, path := range []string{paths.command, paths.log, paths.status, paths.started, paths.stderr, paths.programStatus} {
+	for _, path := range []string{paths.command, paths.log, paths.status, paths.started, paths.stderr, paths.programStatus, paths.planManifest, paths.planJournal} {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) && firstErr == nil {
 			firstErr = fmt.Errorf("remove job artifact %s: %w", path, err)
 		}
@@ -755,7 +794,9 @@ func legacyOperationClaimName(operationID string) string {
 
 func (s *Server) jobFingerprint(req Request) string {
 	mac := hmac.New(sha256.New, []byte(s.token))
-	if req.Program != nil {
+	if req.Plan != nil {
+		_, _ = io.WriteString(mac, "persistent-plan-job-v1\x00")
+	} else if req.Program != nil {
 		_, _ = io.WriteString(mac, "persistent-program-job-v1\x00")
 	} else {
 		_, _ = io.WriteString(mac, "persistent-job-v1\x00")
@@ -913,6 +954,9 @@ func readJobClaim(path string) (jobClaim, bool, error) {
 	var claim jobClaim
 	if err := json.Unmarshal(b, &claim); err != nil {
 		return jobClaim{}, false, err
+	}
+	if claim.PlanStages < 0 || claim.PlanStages > planMaxStages || (claim.PlanStages > 0 && (claim.Root || claim.Kind != "task" || claim.CaptureStreams != 2)) {
+		return jobClaim{}, false, errors.New("invalid plan claim")
 	}
 	if claim.Version != 1 || claim.JobID == "" || claim.Fingerprint == "" || (claim.CaptureBytes != 0 && (!validJobCaptureBytes(claim.CaptureBytes) || (claim.CaptureStreams != 1 && claim.CaptureStreams != 2))) || (claim.CaptureBytes == 0 && claim.CaptureStreams != 0) {
 		return jobClaim{}, false, errors.New("invalid job claim")
@@ -1111,6 +1155,18 @@ func (s *Server) jobTerminalResponse(statusPath, status, jobID string) Response 
 	}
 	paths := jobPathsFor(filepath.Dir(statusPath), jobID)
 	record, _, err := s.readJobRecord(paths.programStatus)
+	// The protected claim also detects a missing manifest/extension.
+	// Do not infer Bash success solely from absent worker artifacts.
+	c, found, claimErr := s.planClaim(jobID)
+	if claimErr != nil {
+		return unknownJobLaunchResponse(jobID, "protected job claim unavailable: "+claimErr.Error())
+	}
+	if found || strings.HasPrefix(record, "plan-v1:") || s.hasPlanManifest(paths) {
+		if !found {
+			return unknownJobLaunchResponse(jobID, "protected plan claim unavailable; aggregate completion cannot be proven")
+		}
+		return s.attachPlanStatus(resp, Request{JobID: jobID}, c)
+	}
 	if os.IsNotExist(err) {
 		if _, statErr := os.Lstat(paths.stderr); os.IsNotExist(statErr) {
 			return resp // ordinary Bash or synchronous output artifact
@@ -1435,10 +1491,20 @@ func cleanupExpiredProgramExtensionsContext(ctx context.Context, jobsDir string,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".program-status") {
+		if entry.IsDir() {
 			continue
 		}
-		id := strings.TrimSuffix(entry.Name(), ".program-status")
+		name := entry.Name()
+		id := name
+		for _, suffix := range []string{".program-status", ".plan-manifest", ".plan-journal"} {
+			if strings.HasSuffix(name, suffix) {
+				id = strings.TrimSuffix(name, suffix)
+				break
+			}
+		}
+		if id == name {
+			continue
+		}
 		if _, err := safeID(id); err != nil {
 			continue
 		}
@@ -1464,6 +1530,12 @@ func cleanupExpiredProgramExtensionsContext(ctx context.Context, jobsDir string,
 				return err
 			}
 			if err := removeIfExists(paths.programStatus); err != nil {
+				return err
+			}
+			if err := removeIfExists(paths.planManifest); err != nil {
+				return err
+			}
+			if err := removeIfExists(paths.planJournal); err != nil {
 				return err
 			}
 		}
@@ -1787,6 +1859,12 @@ func (s *Server) jobOutputBounded(req Request) (resp Response) {
 	if err != nil {
 		return Response{Error: err.Error(), ReasonCode: "invalid_job_id", ErrorCode: "invalid_job_id", ErrorClass: "validation"}
 	}
+	if req.Action == JobPlanOutputAction && req.StageID == "" {
+		return fileError("invalid_stage_id", "validation", errors.New("stage_id is required"))
+	}
+	if req.StageID != "" && validateJobLabel("task", req.StageID) != nil {
+		return fileError("invalid_stage_id", "validation", errors.New("invalid stage ID"))
+	}
 	paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), id)
 	path := paths.log
 	switch req.JobStream {
@@ -1819,8 +1897,14 @@ func (s *Server) jobOutputBounded(req Request) (resp Response) {
 		limit = maxJobOutputReadBytes
 	}
 
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
-		return jobStateError("job_output_unavailable", err)
+	var lockErr error
+	if req.StageID != "" {
+		lockErr = lockJobStatusFile(f, syscall.LOCK_SH)
+	} else {
+		lockErr = syscall.Flock(int(f.Fd()), syscall.LOCK_SH)
+	}
+	if lockErr != nil {
+		return jobStateError("job_output_unavailable", lockErr)
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
@@ -1833,7 +1917,37 @@ func (s *Server) jobOutputBounded(req Request) (resp Response) {
 		return jobStateError("job_output_unavailable", err)
 	}
 	if !ring {
+		if req.StageID != "" {
+			return fileError("job_stage_output_unavailable", "state", errors.New("no stage-indexed ring evidence"))
+		}
 		return readLegacyJobOutput(f, fi.Size(), requested, limit)
+	}
+	if req.StageID != "" {
+		receipt, start, end, final, err := s.jobPlanWindow(req, header)
+		if err != nil {
+			resp := fileError("job_stage_output_unavailable", "state", err)
+			resp.JobID = id
+			if receipt.ID != "" {
+				resp.JobStage = &receipt
+			}
+			return resp
+		}
+		// Absolute offsets retain the original ring locator. Stage zero
+		// starts at its own boundary, not at earlier stage bytes.
+		available := min(end, max(start, header.AvailableFrom))
+		effective := min(end, max(available, requested))
+		want := min(int64(limit), end-effective)
+		raw := make([]byte, int(want))
+		if want > 0 {
+			if err := readRingBytes(f, header, effective, raw); err != nil {
+				return jobStateError("job_output_unavailable", err)
+			}
+		}
+		output, encoding := encodeOutputBytes(raw)
+		next := effective + want
+		return Response{OK: true, JobID: id, JobStage: &receipt, Output: output, OutputEncoding: encoding, BytesReturned: want,
+			RequestedOffset: requested, Offset: int64Ptr(requested), StageEffectiveOffset: int64Ptr(effective), AvailableFromOffset: available, CurrentEnd: end, NextOffset: int64Ptr(next),
+			EOF: boolPtr(final && next >= end), RetentionTruncated: max(requested, start) < available}
 	}
 
 	effective := requested
@@ -1916,9 +2030,14 @@ func RunJobHelper(args []string) int {
 	statusPath := fs.String("status-file", "", "")
 	startedPath := fs.String("started-file", "", "")
 	program := fs.Bool("program", false, "")
+	plan := fs.Bool("plan", false, "")
 	stderrPath := fs.String("stderr-file", "", "")
-	if err := fs.Parse(args); err != nil || *commandPath == "" || *logPath == "" || *statusPath == "" || *startedPath == "" || (*program != (*stderrPath != "")) {
+	if err := fs.Parse(args); err != nil || *commandPath == "" || *logPath == "" || *statusPath == "" || *startedPath == "" || (*program && *plan) || ((*program || *plan) != (*stderrPath != "")) {
 		return jobRunnerFailureExit
+	}
+
+	if *plan {
+		return runJobPlan(*commandPath, *logPath, *stderrPath, *statusPath, *startedPath)
 	}
 
 	logWriter, err := newJobLogWriter(*logPath)
