@@ -141,6 +141,50 @@ def exercise(call, rpc, restart, workspace, state, worker, other_token, binary, 
                  "stopped_job_id": stopped, "restart_replay": "PASS", "late_pipe": "PASS",
                  "principal_contract": "PASS", "rollback_preflight": "PASS"}]
 
+    # Loss of a launch acknowledgement: the client never consumes the
+    # original response, then recovers by the same material operation.
+    # All stages are finite even if the client cannot recover the handle.
+    lost_args = plan("native-lost-response", [
+        {"id": "build", "command": "printf x >> lost-response-effect; printf prefix"},
+        {"id": "cleanup", "program": {"executable": "/bin/sh", "args": ["-c",
+            "head -c 80000 /dev/zero | tr '\\000' x >&2; printf cleanup-native-error >&2; exit 9"]}, "after": ["build"]},
+        {"id": "dependent", "command": "touch lost-response-forbidden", "requires": ["cleanup"]},
+        {"id": "diagnostic", "command": "printf after-cleanup", "after": ["dependent"]},
+    ])
+    rpc("tools/call", {"name": "start_job", "arguments": lost_args}, discard_response=True)
+    recovered = invoke("start_job", lost_args)
+    require(recovered["ok"] and recovered["idempotent_replay"] and recovered["job_id"].startswith("0"), "lost launch acknowledgement was not recovered")
+    lost_job = recovered["job_id"]
+    terminal = wait_status(lost_job, lambda r: r.get("status") == "completed")
+    require(terminal["ok"] and terminal["exit_code"] == 1 and terminal["job_plan"]["first_failure_id"] == "cleanup", "cleanup failure falsely passed")
+    require((workspace / "lost-response-effect").read_text() == "x" and not (workspace / "lost-response-forbidden").exists(), "lost response duplicated or dispatched forbidden effect")
+
+    # Consume only MCP text content, not structuredContent or its cursor.
+    def text_call(name, args):
+        result, _ = rpc("tools/call", {"name": name, "arguments": args})
+        content = result.get("content", [])
+        require(len(content) == 1 and content[0].get("type") == "text", "missing text-only delivery")
+        return json.loads(content[0]["text"])
+    summary = text_call("job_status", {"job_id": lost_job, "stage_id": "cleanup"})
+    receipt = summary["job_plan"]["stages"][0]
+    require(receipt["id"] == "cleanup" and receipt["state"] == "failed" and receipt["exit_code"] == 9, "text-only stage receipt lost native exit")
+    offset, reads, collected = 0, 0, bytearray()
+    while True:
+        window = text_call("job_output", {"job_id": lost_job, "stage_id": "cleanup", "stream": "stderr", "offset": offset, "limit": 65536})
+        require(window["ok"] and window["job_id"] == lost_job and window["job_stage"]["id"] == "cleanup" and window["job_stage"]["exit_code"] == 9, "text-only diagnostic identity lost")
+        chunk = base64.b64decode(window["output"]) if window["output_encoding"] == "base64" else window["output"].encode()
+        require(window["next_offset"] == offset + len(chunk) and len(chunk) > 0, "text-only consumed cursor inaccurate")
+        collected.extend(chunk)
+        offset = window["next_offset"]
+        reads += 1
+        require(reads <= 100, "text-only pagination did not converge")
+        if window["eof"]:
+            break
+    require(collected == b"x"*80000 + b"cleanup-native-error" and reads > 1, "text-only diagnostics lost bytes")
+    evidence.append({"sample": "lost_acknowledgement_and_text_only_plan", "job_id": lost_job,
+                     "same_operation_recovered": "PASS", "cleanup_failure": "PASS",
+                     "text_only_native_exit": "PASS", "text_only_output_bytes": len(collected), "text_only_reads": reads})
+
     # Same native Python checks and fixture, comparable strategies. A native
     # recipe emits its own boundaries and native status; not intentionally
     # weakened to favor the plan. Each strategy observes a deliberate test
@@ -171,6 +215,7 @@ raise SystemExit(proc.returncode)
     ]
     def sample(strategy, iteration):
         calls, wire, text_bytes, ids = 0, 0, 0, []
+        submitted = []
         measured_commands = [(name, shlex.join(["python3", "measure_stage.py", f"measure-{strategy}-{iteration}-{name}.json", cmd])) for name, cmd in commands]
         def measured(name, args):
             nonlocal calls, wire, text_bytes
@@ -181,6 +226,7 @@ raise SystemExit(proc.returncode)
             r = measured("start_job", body)
             require(r["ok"] and r.get("job_id"), "benchmark launch failed")
             ids.append(r["job_id"])
+            submitted.append((body, r["job_id"]))
             return r["job_id"]
         def terminal(job_id):
             deadline = time.monotonic() + 20
@@ -231,10 +277,38 @@ raise SystemExit(proc.returncode)
                 logical += f.stat().st_size
         metrics = [json.loads((workspace / f"measure-{strategy}-{iteration}-{name}.json").read_text()) for name, _ in commands]
         cgroups = metrics if strategy == "separate" else metrics[-1:]
+        # Recover the equivalent completed work using original material
+        # operation requests rather than remembered handles. Count the
+        # recovery calls/bytes separately from the initial workflow.
+        recovery_calls, recovery_wire = 0, 0
+        recovery_started = time.monotonic()
+        replayed = []
+        for body, expected_id in submitted:
+            replay, wb, _ = call("start_job", body)
+            recovery_calls += 1
+            recovery_wire += wb
+            require(replay["ok"] and replay["job_id"] == expected_id and replay["idempotent_replay"], "comparison recovery lost original identity")
+            replayed.append(replay)
+        if strategy == "separate":
+            require([r["exit_code"] for r in replayed] == [0, 1, 0], "separate recovery lost native status")
+            recovered_args = {"job_id": replayed[1]["job_id"], "limit": 32768}
+        else:
+            require(replayed[0]["exit_code"] == 1, "bundled recovery lost native status")
+            recovered_args = {"job_id": replayed[0]["job_id"], "limit": 32768}
+            if strategy == "plan":
+                require(replayed[0]["job_plan"]["first_failure_id"] == "test", "plan recovery lost failed stage")
+                recovered_args["stage_id"] = "test"
+        recovered_diagnostic, wb, _ = call("job_output", recovered_args)
+        recovery_calls += 1
+        recovery_wire += wb
+        require(recovered_diagnostic["ok"] and recovered_diagnostic["output"] == diagnostic["output"], "comparison recovery changed diagnostics")
+        recovery_wall = round((time.monotonic() - recovery_started) * 1000, 2)
         return {"strategy": strategy, "iteration": iteration, "tool_calls": calls, "wall_ms": wall,
                 "wire_bytes": wire, "text_bytes": text_bytes, "diagnostic_bytes": diagnostic["bytes_returned"],
                 "allocated_artifact_bytes": disk, "logical_artifact_bytes": logical,
                 "time_to_diagnostic_ms": round(time_to_diagnostic, 2),
+                "recovery_tool_calls": recovery_calls, "recovery_wire_bytes": recovery_wire,
+                "recovery_wall_ms": recovery_wall,
                 "native_critical_path_ms": round(sum(m["wall_ms"] for m in metrics), 2),
                 "native_child_cpu_ms": round(sum(m["cpu_ms"] for m in metrics), 2),
                 "max_native_child_rss_kib": max(m["max_child_rss_kib"] for m in metrics),
@@ -265,4 +339,22 @@ raise SystemExit(proc.returncode)
     require(recovered["verified_stopped"] and recovered["counts"]["succeeded"] == 1 and recovered["counts"]["stopped"] == 1 and recovered["counts"]["not_run"] == 1, "collected-unit stop lost prior evidence")
     require(rollback_ok(), "verified inactive plan cannot pass rollback preflight")
     evidence.append({"sample": "interrupted_native_plan", "collected_unit_stop_reconciliation": "PASS", "prior_receipt": "PASS", "same_operation_no_replay": "PASS", "unknown_rollback_preflight": "PASS"})
+    # Exercise the real filesystem admission path without filling any disk.
+    # Only the disposable fixture configuration changes. The requested
+    # capture capacity exceeds observed free space before allocation.
+    capacity = os.statvfs(state)
+    free = capacity.f_bavail * capacity.f_frsize
+    cfg = json.loads(config.read_text())
+    cfg.setdefault("runtime", {})["job_capture_mib"] = free // (1 << 20) + 1024
+    config.write_text(json.dumps(cfg))
+    restart()
+    claim_dir = state / "jobs" / "claims"
+    before = set(claim_dir.glob("*.json"))
+    pressure = invoke("start_job", plan("native-pressure", [
+        {"id": "must-not-run", "command": "touch pressure-forbidden"}]))
+    require(not pressure["ok"] and pressure["error_code"] == "resource_limit" and pressure["status"] == "disk_pressure", "plan storage pressure not rejected at admission")
+    require(not (workspace / "pressure-forbidden").exists() and set(claim_dir.glob("*.json")) == before, "pressure rejection allocated a claim or effect")
+    evidence.append({"sample": "native_plan_storage_pressure", "observed_free_bytes": free,
+                     "requested_capture_mib_per_stream": cfg["runtime"]["job_capture_mib"],
+                     "resource_limit": "PASS", "no_claim_or_effect": "PASS"})
     return evidence

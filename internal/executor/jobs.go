@@ -286,6 +286,9 @@ func (s *Server) startJobBounded(req Request) (resp Response) {
 	}
 
 	id := strconv.FormatInt(time.Now().UnixNano(), 10)
+	if req.Plan != nil {
+		id = "0" + id
+	}
 	paths := jobPathsFor(jobsDir, id)
 	claim := jobClaim{
 		Version:        1,
@@ -1159,15 +1162,16 @@ func (s *Server) jobTerminalResponseForRequest(statusPath, status, jobID string,
 	}
 	paths := jobPathsFor(filepath.Dir(statusPath), jobID)
 	record, _, err := s.readJobRecord(paths.programStatus)
-	// The protected claim also detects a missing manifest/extension.
-	// Do not infer Bash success solely from absent worker artifacts.
-	c, found, claimErr := s.planClaim(jobID)
-	if claimErr != nil {
-		return unknownJobLaunchResponse(jobID, "protected job claim unavailable: "+claimErr.Error())
-	}
-	if found || strings.HasPrefix(record, "plan-v1:") || s.hasPlanManifest(paths) {
+	// Ordinary numeric terminal evidence is independent of unrelated claim
+	// integrity. A plan handle (or surviving plan marker) is never decoded
+	// as Bash/program success, even when all other plan files disappeared.
+	if isPlanJobID(jobID) || strings.HasPrefix(record, "plan-v1:") || s.hasPlanManifest(paths) {
+		c, found, claimErr := s.planClaim(jobID)
+		if claimErr != nil {
+			return unknownPlanResponse(jobID, "protected plan claim unavailable: "+claimErr.Error())
+		}
 		if !found {
-			return unknownJobLaunchResponse(jobID, "protected plan claim unavailable; aggregate completion cannot be proven")
+			return unknownPlanResponse(jobID, "protected plan claim unavailable; aggregate completion cannot be proven")
 		}
 		return s.attachPlanStatus(resp, req, c)
 	}

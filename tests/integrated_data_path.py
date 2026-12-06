@@ -212,7 +212,7 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
         server = None
         sequence = 0
 
-        def rpc(method, params=None, *, bearer_token=None):
+        def rpc(method, params=None, *, bearer_token=None, discard_response=False):
             nonlocal sequence
             sequence += 1
             body = json.dumps({"jsonrpc": "2.0", "id": sequence,
@@ -225,6 +225,10 @@ def main(candidate, *, terminal_only=False, rust_native_toolchain=None, rust_nat
                          "MCP-Protocol-Version": "2025-11-25"},
             )
             with urllib.request.urlopen(request, timeout=20) as response:
+                if discard_response:
+                    # The caller deliberately loses the launch acknowledgement.
+                    # No Job ID or response body is consumed.
+                    return None, 0
                 raw = response.read(8 * 1024 * 1024 + 1)
             require(len(raw) <= 8 * 1024 * 1024, "response exceeds bounded decoder budget")
             value = json.loads(raw)

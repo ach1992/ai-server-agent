@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"os"
@@ -18,7 +19,7 @@ func planFixture(t *testing.T, stages ...JobStage) (*Server, jobPaths, jobClaim,
 	if err := p.validate(); err != nil {
 		t.Fatal(err)
 	}
-	c := jobClaim{Version: 1, JobID: "12345", State: "started", Fingerprint: "fixture",
+	c := jobClaim{Version: 1, JobID: "012345", State: "started", Fingerprint: "fixture",
 		PrincipalID: "owner", Kind: "task", CaptureBytes: 1 << 20, CaptureStreams: 2, PlanStages: len(stages),
 		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	cp := filepath.Join(claims, "plan-fixture.json")
@@ -272,7 +273,7 @@ func TestJobPlanCollectedUnitStopReconciliation(t *testing.T) {
 	}{
 		{"collected", "not-found", "", true},
 		{"loaded", "loaded", "", false},
-		{"active", "not-found", "ai-job-12345.service loaded active running", false},
+		{"active", "not-found", "ai-job-012345.service loaded active running", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, paths, c, _ := planFixture(t, JobStage{ID: "first", Command: "true"})
@@ -294,5 +295,182 @@ func TestJobPlanCollectedUnitStopReconciliation(t *testing.T) {
 				t.Fatalf("protected proof %+v %v", protected, err)
 			}
 		})
+	}
+}
+
+func TestJobPlanTerminalIdentityAndOrdinaryIsolation(t *testing.T) {
+	s, paths, c, _ := planFixture(t, JobStage{ID: "check", Command: "true"})
+	if got := runFixturePlan(paths); got != 0 {
+		t.Fatal(got)
+	}
+	jobs := filepath.Dir(paths.status)
+	claims := filepath.Join(jobs, "claims")
+	for _, tc := range []struct {
+		id  string
+		req Request
+	}{
+		{"8101", Request{Command: "printf ordinary; exit 7"}},
+		{"8102", Request{Program: &ProgramSpec{Executable: "/bin/sh", Args: []string{"-c", "printf native-error >&2; exit 7"}}}},
+	} {
+		p := jobPathsFor(jobs, tc.id)
+		if err := s.prepareJobFilesWithCapture(p, tc.req, 1<<20, ""); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--command-file", p.command, "--log-file", p.log, "--status-file", p.status, "--started-file", p.started}
+		if tc.req.Program != nil {
+			args = append(args, "--program", "--stderr-file", p.stderr)
+		}
+		if got := RunJobHelper(args); got != 7 {
+			t.Fatalf("native job exit %d", got)
+		}
+	}
+	// An unrelated damaged protected record must not be a prerequisite
+	// for reading valid numeric/structured terminal evidence.
+	bad := filepath.Join(claims, "unrelated-malformed.json")
+	if err := os.WriteFile(bad, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"8101", "8102"} {
+		r := s.jobStatus(Request{JobID: id})
+		if !r.OK || r.Status != "completed" || r.ExitCode != 7 || r.JobPlan != nil {
+			t.Fatalf("unrelated claim broke ordinary job %s: %+v", id, r)
+		}
+		if id == "8102" {
+			out := s.jobOutputBounded(Request{JobID: id, JobStream: "stderr"})
+			if r.ProcessStarted == nil || !*r.ProcessStarted || !out.OK || out.Output != "native-error" {
+				t.Fatalf("structured evidence lost: %+v %+v", r, out)
+			}
+		}
+		claim := jobClaim{JobID: id, Fingerprint: "fixture", State: "started", Kind: "task"}
+		replay := s.resumeClaimedJob(Request{Kind: "task"}, jobs, "", claim, claim.Fingerprint)
+		if !replay.OK || !replay.IdempotentReplay || replay.ExitCode != 7 {
+			t.Fatalf("ordinary recovery coupled to unrelated claim: %+v", replay)
+		}
+	}
+	if r := s.jobStatus(Request{JobID: c.JobID}); r.OK {
+		t.Fatalf("plan with unreadable claim inventory certified success: %+v", r)
+	}
+	if err := os.Remove(bad); err != nil {
+		t.Fatal(err)
+	}
+	// Even losing the plan's own claim AND every auxiliary plan artifact
+	// cannot make its still-numeric legacy marker an ordinary success.
+	for _, path := range []string{paths.planManifest, paths.planJournal, paths.stderr, paths.programStatus, filepath.Join(claims, "plan-fixture.json")} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, req := range []Request{{JobID: c.JobID}, {JobID: c.JobID, StageID: "check", Action: JobPlanStatusAction}} {
+		r := s.jobStatus(req)
+		if r.OK || r.Status != "unknown" || r.JobID != c.JobID || r.ExitCode != -1 {
+			t.Fatalf("missing plan identity was decoded as ordinary success: %+v", r)
+		}
+	}
+}
+
+func TestJobPlanAdmissionAccountsMetadataPressure(t *testing.T) {
+	_, jobs, claims := verifiedStopFixture(t)
+	p := &JobPlan{Version: 1, Stages: []JobStage{{ID: "build", Command: "true"}, {ID: "check", Command: "true"}}}
+	const capture = int64(1 << 20)
+	meta := (Request{Plan: p}).planMetadataBytes()
+	if meta != 2*(56+2*64) {
+		t.Fatal(meta)
+	}
+	// Include an unresolved earlier launch with its unallocated rings and
+	// receipts. Check the exact production reservation with a deterministic
+	// filesystem observation rather than fill the shared Dev filesystem.
+	c := jobClaim{Version: 1, JobID: "01234", Fingerprint: "fixture", State: "launching", Kind: "task", CaptureBytes: capture, CaptureStreams: 2, PlanStages: 3}
+	if err := createJobClaim(filepath.Join(claims, "pressure.json"), c); err != nil {
+		t.Fatal(err)
+	}
+	o, err := observeJobStorage(context.Background(), jobs, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := 2*(capture+jobLogHeaderSize) + planMetadataSize(3); o.growth != want {
+		t.Fatalf("existing launch growth=%d want %d", o.growth, want)
+	}
+	want := o.growthReserve() + 2*(capture+jobLogHeaderSize) + meta
+	for _, free := range []int64{want - 1, want} {
+		r := persistentJobAdmissionForCapture(jobs, 64, 64, "task", capture, 2, "", func(_ string, required int64) (bool, int64, error) {
+			if required != want {
+				t.Fatalf("required=%d want %d", required, want)
+			}
+			return free >= required, free, nil
+		}, meta)
+		if free < want && (r == nil || r.Status != "disk_pressure" || r.ErrorCode != "resource_limit") {
+			t.Fatalf("plan metadata not included in pressure result: %+v", r)
+		}
+		if free == want && r != nil {
+			t.Fatalf("sufficient reserve rejected: %+v", r)
+		}
+	}
+}
+
+func TestJobPlanCleanupFailureAndIndependentContinuation(t *testing.T) {
+	s, paths, c, _ := planFixture(t,
+		JobStage{ID: "build", Command: "true"},
+		JobStage{ID: "cleanup", Command: "printf cleanup-failed; exit 9", After: []string{"build"}},
+		JobStage{ID: "dependent", Command: "printf forbidden", Requires: []string{"cleanup"}},
+		JobStage{ID: "independent", Command: "printf diagnosis", After: []string{"dependent"}},
+	)
+	if got := runFixturePlan(paths); got != 1 {
+		t.Fatal(got)
+	}
+	r := s.jobStatus(Request{JobID: c.JobID, Limit: 4})
+	if !r.OK || r.ExitCode != 1 || r.JobPlan == nil || r.JobPlan.Aggregate != "failed" || r.JobPlan.FirstFailureID != "cleanup" || len(r.JobPlan.Stages) != 4 {
+		t.Fatalf("cleanup aggregate %+v", r)
+	}
+	st := r.JobPlan.Stages
+	if st[1].ExitCode == nil || *st[1].ExitCode != 9 || st[2].State != "blocked" || st[3].State != "succeeded" {
+		t.Fatalf("cleanup receipts %+v", st)
+	}
+	if out := s.jobOutputBounded(Request{JobID: c.JobID, StageID: "cleanup"}); !out.OK || out.Output != "cleanup-failed" {
+		t.Fatalf("cleanup diagnostics %+v", out)
+	}
+}
+
+func TestJobPlanTimedOutLaunchNeverRedispatches(t *testing.T) {
+	s, paths, c, p := planFixture(t, JobStage{ID: "first", Command: "printf original"})
+	jobs := filepath.Dir(paths.status)
+	cp := filepath.Join(jobs, "claims", "plan-fixture.json")
+	req := Request{Plan: p, Kind: "task", Workspace: t.TempDir()}
+	c.Fingerprint, c.State = s.jobFingerprint(req), "launching"
+	if err := updateJobClaim(cp, c); err != nil {
+		t.Fatal(err)
+	}
+	bin, count := t.TempDir(), filepath.Join(t.TempDir(), "dispatch-count")
+	script := "#!/bin/sh\nprintf x >> " + shellQuote(count) + "\nexec sleep 60\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemd-run"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	first := s.launchPreparedJobWithTimeout(req, paths, c.JobID, 60*time.Millisecond)
+	if first.OK || first.Status != "unknown" || first.ErrorCode != "unknown_completion" {
+		t.Fatalf("launch timeout %+v", first)
+	}
+	cold := &Server{cfg: s.cfg, workerUID: s.workerUID, workerGID: s.workerGID}
+	for _, server := range []*Server{s, cold} {
+		r := server.resumeClaimedJob(req, jobs, cp, c, server.jobFingerprint(req))
+		if r.OK || r.Status != "unknown" || !r.IdempotentReplay || r.JobID != c.JobID {
+			t.Fatalf("uncertain plan replay %+v", r)
+		}
+		b, err := os.ReadFile(count)
+		if err != nil || string(b) != "x" {
+			t.Fatalf("re-dispatched plan %q %v", b, err)
+		}
+		if _, err := os.Stat(paths.command); err != nil {
+			t.Fatalf("handoff lost: %v", err)
+		}
+	}
+	if got := runFixturePlan(paths); got != 0 {
+		t.Fatal(got)
+	}
+	r := cold.resumeClaimedJob(req, jobs, cp, c, c.Fingerprint)
+	if !r.OK || !r.IdempotentReplay || r.JobPlan == nil || r.JobPlan.Aggregate != "succeeded" || r.JobID != c.JobID {
+		t.Fatalf("later terminal evidence not recovered %+v", r)
+	}
+	if b, _ := os.ReadFile(count); string(b) != "x" {
+		t.Fatalf("re-dispatched completed plan %q", b)
 	}
 }

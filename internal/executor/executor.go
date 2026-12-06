@@ -427,31 +427,24 @@ func (s *Server) startJob(req Request) Response {
 }
 func (s *Server) jobStatus(req Request) Response {
 	resp := s.jobStatusBase(req)
-	if _, err := safeID(req.JobID); err != nil {
+	if _, err := safeID(req.JobID); err != nil || resp.JobPlan != nil {
 		return resp
 	}
-	// Retained plan metadata is identified by the protected claim. Existing
-	// raw Job ID access is intentionally unchanged.
-	if resp.JobPlan != nil {
+	paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), req.JobID)
+	if !isPlanJobID(req.JobID) && !s.hasPlanManifest(paths) {
+		if req.Action == JobPlanStatusAction || req.StageID != "" || req.StageAfter != 0 || req.Limit != 0 {
+			return fileError("job_plan_evidence_unavailable", "state", errors.New("no retained execution plan for this job"))
+		}
 		return resp
 	}
-	if resp.Status != "completed" || req.Action == JobPlanStatusAction || resp.JobPlan != nil {
-		c, found, err := s.planClaim(req.JobID)
-		if err != nil {
-			if req.Action == JobPlanStatusAction || resp.JobPlan != nil || s.hasPlanManifest(jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), req.JobID)) {
-				return jobStateError("job_plan_evidence_unavailable", err)
-			}
-			return resp
-		}
-		if !found {
-			if req.Action == JobPlanStatusAction || resp.JobPlan != nil {
-				return fileError("job_plan_evidence_unavailable", "state", errors.New("no protected execution plan claim for this job"))
-			}
-			return resp
-		}
-		return s.attachPlanStatus(resp, req, c)
+	c, found, err := s.planClaim(req.JobID)
+	if err != nil {
+		return unknownPlanResponse(req.JobID, "protected plan claim unavailable: "+err.Error())
 	}
-	return resp
+	if !found {
+		return unknownPlanResponse(req.JobID, "protected plan claim unavailable; aggregate completion cannot be proven")
+	}
+	return s.attachPlanStatus(resp, req, c)
 }
 func (s *Server) jobStatusBase(req Request) Response {
 	id, err := safeID(req.JobID)

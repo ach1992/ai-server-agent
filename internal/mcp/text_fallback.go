@@ -94,6 +94,15 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 		addQuoted("stage_state", resp.JobStage.State, 48)
 		addQuoted("stage_reason", resp.JobStage.Reason, 80)
 		add(fmt.Sprintf(" stage_output_incomplete=%t", resp.JobStage.OutputIncomplete))
+		if resp.JobStage.ExitCode != nil {
+			add(fmt.Sprintf(" stage_exit_code=%d", *resp.JobStage.ExitCode))
+		}
+		if resp.JobStage.ProcessStarted != nil {
+			add(fmt.Sprintf(" stage_process_started=%t", *resp.JobStage.ProcessStarted))
+		}
+		if resp.JobStage.Signal != 0 {
+			add(fmt.Sprintf(" stage_signal=%d", resp.JobStage.Signal))
+		}
 	}
 	if resp.JobStream != "" {
 		addQuoted("job_stream", resp.JobStream, 32)

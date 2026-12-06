@@ -60,6 +60,13 @@ func (s *Server) planClaim(id string) (jobClaim, bool, error) {
 	return c, found && c.PlanStages > 0, err
 }
 
+// Unknown plan evidence must not look like a successful child exit.
+func unknownPlanResponse(id, message string) Response {
+	r := unknownJobLaunchResponse(id, message)
+	r.ExitCode = -1
+	return r
+}
+
 func stageTime(ns int64) *time.Time {
 	t := time.Unix(0, ns).UTC()
 	return &t

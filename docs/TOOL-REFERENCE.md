@@ -216,7 +216,7 @@ Persistent execution remains fail-fast: six tasks and three services by default 
 
 #### Recoverable engineering plans (version 1)
 
-Use native Make/Task/just/Composer/CI recipes first when their output and status are sufficient. A plan adds recoverable stage receipts when the client already knows the intended engineering stages. The same `start_job` tool accepts exactly one of `command`, `program`, or `plan`. A plan is an ordinary worker task in one existing workspace, not a root job, service, credential channel, parallel scheduler, or automatic repair mechanism. Other execution modes remain unchanged.
+Use native Make/Task/just/Composer/CI recipes first when their output and status are sufficient. A plan adds recoverable stage receipts when the client already knows the intended engineering stages. Job IDs are opaque strings; preserve leading zeros, which distinguish plan handles even when stage evidence is missing. The same `start_job` tool accepts exactly one of `command`, `program`, or `plan`. A plan is an ordinary worker task in one existing workspace, not a root job, service, credential channel, parallel scheduler, or automatic repair mechanism. Other execution modes remain unchanged.
 
 ```json
 {

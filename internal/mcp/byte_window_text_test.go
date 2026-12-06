@@ -80,3 +80,56 @@ func TestByteWindowTextProjectionPreservesConsumedBytes(t *testing.T) {
 		})
 	}
 }
+
+func TestJobPlanTextWindowPreservesStageIdentity(t *testing.T) {
+	raw := bytes.Repeat([]byte{0xff, 0, 0x1b, '\n'}, 5000)
+	const start = int64(127)
+	stageStart := start
+	end, eof, code, began := start+int64(len(raw)), true, 9, true
+	receipt := &executor.JobStageReceipt{ID: "cleanup", State: "failed", Reason: "child_exit",
+		ExitCode: &code, ProcessStarted: &began, StderrStart: &stageStart, StderrEnd: &end}
+	var all []byte
+	for offset := int64(0); ; {
+		pos := max(offset, start)
+		rest := raw[pos-start:]
+		resp := executor.Response{OK: true, JobID: "012345", JobStream: "stderr", JobStage: receipt,
+			RequestedOffset: offset, StageEffectiveOffset: &pos, AvailableFromOffset: start, CurrentEnd: end,
+			NextOffset: &end, EOF: &eof, BytesReturned: int64(len(rest)), Output: base64.StdEncoding.EncodeToString(rest), OutputEncoding: "base64"}
+		result, structured, err := responseResultWithProjection(resp, 4096, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got executor.Response
+		txt := result.Content[0].(*mcpsdk.TextContent).Text
+		if len(txt) > 4096 || json.Unmarshal([]byte(txt), &got) != nil || got.JobID != resp.JobID || got.JobStream != "stderr" || got.JobStage == nil || got.JobStage.ID != "cleanup" || got.JobStage.ExitCode == nil || *got.JobStage.ExitCode != 9 || got.StageEffectiveOffset == nil || *got.StageEffectiveOffset != pos || got.NextOffset == nil || got.EOF == nil || *structured.NextOffset != end {
+			t.Fatalf("lost stage/window identity: %s", txt)
+		}
+		chunk, err := base64.StdEncoding.DecodeString(got.Output)
+		if err != nil || len(chunk) == 0 || *got.NextOffset != pos+int64(len(chunk)) {
+			t.Fatal("incorrect consumed bytes")
+		}
+		all = append(all, chunk...)
+		if *got.EOF {
+			break
+		}
+		offset = *got.NextOffset
+	}
+	if !bytes.Equal(raw, all) {
+		t.Fatal("lost or duplicated stage bytes")
+	}
+}
+
+func TestJobPlanDiagnosticFallbackPreservesNativeResult(t *testing.T) {
+	code, started, next, eof := -1, true, int64(50000), false
+	r := executor.Response{OK: true, JobID: "012345", JobStream: "stderr", JobStage: &executor.JobStageReceipt{ID: "cleanup", State: "failed", Reason: "child_signal", ExitCode: &code, ProcessStarted: &started, Signal: 15},
+		Output: strings.Repeat("x", 50000), OutputEncoding: "utf-8", BytesReturned: 50000, NextOffset: &next, EOF: &eof}
+	got := diagnosticTextFallback(r, 4096)
+	for _, want := range []string{`job_id="012345"`, `stage_id="cleanup"`, `stage_state="failed"`, "stage_exit_code=-1", "stage_process_started=true", "stage_signal=15", "requested_offset=0", "next_offset=50000"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in %s", want, got)
+		}
+	}
+	if len(got) > 4096 {
+		t.Fatal("fallback exceeds budget")
+	}
+}

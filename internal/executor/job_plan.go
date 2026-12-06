@@ -92,6 +92,13 @@ const (
 	planCauseRequire byte = 5
 )
 
+// Job handles are opaque decimal strings, including for older raw-output
+// readers. Ordinary timestamp and random decimal IDs are canonical (no
+// leading zero). Reserve a leading zero for the new, unreleased plan mode
+// so a missing manifest/claim cannot turn a plan into an ordinary success.
+// This discriminator conveys no authority; all plan evidence is still checked.
+func isPlanJobID(id string) bool { return len(id) > 1 && id[0] == '0' }
+
 func (r Request) hasSeparateJobStreams() bool { return r.Program != nil || r.Plan != nil }
 func isStartJobAction(action string) bool {
 	return action == "start_job" || action == JobPlanStartAction

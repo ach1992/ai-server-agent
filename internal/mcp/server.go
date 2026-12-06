@@ -406,7 +406,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "start_job",
-		Description: "Start a persistent worker task or labeled service via systemd; survives disconnect. Choose Bash, argv program or ordered worker plan. Root requires existing authorization; no worker CWD. Use stable operation_id for recovery, never a new ID on uncertainty. Launch is not readiness.",
+		Description: "Start a persistent worker task or labeled service; survives disconnect. Bash, argv program or ordered worker plan. Task-local TMPDIR/GOTMPDIR supported. Root: existing authorization, no worker CWD. Recover with same operation_id; launch is not readiness.",
 		InputSchema: programSchema[StartJobInput](),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input StartJobInput) (*mcpsdk.CallToolResult, executor.Response, error) {
