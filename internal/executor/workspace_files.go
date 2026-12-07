@@ -77,13 +77,18 @@ const workspaceEditDeadlineEnv = "AI_SERVER_AGENT_WORKSPACE_EDIT_DEADLINE_NS"
 // The helper's stderr is never a substitute for its authoritative JSON
 // response; retain a bounded independent native diagnostic on failure.
 type workspaceHelperDiagnosticBuffer struct {
-	buf  bytes.Buffer
-	seen int64
+	buf   bytes.Buffer
+	seen  int64
+	limit int
 }
 
 func (b *workspaceHelperDiagnosticBuffer) Write(p []byte) (int, error) {
 	b.seen += int64(len(p))
-	if n := workspaceHelperDiagnosticBytes - b.buf.Len(); n > 0 {
+	limit := b.limit
+	if limit == 0 {
+		limit = workspaceHelperDiagnosticBytes
+	}
+	if n := limit - b.buf.Len(); n > 0 {
 		_, _ = b.buf.Write(p[:min(n, len(p))])
 	}
 	return len(p), nil

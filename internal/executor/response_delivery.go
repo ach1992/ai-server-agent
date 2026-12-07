@@ -159,7 +159,10 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 // directly. Do not reserve storage or serialize a second envelope for
 // reports that fit; use the existing worker-held artifact path otherwise.
 func (s *Server) retainSearchReport(ctx context.Context, resp Response) Response {
-	if !resp.OK {
+	// Native search errors may carry an authoritative partial report.
+	// Helper/validation/transport failures without a report remain ordinary
+	// error envelopes, not artifacts.
+	if resp.Output == "" || (!resp.OK && resp.Status != "partial") {
 		return resp
 	}
 	// Audit degradation is an exceptional path. Do not decode and re-encode

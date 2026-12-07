@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -135,7 +136,7 @@ func TestWorkspaceSearchNoMatchExitOneIsComplete(t *testing.T) {
 	if err := json.Unmarshal([]byte(resp.Output), &result); err != nil {
 		t.Fatal(err)
 	}
-	if !result.Complete || result.Truncated || len(result.Matches) != 0 {
+	if !result.Complete || result.Truncated || len(result.Matches) != 0 || result.ExitCode == nil || *result.ExitCode != 1 {
 		t.Fatalf("unexpected no-match result: %+v", result)
 	}
 }
@@ -151,6 +152,47 @@ func TestWorkspaceSearchNativeFailurePreservesExitAndCause(t *testing.T) {
 	}
 }
 
+func TestWorkspaceSearchMixedNativeFailure(t *testing.T) {
+	s, root := workspaceSearchTestServer(t)
+	file := filepath.Join(root, "sample.go")
+	if err := os.WriteFile(file, []byte("package sample\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	match := astGrepFixtureJSON(t, file, "target(42)", 0, 0, "ARG", "42")
+	for _, limit := range []int{1, 10} {
+		writeFakeAstGrep(t, s.structuralSearchBinary, "printf '%s\\n' "+shellQuote(match)+"\necho 'native failed after valid match' >&2; exit 7\n")
+		resp := s.workspaceSearchContext(t.Context(), Request{SearchMode: "structural", Workspace: root, Language: "go", Pattern: "target($A)", SearchLimit: limit})
+		var result WorkspaceSearchResult
+		if resp.OK || resp.ExitCode != 7 || json.Unmarshal([]byte(resp.Output), &result) != nil ||
+			result.Complete || !result.Truncated || len(result.Matches) != 1 ||
+			result.ExitCode == nil || *result.ExitCode != 7 || result.ErrorCode != "search_failed" ||
+			!strings.Contains(result.NativeStderr, "native failed after valid match") {
+			t.Fatalf("mixed structural error lost verified match or cause: %+v / %+v", resp, result)
+		}
+	}
+	// An unrequested native signal is not an ordinary result limit.
+	writeFakeAstGrep(t, s.structuralSearchBinary, "echo 'native stopped unexpectedly' >&2; kill -TERM $$\n")
+	resp := s.workspaceSearchContext(t.Context(), Request{SearchMode: "structural", Workspace: root, Language: "go", Pattern: "target($A)"})
+	if resp.OK || resp.ExitCode != -1 || resp.Signal == 0 || !strings.Contains(resp.Error, "native stopped unexpectedly") {
+		t.Fatalf("unrequested signal lost: %+v", resp)
+	}
+}
+
+func TestWorkspaceSearchStartFailureHasNoNativeExit(t *testing.T) {
+	s, root := workspaceSearchTestServer(t)
+	// Version probe succeeds, but the same task-owned fixture becomes
+	// non-executable before search launch. No actual search process starts.
+	script := "#!/bin/sh\nprintf 'ast-grep 0.45.3\\n'\nchmod 600 \"$0\"\n"
+	if err := os.WriteFile(s.structuralSearchBinary, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	resp := s.workspaceSearchContext(t.Context(), Request{SearchMode: "structural", Workspace: root, Language: "go", Pattern: "x"})
+	if resp.OK || resp.ErrorCode != "search_start_failed" || resp.ExitCode != -1 ||
+		resp.ProcessStarted == nil || *resp.ProcessStarted || resp.Signal != 0 {
+		t.Fatalf("pre-start failure fabricated exit evidence: %+v", resp)
+	}
+}
+
 func TestWorkspaceSearchResultLimitStopsProducer(t *testing.T) {
 	s, root := workspaceSearchTestServer(t)
 	workspace := filepath.Join(root, "repo")
@@ -162,6 +204,7 @@ func TestWorkspaceSearchResultLimitStopsProducer(t *testing.T) {
 		t.Fatal(err)
 	}
 	var body strings.Builder
+	body.WriteString("echo 'observed diagnostic before result limit' >&2\n")
 	for i := 0; i < 5; i++ {
 		body.WriteString("printf '%s\\n' ")
 		body.WriteString(shellQuote(astGrepFixtureJSON(t, file, fmt.Sprintf("target(%d)", i), i, 0, "ARG", fmt.Sprintf("%d", i))))
@@ -182,7 +225,9 @@ func TestWorkspaceSearchResultLimitStopsProducer(t *testing.T) {
 	if err := json.Unmarshal([]byte(resp.Output), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Complete || !result.Truncated || result.TruncationReason != "result_limit" || len(result.Matches) != 2 {
+	if result.Complete || !result.Truncated || result.TruncationReason != "result_limit" || len(result.Matches) != 2 ||
+		result.ExitCode == nil || *result.ExitCode != -1 || result.Signal == 0 ||
+		!strings.Contains(result.NativeStderr, "observed diagnostic before result limit") {
 		t.Fatalf("unexpected limited result: %+v", result)
 	}
 }
@@ -193,8 +238,8 @@ func TestWorkspaceSearchTimeoutReturnsExplicitPartialState(t *testing.T) {
 	if err := os.Mkdir(workspace, 0755); err != nil {
 		t.Fatal(err)
 	}
-	writeFakeAstGrep(t, s.structuralSearchBinary, "sleep 5\n")
-	resp := s.workspaceSearchContext(context.Background(), Request{SearchMode: "structural", Workspace: workspace, Language: "go", Pattern: "target($A)", TimeoutMS: 50})
+	writeFakeAstGrep(t, s.structuralSearchBinary, "echo 'observed diagnostic before timeout' >&2; sleep 5\n")
+	resp := s.workspaceSearchContext(context.Background(), Request{SearchMode: "structural", Workspace: workspace, Language: "go", Pattern: "target($A)", TimeoutMS: 200})
 	if !resp.OK {
 		t.Fatalf("timeout should return explicit partial state: %+v", resp)
 	}
@@ -202,7 +247,9 @@ func TestWorkspaceSearchTimeoutReturnsExplicitPartialState(t *testing.T) {
 	if err := json.Unmarshal([]byte(resp.Output), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Complete || !result.Truncated || !result.TimedOut || result.TruncationReason != "timeout" {
+	if result.Complete || !result.Truncated || !result.TimedOut || result.TruncationReason != "timeout" ||
+		result.ExitCode == nil || *result.ExitCode != -1 || result.Signal == 0 ||
+		!strings.Contains(result.NativeStderr, "observed diagnostic before timeout") {
 		t.Fatalf("unexpected timeout result: %+v", result)
 	}
 }
@@ -414,5 +461,50 @@ func TestWorkspaceSearchAggregateOutputIsBounded(t *testing.T) {
 	}
 	if len(resp.Output) > 2*maxWorkspaceSearchResultBytes {
 		t.Fatalf("encoded response unexpectedly exceeded bounded envelope: %d", len(resp.Output))
+	}
+}
+
+// Diagnostic JSON escaping must not turn an already observed failure and
+// near-limit valid match prefix into an anonymous response-encoding error.
+func TestWorkspaceSearchResponsePreservesDiagnosticAtSerializedBoundary(t *testing.T) {
+	exit, ok := 2, false
+	report := WorkspaceSearchResult{
+		Mode: "text", Workspace: "/fixture", Engine: "ripgrep", Limit: 100,
+		Complete: false, Truncated: true, TruncationReason: "native_failure",
+		OK: &ok, ProcessStarted: boolPtr(true), ExitCode: &exit, ErrorCode: "search_engine_error", ErrorClass: "process",
+		NativeStderr: strings.Repeat("\x00", workspaceHelperDiagnosticBytes-20) + "native failure cause",
+	}
+	for i := 0; i < 21; i++ {
+		report.Matches = append(report.Matches, WorkspaceSearchMatch{File: "sample.txt", Text: strings.Repeat("<", maxWorkspaceSearchTextBytes)})
+	}
+	original, _ := json.Marshal(report)
+	if len(original) <= maxWorkspaceSearchResultBytes {
+		t.Fatal("fixture did not reach serialized boundary")
+	}
+	resp := workspaceSearchResponse(report)
+	var got WorkspaceSearchResult
+	if resp.OK || resp.ExitCode != 2 || json.Unmarshal([]byte(resp.Output), &got) != nil ||
+		len(resp.Output) > maxWorkspaceSearchResultBytes || !got.ReportOutputLimited || got.Complete ||
+		got.TruncationReason != "native_failure" || got.NativeStderr != report.NativeStderr ||
+		len(got.Matches) == 0 || len(got.Matches) >= len(report.Matches) {
+		t.Fatalf("bounded result lost observed failure or match prefix: ok=%t exit=%d report_bytes=%d matches=%d", resp.OK, resp.ExitCode, len(resp.Output), len(got.Matches))
+	}
+}
+
+// Raw capture cannot safely rejoin noncontiguous windows across a credential.
+// A synthetic truncated quoted assignment (including its final escape byte)
+// must be redacted before the diagnostic excerpt is exposed.
+func TestWorkspaceSearchDiagnosticCaptureMasksIncompleteValue(t *testing.T) {
+	capture := workspaceSearchDiagnosticBuffer("x")
+	const marker = "synthetic-private-tail"
+	prefix := `native failure; password="` + strings.Repeat(marker+" ", capture.limit/len(marker))
+	prefix = prefix[:capture.limit-1] + "\\"
+	_, _ = capture.Write([]byte(prefix))
+	_, _ = capture.Write([]byte(marker + `"; trailing cause`))
+	result := WorkspaceSearchResult{Mode: "text", Engine: "ripgrep"}
+	finishWorkspaceSearch(&result, &exec.Cmd{}, errors.New("fixture failure"), nil, "", "search_engine_error", capture, workspaceHelperDiagnosticBytes)
+	if !result.NativeStderrCaptureIncomplete || !result.NativeStderrTruncated || result.NativeStderrBytes <= int64(capture.limit) ||
+		strings.Contains(result.NativeStderr, marker) || !strings.Contains(result.NativeStderr, "[REDACTED]") {
+		t.Fatal("partial credential capture was not safely bounded")
 	}
 }

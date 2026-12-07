@@ -21,7 +21,7 @@ var bearerValue = regexp.MustCompile("(?i)(\\bbearer\\s+)[a-z0-9._~+/=-]+")
 // A capture window may end while an assignment's quoted value is still open.
 // In that case mask through the end of the retained window, including embedded
 // whitespace, rather than exposing the tail of an incomplete secret.
-var incompleteQuotedCredential = regexp.MustCompile("(?is)(\\b(?:authorization|password|passwd|token|secret|api[_-]?key)[ \\t]*[:=][ \\t]*)(?:\\\"(?:\\\\.|[^\\\"\\\\])*$|'(?:\\\\.|[^'\\\\])*$)")
+var incompleteQuotedCredential = regexp.MustCompile(`(?is)(\b(?:authorization|password|passwd|token|secret|api[_-]?key)[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*(?:\\)?$|'(?:\\.|[^'\\])*(?:\\)?$)`)
 
 func RedactDiagnosticText(s string) string {
 	s = authorizationValue.ReplaceAllString(s, "${1}[REDACTED]")
@@ -47,4 +47,32 @@ func BoundedDiagnosticText(raw string, limit int) (text string, omitted int64) {
 		n--
 	}
 	return safe[:n], int64(len(safe) - n)
+}
+
+// BoundedDiagnosticExcerpt keeps the start and the actionable end of a
+// contiguous diagnostic. Mask credentials BEFORE slicing: redacting a raw
+// tail alone can expose a value whose assignment began outside that window.
+// Callers with incomplete raw capture must supply only the contiguous prefix.
+func BoundedDiagnosticExcerpt(raw string, limit int) (text string, omitted int64) {
+	safe := strings.ToValidUTF8(RedactDiagnosticText(raw), "\uFFFD")
+	if limit <= 0 {
+		return "", int64(len(safe))
+	}
+	if len(safe) <= limit {
+		return safe, 0
+	}
+	const marker = "\n[... diagnostic bytes omitted ...]\n"
+	if limit <= len(marker) {
+		return BoundedDiagnosticText(raw, limit)
+	}
+	budget := limit - len(marker)
+	head := budget / 4
+	for head > 0 && !utf8.RuneStart(safe[head]) {
+		head--
+	}
+	tail := len(safe) - (budget - head)
+	for tail < len(safe) && !utf8.RuneStart(safe[tail]) {
+		tail++
+	}
+	return safe[:head] + marker + safe[tail:], int64(tail - head)
 }

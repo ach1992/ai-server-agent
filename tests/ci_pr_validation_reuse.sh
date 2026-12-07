@@ -352,7 +352,7 @@ awk '
   echo 'Protected test check must require all selected exact-candidate acceptance' >&2; exit 1;
 }
 # One ordinary race run, with the native import-graph plan.
-[ "$(grep -Fc '          go test -race -vet=off -count=1 "${packages[@]}"' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
+[ "$(grep -Fc 'go test -race -vet=off -count=1 "${packages[@]}"' "$ROOT/.github/workflows/ci.yml")" -eq 1 ] || {
   echo 'Scoped Go race suite must run once through its selected job' >&2; exit 1;
 }
 grep -qF '  go-race:' "$ROOT/.github/workflows/ci.yml"
@@ -364,12 +364,14 @@ awk '
   in_go && /^  [a-z0-9_-]+:$/ { exit }
   in_go && /- name: Non-skipped real tmux long-paste acceptance$/ { tmux++ }
   in_go && /- name: Non-skipped real worker\/Landlock transfer acceptance$/ { transfer++ }
-  in_go && /- name: Provision trusted ripgrep for SQL worker acceptance$/ { ripgrep++ }
+  in_go && /- name: Provision trusted ripgrep for source-search and SQL worker acceptance$/ { ripgrep++; rg_line=NR }
+  in_go && /- name: Scoped Go format, vet and race tests$/ { race_line=NR }
+  in_go && /REAL_SEARCH_WORKER_LANDLOCK_PROOF_PASS/ { search++ }
   in_go && /- name: Non-skipped materialized SQL real worker\/Landlock acceptance$/ { sql++ }
   in_go && /- name: Non-skipped ordinary PostgreSQL relation-move Worker\/Landlock acceptance$/ { sql2++ }
   in_go && /- name: Non-skipped SQL SELECT alias worker and direct MCP acceptance$/ { alias++ }
   in_go && /- name: Real pinned gopls large-Go semantic acceptance$/ { gopls++ }
-  END { if (tmux != 1 || transfer != 1 || ripgrep != 1 || sql != 1 || sql2 != 1 || alias != 1 || gopls != 1) exit 1 }
+  END { if (tmux != 1 || transfer != 1 || ripgrep != 1 || !race_line || rg_line >= race_line || search != 1 || sql != 1 || sql2 != 1 || alias != 1 || gopls != 1) exit 1 }
 ' "$ROOT/.github/workflows/ci.yml" || {
   echo 'Required real Go-worker acceptance steps must stay on the race shard' >&2
   exit 1

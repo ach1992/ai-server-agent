@@ -11,8 +11,6 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"github.com/ach1992/ai-server-agent/internal/secretoutput"
 )
 
 type rgTextField struct {
@@ -123,7 +121,7 @@ func workerTextSearch(op workspaceFileOperation) Response {
 	// intentionally denied by Landlock. Capture native diagnostics separately
 	// rather than discarding them when the helper returns a valid JSON reply.
 	cmd.Stdin = strings.NewReader("")
-	stderr := &workspaceHelperDiagnosticBuffer{}
+	stderr := workspaceSearchDiagnosticBuffer(op.Pattern)
 	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -194,17 +192,17 @@ func workerTextSearch(op workspaceFileOperation) Response {
 			// Only an additional match proves that the count limit omitted data.
 			// Measure encoded bytes, not raw source bytes: JSON escaping can expand
 			// a valid match enough to otherwise turn a bounded search into an error.
+			if len(result.Matches) >= limit {
+				result.Complete = false
+				result.Truncated = true
+				result.TruncationReason = "result_limit"
+				break
+			}
 			encoded, err := json.Marshal(match)
 			if err != nil {
 				result.Complete = false
 				result.Truncated = true
 				result.TruncationReason = "search_encode_failed"
-				break
-			}
-			if len(result.Matches) >= limit {
-				result.Complete = false
-				result.Truncated = true
-				result.TruncationReason = "result_limit"
 				break
 			}
 			if resultBytes+len(encoded)+1 > maxWorkspaceSearchResultBytes-16384 {
@@ -220,7 +218,7 @@ func workerTextSearch(op workspaceFileOperation) Response {
 			break
 		}
 	}
-	if scanner.Err() != nil && !result.Truncated {
+	if ctx.Err() == nil && scanner.Err() != nil && !result.Truncated {
 		result.Complete = false
 		result.Truncated = true
 		result.TruncationReason = "engine_event_too_large"
@@ -229,37 +227,7 @@ func workerTextSearch(op workspaceFileOperation) Response {
 		cancel()
 	}
 	waitErr := cmd.Wait()
-	timedOut := ctx.Err() == context.DeadlineExceeded
-	if timedOut {
-		result.Complete = false
-		result.Truncated = true
-		result.TimedOut = true
-		result.TruncationReason = "timeout"
-	}
-	if waitErr != nil && !result.Truncated {
-		var exit *exec.ExitError
-		if !errors.As(waitErr, &exit) || exit.ExitCode() != 1 {
-			detail, clipped := secretoutput.BoundedDiagnosticText(stderr.String(), workspaceHelperDiagnosticBytes)
-			message := fmt.Sprintf("ripgrep search ended unsuccessfully: %v", waitErr)
-			if detail != "" {
-				message += "; native stderr: " + detail
-			}
-			if stderr.seen > int64(stderr.buf.Len()) || clipped > 0 {
-				message += " [native stderr truncated]"
-			}
-			resp := workspaceSearchError("search_engine_error", "process", message, false)
-			resp.ExitCode = -1
-			if exit != nil {
-				resp.ExitCode = exit.ExitCode()
-			}
-			resp.DurationMS = time.Since(started).Milliseconds()
-			return resp
-		}
-	}
+	finishWorkspaceSearch(&result, cmd, waitErr, ctx.Err(), result.TruncationReason, "search_engine_error", stderr, workspaceHelperDiagnosticBytes)
 	result.DurationMS = time.Since(started).Milliseconds()
-	payload, err := json.Marshal(result)
-	if err != nil || len(payload) > maxWorkspaceSearchResultBytes {
-		return workspaceSearchError("search_encode_failed", "resource", "bounded text search response could not be encoded", false)
-	}
-	return Response{OK: true, Status: workspaceSearchStatus(result), Output: string(payload), OutputEncoding: "utf-8", BytesSeen: int64(len(payload)), BytesReturned: int64(len(payload)), DurationMS: result.DurationMS, TimedOut: result.TimedOut, Truncated: result.Truncated}
+	return workspaceSearchResponse(result)
 }
