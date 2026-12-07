@@ -154,6 +154,33 @@ func responseDeliveryFailure(resp Response, reason, message string) Response {
 	return resp
 }
 
+// Search already returns a serialized typed report. Unlike a generic
+// Response envelope, its text view can deliver those exact JSON bytes
+// directly. Do not reserve storage or serialize a second envelope for
+// reports that fit; use the existing worker-held artifact path otherwise.
+func (s *Server) retainSearchReport(ctx context.Context, resp Response) Response {
+	if !resp.OK {
+		return resp
+	}
+	// Audit degradation is an exceptional path. Do not decode and re-encode
+	// successful normal reports just to attach optional diagnostics.
+	if resp.AuditDegraded {
+		var report WorkspaceSearchResult
+		if err := json.Unmarshal([]byte(resp.Output), &report); err == nil {
+			report.AuditDegraded, report.AuditError = true, resp.AuditError
+			if raw, err := json.Marshal(report); err == nil {
+				resp.Output = string(raw)
+				resp.BytesSeen, resp.BytesReturned = int64(len(raw)), int64(len(raw))
+			}
+		}
+	}
+	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	if len(resp.Output) <= budget {
+		return resp
+	}
+	return s.spoolWorkerReport(ctx, resp, budget)
+}
+
 // Only known worker reports/receipts use this path. No Browser/credential
 // data or arbitrary response objects are persisted.
 func workerReportNeedsRetention(resp Response, budget int) bool {

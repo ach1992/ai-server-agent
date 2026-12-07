@@ -77,6 +77,36 @@ func TestSemanticReportRetentionPreservesExactPayload(t *testing.T) {
 	}
 }
 
+func TestSearchReportRetentionUsesExactTextBudget(t *testing.T) {
+	s := newSyncOutputTestServer(t)
+	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	report := func(size int) Response {
+		raw := `{"matches":["` + strings.Repeat("x", size-len(`{"matches":[""]}`)) + `"]}`
+		return Response{OK: true, Status: "complete", OutputEncoding: "utf-8", Output: raw}
+	}
+	small := report(budget)
+	got := s.retainSearchReport(t.Context(), small)
+	if got.JobID != "" || got.Output != small.Output {
+		t.Fatal("inline search was unnecessarily retained or changed")
+	}
+	large := report(budget + 1)
+	got = s.retainSearchReport(t.Context(), large)
+	if !got.OK || got.JobID == "" || got.Output != large.Output || got.OutputRecoveryError != "" {
+		t.Fatalf("large search retention failed: id=%q error=%q", got.JobID, got.OutputRecoveryError)
+	}
+	restored := s.jobOutputBounded(Request{JobID: got.JobID, Offset: 0, Limit: len(large.Output)})
+	if !restored.OK || restored.Output != large.Output || restored.EOF == nil || !*restored.EOF {
+		t.Fatalf("search artifact did not preserve exact report: %+v", restored)
+	}
+	s.syncSpoolReserveCheckTestHook = func(_ string, reserve int64) (bool, int64, error) {
+		return false, 0, nil
+	}
+	blocked := s.retainSearchReport(t.Context(), large)
+	if !blocked.OK || blocked.JobID != "" || blocked.Output != large.Output || blocked.OutputRecoveryError == "" {
+		t.Fatal("failed retention concealed outcome or claimed a nonexistent artifact")
+	}
+}
+
 func TestSemanticReportRetentionFailurePreservesEvidence(t *testing.T) {
 	s := newSyncOutputTestServer(t)
 	raw := `{"results":["` + strings.Repeat("report", 10000) + `"]}`

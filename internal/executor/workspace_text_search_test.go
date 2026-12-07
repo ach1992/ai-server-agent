@@ -42,7 +42,11 @@ func TestWorkerLandlockedTextSearchResultsAndBounds(t *testing.T) {
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build helper: %v %s", err, output)
 	}
-	server := &Server{cfg: config.Config{WorkspaceDir: root}, runs: newRunLimiterWith(2, 1), workerUID: uint32(os.Geteuid()), workerGID: uint32(os.Getegid()), audit: audit.New(filepath.Join(t.TempDir(), "audit.jsonl")), workspaceHelperBinary: binary}
+	state := t.TempDir()
+	if err := os.Mkdir(filepath.Join(state, "jobs"), 0711); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{cfg: config.Config{WorkspaceDir: root, StateDir: state}, runs: newRunLimiterWith(2, 1), workerUID: uint32(os.Geteuid()), workerGID: uint32(os.Getegid()), audit: audit.New(filepath.Join(t.TempDir(), "audit.jsonl")), workspaceHelperBinary: binary}
 	search := func(req Request) WorkspaceSearchResult {
 		t.Helper()
 		req.Action = "workspace_text_search"
@@ -71,6 +75,10 @@ func TestWorkerLandlockedTextSearchResultsAndBounds(t *testing.T) {
 		if strings.Contains(m.File, "link") || strings.Contains(m.Text, "OUTSIDE") || !strings.HasPrefix(m.File, "src/") {
 			t.Fatalf("escaped or malformed result: %+v", m)
 		}
+	}
+	exact := search(Request{Pattern: "hello_", SearchLimit: 2})
+	if !exact.Complete || exact.Truncated || len(exact.Matches) != 2 {
+		t.Fatalf("exact count was falsely reported as incomplete: %+v", exact)
 	}
 	one := search(Request{Pattern: "hello_", SearchLimit: 1})
 	if one.Complete || !one.Truncated || len(one.Matches) != 1 || one.TruncationReason != "result_limit" {
@@ -180,7 +188,57 @@ func TestWorkerLandlockedTextSearchResultsAndBounds(t *testing.T) {
 		t.Fatalf("search blocked by nonregular file: %+v", noPipe)
 	}
 	invalid := server.workerWorkspaceFile(t.Context(), Request{Action: "workspace_text_search", Workspace: repo, Pattern: "["})
-	if invalid.OK {
-		t.Fatalf("invalid regex was accepted: %+v", invalid)
+	if invalid.OK || invalid.ErrorCode != "search_engine_error" || invalid.ExitCode != 2 || !strings.Contains(invalid.Error, "unclosed character class") {
+		t.Fatalf("invalid regex lost native cause or exit: %+v", invalid)
 	}
+	missing := server.workerWorkspaceFile(t.Context(), Request{Action: "workspace_text_search", Workspace: repo, Pattern: "hello_", SearchPaths: []string{"src/missing-file.txt"}})
+	if missing.OK || missing.ExitCode != 2 || !strings.Contains(missing.Error, "missing-file.txt") {
+		t.Fatalf("native path failure lost: %+v", missing)
+	}
+	// Many JSON-escaped bytes make the actual response much larger than
+	// the match's raw source length. Keep a valid bounded partial report.
+	escaped := filepath.Join(repo, "src", "escaped.txt")
+	if err := os.WriteFile(escaped, []byte(strings.Repeat(strings.Repeat("<", 8000)+"\n", 100)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	escapedResult := search(Request{Pattern: "<+", SearchPaths: []string{"src/escaped.txt"}, SearchLimit: 100})
+	if escapedResult.Complete || !escapedResult.Truncated || escapedResult.TruncationReason != "output_limit" || len(escapedResult.Matches) == 0 || len(escapedResult.Matches) >= 100 {
+		t.Fatalf("escaped output did not produce a bounded partial report: matches=%d complete=%t reason=%s", len(escapedResult.Matches), escapedResult.Complete, escapedResult.TruncationReason)
+	}
+	// Direct client search retains the report under the already-held worker
+	// slot; internal source-analysis calls never allocate that artifact.
+	client := server.clientWorkspaceFile(t.Context(), Request{Action: "workspace_text_search", Workspace: repo, Pattern: "<+", SearchPaths: []string{"src/escaped.txt"}, SearchLimit: 100})
+	if !client.OK || client.JobID == "" || client.OutputRecoveryError != "" {
+		t.Fatalf("client search retention failed: ok=%t id=%s error=%s", client.OK, client.JobID, client.OutputRecoveryError)
+	}
+	var restored strings.Builder
+	for offset := int64(0); ; {
+		page := server.jobOutputBounded(Request{JobID: client.JobID, Offset: offset, Limit: 32768})
+		if !page.OK || page.EOF == nil || page.NextOffset == nil || page.RetentionTruncated {
+			t.Fatalf("search artifact page lost: %+v", page)
+		}
+		restored.WriteString(page.Output)
+		if *page.EOF {
+			break
+		}
+		if *page.NextOffset <= offset {
+			t.Fatal("search artifact stalled")
+		}
+		offset = *page.NextOffset
+	}
+	if restored.String() != client.Output {
+		t.Fatal("retained search report differs from the original")
+	}
+	blockedAudit := filepath.Join(t.TempDir(), "blocked-parent")
+	if err := os.WriteFile(blockedAudit, []byte("file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	server.audit = audit.New(filepath.Join(blockedAudit, "audit.jsonl"))
+	degraded := server.clientWorkspaceFile(t.Context(), Request{Action: "workspace_text_search", Workspace: repo, Pattern: "hello_", SearchPaths: []string{"src/one.go"}, RequestID: "req-fixture-search"})
+	var diagnostic WorkspaceSearchResult
+	if !degraded.OK || json.Unmarshal([]byte(degraded.Output), &diagnostic) != nil || !diagnostic.AuditDegraded ||
+		!strings.Contains(diagnostic.AuditError, "read succeeded") || diagnostic.RequestID != "req-fixture-search" || len(diagnostic.Matches) != 1 {
+		t.Fatalf("read-only search concealed audit outcome or lost result: %+v / %+v", degraded, diagnostic)
+	}
+
 }

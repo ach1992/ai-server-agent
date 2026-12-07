@@ -19,8 +19,12 @@ import (
 func workspaceSearchTestServer(t *testing.T) (*Server, string) {
 	t.Helper()
 	root := t.TempDir()
+	state := t.TempDir()
+	if err := os.Mkdir(filepath.Join(state, "jobs"), 0711); err != nil {
+		t.Fatal(err)
+	}
 	return &Server{
-		cfg:                    config.Config{WorkspaceDir: root},
+		cfg:                    config.Config{WorkspaceDir: root, StateDir: state},
 		workerUID:              uint32(os.Geteuid()),
 		workerGID:              uint32(os.Getegid()),
 		runs:                   newRunLimiterWith(2, 1),
@@ -133,6 +137,17 @@ func TestWorkspaceSearchNoMatchExitOneIsComplete(t *testing.T) {
 	}
 	if !result.Complete || result.Truncated || len(result.Matches) != 0 {
 		t.Fatalf("unexpected no-match result: %+v", result)
+	}
+}
+
+func TestWorkspaceSearchNativeFailurePreservesExitAndCause(t *testing.T) {
+	s, root := workspaceSearchTestServer(t)
+	writeFakeAstGrep(t, s.structuralSearchBinary, "echo invalid-pattern >&2; exit 7\n")
+	resp := s.workspaceSearchContext(t.Context(), Request{
+		SearchMode: "structural", Workspace: root, Language: "go", Pattern: "bad",
+	})
+	if resp.OK || resp.ErrorCode != "search_failed" || resp.ExitCode != 7 || !strings.Contains(resp.Error, "invalid-pattern") {
+		t.Fatalf("native search failure lost: %+v", resp)
 	}
 }
 

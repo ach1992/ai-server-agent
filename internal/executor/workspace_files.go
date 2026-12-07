@@ -28,6 +28,7 @@ import (
 // per-goroutine Unix credentials inside the concurrent root executor.
 type workspaceFileOperation struct {
 	Action              string              `json:"action"`
+	RequestID           string              `json:"request_id,omitempty"`
 	TransferRoot        string              `json:"transfer_root,omitempty"`
 	PrincipalID         string              `json:"principal_id,omitempty"`
 	PrincipalClass      string              `json:"principal_class,omitempty"`
@@ -194,6 +195,9 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 		SearchPaths: req.SearchPaths, Globs: req.Globs, Literal: req.Literal, SearchHidden: req.SearchHidden,
 		TimeoutMS: req.TimeoutMS,
 	}
+	if req.Action == "workspace_text_search" && allowWait {
+		op.RequestID = req.RequestID
+	}
 	payload, err := json.Marshal(op)
 	if err != nil {
 		return fileError("invalid_request", "validation", err)
@@ -343,6 +347,11 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 			// audit would mislead callers and hinder later diagnosis.
 			markReadAuditFailure(&resp, auditErr)
 		}
+	}
+	// Only direct client searches need text-only report recovery. Include
+	// any observed diagnostic audit failure in the report before retention.
+	if allowWait && req.Action == "workspace_text_search" {
+		resp = s.retainSearchReport(parent, resp)
 	}
 	return resp
 }

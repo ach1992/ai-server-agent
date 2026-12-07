@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ach1992/ai-server-agent/internal/secretoutput"
 )
 
 const (
@@ -76,17 +78,22 @@ type WorkspaceSearchMatch struct {
 }
 
 type WorkspaceSearchResult struct {
-	Mode             string                 `json:"mode"`
-	Workspace        string                 `json:"workspace"`
-	Engine           string                 `json:"engine"`
-	EngineVersion    string                 `json:"engine_version"`
-	Matches          []WorkspaceSearchMatch `json:"matches"`
-	Limit            int                    `json:"limit"`
-	Complete         bool                   `json:"complete"`
-	Truncated        bool                   `json:"truncated"`
-	TruncationReason string                 `json:"truncation_reason,omitempty"`
-	TimedOut         bool                   `json:"timed_out,omitempty"`
-	DurationMS       int64                  `json:"duration_ms"`
+	Mode                string                 `json:"mode"`
+	Workspace           string                 `json:"workspace"`
+	Engine              string                 `json:"engine"`
+	EngineVersion       string                 `json:"engine_version"`
+	Matches             []WorkspaceSearchMatch `json:"matches"`
+	Limit               int                    `json:"limit"`
+	Complete            bool                   `json:"complete"`
+	Truncated           bool                   `json:"truncated"`
+	TruncationReason    string                 `json:"truncation_reason,omitempty"`
+	TimedOut            bool                   `json:"timed_out,omitempty"`
+	DurationMS          int64                  `json:"duration_ms"`
+	RequestID           string                 `json:"request_id,omitempty"`
+	AuditDegraded       bool                   `json:"audit_degraded,omitempty"`
+	AuditError          string                 `json:"audit_error,omitempty"`
+	JobID               string                 `json:"job_id,omitempty"`
+	OutputRecoveryError string                 `json:"output_recovery_error,omitempty"`
 }
 
 type astGrepPosition struct {
@@ -183,8 +190,14 @@ func (s *Server) workspaceSearchContext(parent context.Context, req Request) Res
 	defer cancel()
 	result, code, err := s.runAstGrepSearch(ctx, cancel, binary, version, searchReq)
 	result.DurationMS = time.Since(started).Milliseconds()
+	result.RequestID = req.RequestID
 	if err != nil {
 		resp := workspaceSearchError(code, "process", err.Error(), false)
+		resp.ExitCode = -1
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			resp.ExitCode = exitErr.ExitCode()
+		}
 		resp.DurationMS = result.DurationMS
 		return resp
 	}
@@ -194,7 +207,7 @@ func (s *Server) workspaceSearchContext(parent context.Context, req Request) Res
 		resp.DurationMS = result.DurationMS
 		return resp
 	}
-	return Response{
+	return s.retainSearchReport(parent, Response{
 		OK:             true,
 		Status:         workspaceSearchStatus(result),
 		Output:         string(payload),
@@ -203,7 +216,8 @@ func (s *Server) workspaceSearchContext(parent context.Context, req Request) Res
 		BytesReturned:  int64(len(payload)),
 		DurationMS:     result.DurationMS,
 		TimedOut:       result.TimedOut,
-	}
+		Truncated:      result.Truncated,
+	})
 }
 
 func workspaceSearchStatus(result WorkspaceSearchResult) string {
@@ -514,9 +528,8 @@ func (s *Server) runAstGrepSearch(ctx context.Context, cancel context.CancelFunc
 			cancel()
 			break
 		}
-		line := append([]byte(nil), scanner.Bytes()...)
 		var raw astGrepMatch
-		if err := json.Unmarshal(line, &raw); err != nil {
+		if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
 			stopReason = "invalid_engine_output"
 			cancel()
 			break
@@ -579,9 +592,13 @@ func (s *Server) runAstGrepSearch(ctx context.Context, cancel context.CancelFunc
 	}
 	message := "ast-grep search failed"
 	if stderrResult.Encoding == "utf-8" && strings.TrimSpace(stderrResult.Output) != "" {
-		message += ": " + strings.TrimSpace(stderrResult.Output)
+		detail, omitted := secretoutput.BoundedDiagnosticText(strings.TrimSpace(stderrResult.Output), maxWorkspaceSearchStderrBytes)
+		message += ": " + detail
+		if stderrResult.Truncated || omitted > 0 {
+			message += " [native stderr truncated]"
+		}
 	}
-	return result, "search_failed", errors.New(message)
+	return result, "search_failed", fmt.Errorf("%s: %w", message, waitErr)
 }
 
 func normalizeAstGrepMatch(workspace string, raw astGrepMatch) (WorkspaceSearchMatch, error) {
