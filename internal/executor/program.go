@@ -132,6 +132,10 @@ func newProgramCommand(ctx context.Context, p ProgramSpec, cwd, executionPATH st
 }
 
 func executionIntent(req Request) string {
+	if req.Plan != nil {
+		b, _ := json.Marshal(req.Plan)
+		return "plan-v1\x00" + string(b)
+	}
 	if req.Program == nil {
 		return req.Command
 	}
@@ -199,6 +203,10 @@ func knownSystemGrep(name, cwd, pathEnv string) bool {
 }
 
 func executionInputError(req Request) *Response {
+	if req.Plan != nil {
+		r := fileError("invalid_job_plan_mode", "validation", errors.New("plans belong to persistent worker tasks"))
+		return &r
+	}
 	if req.Program == nil {
 		if req.Action == "run_program" || req.ParseJSON {
 			r := fileError("invalid_program", "validation", errors.New("a structured program is required"))

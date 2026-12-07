@@ -5,6 +5,8 @@
 
 ## 1. Product Definition
 
+Persistent worker tasks support optional version-1 recoverable ordered engineering plans through the existing Job tools. Native execution, root/service operations and parallel recipes stay available. The Agent owns validated intent, supervised execution and bounded incremental evidence; the interactive client owns engineering decisions. See [the canonical plan contract](TOOL-REFERENCE.md#recoverable-engineering-plans-version-1) and [architecture](ARCHITECTURE.md#persistent-jobs).
+
 AI Server Agent is a **lightweight, extensible, AI-client-neutral remote execution and development environment** for authorized Linux hosts.
 
 It gives AI clients practical access to capabilities normally absent or restricted in chat environments, so they can perform real software development, system operations, testing, debugging, diagnostics, validation, and recoverable engineering workflows.

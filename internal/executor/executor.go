@@ -233,7 +233,7 @@ func (s *Server) handle(c net.Conn) {
 	}
 	ctx, cancel := connectionContext(c)
 	defer cancel()
-	if req.Action != "start_job" {
+	if !isStartJobAction(req.Action) {
 		req.OperationID = ""
 	}
 	if err := ensureRequestCorrelation(&req); err != nil {
@@ -274,13 +274,13 @@ func (s *Server) dispatch(req Request) Response {
 		return s.run(req)
 	case "local_mcp":
 		return s.localMCPAction(context.Background(), req)
-	case "start_job":
+	case "start_job", JobPlanStartAction:
 		return s.startJob(req)
 	case "runtime_list":
 		return s.runtimeList(req)
-	case "job_status":
+	case "job_status", JobPlanStatusAction:
 		return s.jobStatus(req)
-	case "job_output":
+	case "job_output", JobPlanOutputAction:
 		return s.jobOutput(req)
 	case "job_stop":
 		return s.jobStop(req)
@@ -426,6 +426,27 @@ func (s *Server) startJob(req Request) Response {
 	return s.startJobBounded(req)
 }
 func (s *Server) jobStatus(req Request) Response {
+	resp := s.jobStatusBase(req)
+	if _, err := safeID(req.JobID); err != nil || resp.JobPlan != nil {
+		return resp
+	}
+	paths := jobPathsFor(filepath.Join(s.cfg.StateDir, "jobs"), req.JobID)
+	if !isPlanJobID(req.JobID) && !s.hasPlanManifest(paths) {
+		if req.Action == JobPlanStatusAction || req.StageID != "" || req.StageAfter != 0 || req.Limit != 0 {
+			return fileError("job_plan_evidence_unavailable", "state", errors.New("no retained execution plan for this job"))
+		}
+		return resp
+	}
+	c, found, err := s.planClaim(req.JobID)
+	if err != nil {
+		return unknownPlanResponse(req.JobID, "protected plan claim unavailable: "+err.Error())
+	}
+	if !found {
+		return unknownPlanResponse(req.JobID, "protected plan claim unavailable; aggregate completion cannot be proven")
+	}
+	return s.attachPlanStatus(resp, req, c)
+}
+func (s *Server) jobStatusBase(req Request) Response {
 	id, err := safeID(req.JobID)
 	if err != nil {
 		return Response{Error: err.Error(), ReasonCode: "invalid_job_id", ErrorCode: "invalid_job_id", ErrorClass: "validation"}
@@ -438,7 +459,7 @@ func (s *Server) jobStatus(req Request) Response {
 	defer s.jobsMu.Unlock()
 	jobsDir := filepath.Join(s.cfg.StateDir, "jobs")
 	paths := jobPathsFor(jobsDir, id)
-	if terminal, found := s.jobTerminalReplayResponse(paths.status, id); found {
+	if terminal, found := s.jobTerminalReplayResponseForRequest(paths.status, id, req); found {
 		return terminal
 	}
 
@@ -465,7 +486,7 @@ func (s *Server) jobStatus(req Request) Response {
 			if err := removeTerminalCommandHandoff(paths.command); err != nil {
 				return jobStateError("job_status_unavailable", err)
 			}
-			terminal, _ := s.jobTerminalReplayResponse(paths.status, id)
+			terminal, _ := s.jobTerminalReplayResponseForRequest(paths.status, id, req)
 			return terminal
 		}
 	}
@@ -519,11 +540,24 @@ func (s *Server) jobStop(req Request) (resp Response) {
 	if er != nil {
 		if stopCtx.Err() != nil || errors.Is(er, context.DeadlineExceeded) || errors.Is(er, exec.ErrWaitDelay) {
 			resp = unknownJobLaunchResponse(id, "systemd job stop timed out; unit termination has not been verified")
-		} else {
-			resp = Response{Error: er.Error(), ReasonCode: "job_stop_failed", ErrorCode: "job_stop_failed", ErrorClass: "process", JobID: id}
+			applyOutputResult(&resp, result)
+			return resp
 		}
-		applyOutputResult(&resp, result)
-		return resp
+		// --collect can unload an interrupted plan before the explicit stop.
+		// Only a protected, previously started plan and an affirmative exact
+		// absent-unit observation qualify for reconciliation. Keep the original
+		// stop error for all other failures, and still verify inactivity below.
+		claim, found, claimErr := s.planClaim(id)
+		absent := false
+		if claimErr == nil && found && claim.State == "started" {
+			probe, probeErr := runBoundedJobSystemd(stopCtx, jobSystemdProbeTimeout, "systemctl", "show", "ai-job-"+id, "--property=LoadState", "--value", "--no-pager")
+			absent = probeErr == nil && !probe.Truncated && strings.TrimSpace(probe.Output) == "not-found"
+		}
+		if !absent || stopCtx.Err() != nil {
+			resp = Response{Error: er.Error(), ReasonCode: "job_stop_failed", ErrorCode: "job_stop_failed", ErrorClass: "process", JobID: id}
+			applyOutputResult(&resp, result)
+			return resp
+		}
 	}
 	active, verifyErr := jobUnitActiveContext(stopCtx, id)
 	if verifyErr != nil || active {

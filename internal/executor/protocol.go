@@ -27,6 +27,7 @@ type Request struct {
 	Action             string               `json:"action"`
 	Command            string               `json:"command,omitempty"`
 	Program            *ProgramSpec         `json:"program,omitempty"`
+	Plan               *JobPlan             `json:"plan,omitempty"`
 	LocalMCP           *LocalMCPSpec        `json:"local_mcp,omitempty"`
 	ProjectCode        *ProjectCodeSpec     `json:"project_code,omitempty"`
 	ParseJSON          bool                 `json:"parse_json,omitempty"`
@@ -44,6 +45,8 @@ type Request struct {
 	PrincipalName      string               `json:"principal_name,omitempty"`
 	JobID              string               `json:"job_id,omitempty"`
 	JobStream          string               `json:"job_stream,omitempty"`
+	StageID            string               `json:"stage_id,omitempty"`
+	StageAfter         int                  `json:"stage_after,omitempty"`
 	Kind               string               `json:"kind,omitempty"`
 	Label              string               `json:"label,omitempty"`
 	SessionID          string               `json:"session_id,omitempty"`
@@ -165,6 +168,9 @@ type Response struct {
 	Approval                     interface{}                `json:"approval,omitempty"`
 	JobID                        string                     `json:"job_id,omitempty"`
 	JobStream                    string                     `json:"job_stream,omitempty"`
+	JobPlan                      *JobPlanStatus             `json:"job_plan,omitempty"`
+	JobStage                     *JobStageReceipt           `json:"job_stage,omitempty"`
+	StageEffectiveOffset         *int64                     `json:"stage_effective_offset,omitempty"`
 	RuntimeAfter                 string                     `json:"runtime_after,omitempty"`
 	RuntimeNextAfter             *string                    `json:"runtime_next_after,omitempty"`
 	RuntimeObservationIncomplete bool                       `json:"runtime_observation_incomplete,omitempty"`

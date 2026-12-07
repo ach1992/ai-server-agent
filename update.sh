@@ -223,6 +223,15 @@ verify_downloaded_installer_credential_compatibility(){
 verify_downloaded_installer_job_storage_compatibility(){
   local candidate="$1" config="${2:-/etc/ai-server-agent/config.json}" active_binary="${3:-/usr/local/bin/ai-server-agent}" contract
   [ -s "$config" ] || return 0
+  if ! grep -Fq 'JOB_PLAN_STORAGE_CONTRACT_V1:' "$candidate"; then
+    contract="$("$active_binary" -config "$config" job-plan-storage-contract 2>/dev/null)" || contract=""
+    if [ "$contract" = "job-plan-storage-v1" ]; then
+      "$active_binary" -config "$config" validate-legacy-job-plan-storage || {
+        cli_error "Older installer cannot reconcile existing plan jobs. Drain or reconcile exact jobs on the compatible version. No installer was executed."
+        return 1
+      }
+    fi
+  fi
   if grep -Fq 'JOB_STORAGE_CAPACITY_CONTRACT_V1:' "$candidate"; then return 0; fi
   contract="$("$active_binary" -config "$config" job-storage-contract 2>/dev/null)" || return 0
   [ "$contract" = "job-storage-capacity-v1" ] || return 0

@@ -46,7 +46,7 @@ if [ "${selected[manual_fixture_checks]}" = true ]; then
   python3 -B - <<'PYTHON'
 from pathlib import Path
 for name in ("scripts/optional-adapter-smoke.py", "tests/integrated_data_path.py",
-             "tests/rust_native_acceptance.py", "tests/rust_native_baseline.py"):
+             "tests/job_plan_acceptance.py", "tests/rust_native_acceptance.py", "tests/rust_native_baseline.py"):
     # Compile in memory, including scope checks absent from AST-only parsing.
     # Do not execute the fixture or write bytecode.
     compile(Path(name).read_bytes(), name, "exec")

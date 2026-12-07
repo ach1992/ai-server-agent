@@ -88,7 +88,9 @@ func jobStorageAdd(a, b int64) int64 {
 // possible additional growth of a known active/pending stream, never the
 // bytes of completed artifacts or all hypothetical future slot admissions.
 func jobRingGrowth(path string, capacity int64) int64 {
-	need := capacity + jobLogHeaderSize
+	return jobFileGrowth(path, capacity+jobLogHeaderSize)
+}
+func jobFileGrowth(path string, need int64) int64 {
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() > need {
 		return need
@@ -235,6 +237,10 @@ func jobClaimGrowth(jobsDir string, c jobClaim) (int64, error) {
 	growth := jobRingGrowth(paths.log, capacity)
 	if streams == 2 {
 		growth = jobStorageAdd(growth, jobRingGrowth(paths.stderr, capacity))
+	}
+	if c.PlanStages > 0 {
+		growth = jobStorageAdd(growth, jobFileGrowth(paths.planManifest, int64(c.PlanStages)*planManifestSize))
+		growth = jobStorageAdd(growth, jobFileGrowth(paths.planJournal, int64(c.PlanStages)*2*planEventSize))
 	}
 	return growth, nil
 }
@@ -420,6 +426,10 @@ func (s *Server) observeTrackedJobStorage(ctx context.Context, jobsDir string) (
 // Called after files and the protected claimed record exist, before dispatch.
 // The shared spool lock serializes actual allocation and disk observation.
 func (s *Server) reserveJobRings(paths []string, capacity int64, claimPath string) error {
+	return s.reserveJobStorage(paths, capacity, claimPath, nil)
+}
+
+func (s *Server) reserveJobStorage(paths []string, capacity int64, claimPath string, plan *JobPlan) error {
 	if !validJobCaptureBytes(capacity) || (len(paths) != 1 && len(paths) != 2) {
 		return errors.New("invalid persistent job ring capacity")
 	}
@@ -441,6 +451,9 @@ func (s *Server) reserveJobRings(paths []string, capacity int64, claimPath strin
 		}
 	}
 	need := (capacity + jobLogHeaderSize) * int64(len(paths))
+	if plan != nil {
+		need = jobStorageAdd(need, planMetadataSize(len(plan.Stages)))
+	}
 	required := jobStorageAdd(reserve, need)
 	safe, free, err := jobStateHasReserve(jobsDir, required)
 	if err != nil {
@@ -453,6 +466,9 @@ func (s *Server) reserveJobRings(paths []string, capacity int64, claimPath strin
 		if err := s.prepareJobRing(path, capacity, len(paths) == 1, claimPath, id); err != nil {
 			return err
 		}
+	}
+	if plan != nil {
+		return s.preparePlanMetadata(jobPathsFor(jobsDir, id), plan)
 	}
 	return nil
 }

@@ -54,7 +54,7 @@ A proposed first-class feature should answer:
 
 These receive a stable Agent-facing abstraction because structured integration materially improves common workflows:
 
-- bounded commands and persistent jobs;
+- bounded commands, persistent jobs and optional [recoverable engineering plans](TOOL-REFERENCE.md#recoverable-engineering-plans-version-1) for predetermined stages; native recipes remain preferred when sufficient;
 - repository/worktree/workspace identity and lifecycle;
 - worker-authority safe workspace read/edit;
 - bounded text search;
