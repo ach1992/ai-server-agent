@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ach1992/ai-server-agent/internal/secretoutput"
 )
 
 const (
@@ -76,17 +78,34 @@ type WorkspaceSearchMatch struct {
 }
 
 type WorkspaceSearchResult struct {
-	Mode             string                 `json:"mode"`
-	Workspace        string                 `json:"workspace"`
-	Engine           string                 `json:"engine"`
-	EngineVersion    string                 `json:"engine_version"`
-	Matches          []WorkspaceSearchMatch `json:"matches"`
-	Limit            int                    `json:"limit"`
-	Complete         bool                   `json:"complete"`
-	Truncated        bool                   `json:"truncated"`
-	TruncationReason string                 `json:"truncation_reason,omitempty"`
-	TimedOut         bool                   `json:"timed_out,omitempty"`
-	DurationMS       int64                  `json:"duration_ms"`
+	Mode                          string                 `json:"mode"`
+	Workspace                     string                 `json:"workspace"`
+	Engine                        string                 `json:"engine"`
+	EngineVersion                 string                 `json:"engine_version"`
+	Matches                       []WorkspaceSearchMatch `json:"matches"`
+	Limit                         int                    `json:"limit"`
+	Complete                      bool                   `json:"complete"`
+	Truncated                     bool                   `json:"truncated"`
+	TruncationReason              string                 `json:"truncation_reason,omitempty"`
+	TimedOut                      bool                   `json:"timed_out,omitempty"`
+	DurationMS                    int64                  `json:"duration_ms"`
+	RequestID                     string                 `json:"request_id,omitempty"`
+	AuditDegraded                 bool                   `json:"audit_degraded,omitempty"`
+	AuditError                    string                 `json:"audit_error,omitempty"`
+	JobID                         string                 `json:"job_id,omitempty"`
+	OutputRecoveryError           string                 `json:"output_recovery_error,omitempty"`
+	OK                            *bool                  `json:"ok,omitempty"`
+	ProcessStarted                *bool                  `json:"process_started,omitempty"`
+	ExitCode                      *int                   `json:"exit_code,omitempty"`
+	Signal                        int                    `json:"signal,omitempty"`
+	ErrorCode                     string                 `json:"error_code,omitempty"`
+	ErrorClass                    string                 `json:"error_class,omitempty"`
+	Error                         string                 `json:"error,omitempty"`
+	NativeStderr                  string                 `json:"native_stderr,omitempty"`
+	NativeStderrBytes             int64                  `json:"native_stderr_bytes_seen,omitempty"`
+	NativeStderrTruncated         bool                   `json:"native_stderr_truncated,omitempty"`
+	NativeStderrCaptureIncomplete bool                   `json:"native_stderr_capture_incomplete,omitempty"`
+	ReportOutputLimited           bool                   `json:"report_output_limited,omitempty"`
 }
 
 type astGrepPosition struct {
@@ -135,7 +154,7 @@ type workspaceSearchRequest struct {
 }
 
 func workspaceSearchError(code, class, message string, retryable bool) Response {
-	return Response{Error: message, ReasonCode: code, ErrorCode: code, ErrorClass: class, Retryable: retryable}
+	return Response{Error: message, ReasonCode: code, ErrorCode: code, ErrorClass: class, Retryable: retryable, ExitCode: -1, ProcessStarted: boolPtr(false)}
 }
 
 func (s *Server) workspaceSearchContext(parent context.Context, req Request) Response {
@@ -183,27 +202,136 @@ func (s *Server) workspaceSearchContext(parent context.Context, req Request) Res
 	defer cancel()
 	result, code, err := s.runAstGrepSearch(ctx, cancel, binary, version, searchReq)
 	result.DurationMS = time.Since(started).Milliseconds()
+	result.RequestID = req.RequestID
 	if err != nil {
+		// Startup failure has no search-process exit evidence.
 		resp := workspaceSearchError(code, "process", err.Error(), false)
 		resp.DurationMS = result.DurationMS
 		return resp
 	}
+	return s.retainSearchReport(parent, workspaceSearchResponse(result))
+}
+
+// Native parsers may echo a valid-sized input twice before the actual error.
+// Capture a contiguous, lazily allocated prefix with room for those echoes
+// plus the existing native stderr budget. Never present a disjoint raw tail
+// whose credential assignment may have begun in omitted bytes.
+func workspaceSearchDiagnosticBuffer(pattern string) *workspaceHelperDiagnosticBuffer {
+	return &workspaceHelperDiagnosticBuffer{limit: maxWorkspaceSearchStderrBytes + 2*len(pattern)}
+}
+
+// Process outcome and search coverage are separate. A requested early stop
+// does not prove an error on unvisited paths, and it cannot erase an error
+// already observed by Wait or stderr. Exit 1 with no matches is native
+// no-match success; a signal has no numeric native exit code.
+func finishWorkspaceSearch(result *WorkspaceSearchResult, cmd *exec.Cmd, waitErr, ctxErr error, stopReason, failureCode string, stderr *workspaceHelperDiagnosticBuffer, diagnosticBudget int) {
+	result.ProcessStarted = boolPtr(cmd.Process != nil)
+	exitCode := -1
+	if cmd.ProcessState != nil {
+		exitCode = cmd.ProcessState.ExitCode()
+		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			result.Signal = int(status.Signal())
+		}
+	}
+	result.ExitCode = &exitCode
+	result.NativeStderrBytes = stderr.seen
+	if stderr.seen != 0 {
+		var omitted int64
+		result.NativeStderr, omitted = secretoutput.BoundedDiagnosticExcerpt(strings.TrimSpace(stderr.String()), diagnosticBudget)
+		result.NativeStderrCaptureIncomplete = stderr.seen > int64(stderr.buf.Len())
+		result.NativeStderrTruncated = omitted > 0 || result.NativeStderrCaptureIncomplete
+	}
+	if errors.Is(ctxErr, context.DeadlineExceeded) {
+		result.TimedOut = true
+		if stopReason == "" {
+			stopReason = "timeout"
+		}
+	} else if ctxErr != nil && stopReason == "" {
+		stopReason = "cancelled"
+		result.ErrorCode, result.Error = "search_cancelled", ctxErr.Error()
+	}
+	var exitErr *exec.ExitError
+	nativeFailure := exitCode > 0 && !(exitCode == 1 && len(result.Matches) == 0)
+	nativeFailure = nativeFailure || (result.Signal != 0 && stopReason == "")
+	if waitErr != nil && !errors.As(waitErr, &exitErr) &&
+		!(stopReason != "" && (errors.Is(waitErr, context.Canceled) || errors.Is(waitErr, context.DeadlineExceeded))) {
+		nativeFailure = true
+	}
+	if nativeFailure {
+		result.ErrorCode = failureCode
+		result.Error = fmt.Sprintf("%s search ended unsuccessfully: %v", result.Engine, waitErr)
+		if stopReason == "" {
+			stopReason = "native_failure"
+		}
+	}
+	if stopReason == "invalid_engine_output" {
+		result.ErrorCode = "search_output_invalid"
+		result.Error = "ast-grep returned invalid structured output"
+	}
+	if result.ErrorCode != "" {
+		result.ErrorClass = "process"
+	}
+	result.Complete = stopReason == "" && result.ErrorCode == ""
+	result.Truncated = !result.Complete
+	result.TruncationReason = stopReason
+	result.OK = boolPtr(result.ErrorCode == "")
+}
+
+// Preserve valid observed matches even on native error. Text reports retain
+// their existing serialized ceiling; diagnostics can consume the remaining
+// envelope budget, so shorten only the necessary match suffix when needed.
+func workspaceSearchResponse(result WorkspaceSearchResult) Response {
 	payload, err := json.Marshal(result)
-	if err != nil {
-		resp := workspaceSearchError("search_encode_failed", "internal", "workspace search result could not be encoded", false)
-		resp.DurationMS = result.DurationMS
-		return resp
+	if err == nil && result.Mode == "text" && len(payload) > maxWorkspaceSearchResultBytes {
+		result.Complete, result.Truncated = false, true
+		result.ReportOutputLimited = true
+		if result.TruncationReason == "" {
+			result.TruncationReason = "output_limit"
+		}
+		excess := len(payload) - maxWorkspaceSearchResultBytes
+		for excess > 0 && len(result.Matches) > 0 {
+			last := len(result.Matches) - 1
+			raw, _ := json.Marshal(result.Matches[last])
+			excess -= len(raw) + 1
+			result.Matches = result.Matches[:last]
+		}
+		payload, err = json.Marshal(result)
+		// Changing the truncation metadata can expand the envelope slightly.
+		for err == nil && len(payload) > maxWorkspaceSearchResultBytes && len(result.Matches) > 0 {
+			result.Matches = result.Matches[:len(result.Matches)-1]
+			payload, err = json.Marshal(result)
+		}
 	}
-	return Response{
-		OK:             true,
-		Status:         workspaceSearchStatus(result),
-		Output:         string(payload),
-		OutputEncoding: "utf-8",
-		BytesSeen:      int64(len(payload)),
-		BytesReturned:  int64(len(payload)),
-		DurationMS:     result.DurationMS,
-		TimedOut:       result.TimedOut,
+	if err != nil || (result.Mode == "text" && len(payload) > maxWorkspaceSearchResultBytes) {
+		failed := workspaceSearchError("search_encode_failed", "resource", "bounded search response could not be encoded", false)
+		failed.ProcessStarted, failed.Signal, failed.TimedOut = result.ProcessStarted, result.Signal, result.TimedOut
+		failed.DurationMS, failed.RequestID, failed.Truncated = result.DurationMS, result.RequestID, true
+		if result.ExitCode != nil {
+			failed.ExitCode = *result.ExitCode
+		}
+		return failed
 	}
+	resp := Response{
+		OK: result.ErrorCode == "", Status: workspaceSearchStatus(result),
+		Output: string(payload), OutputEncoding: "utf-8",
+		BytesSeen: int64(len(payload)), BytesReturned: int64(len(payload)),
+		DurationMS: result.DurationMS, TimedOut: result.TimedOut, Truncated: result.Truncated,
+		RequestID: result.RequestID, ProcessStarted: result.ProcessStarted, Signal: result.Signal,
+		ExitCode: -1, Error: result.Error, ErrorCode: result.ErrorCode, ReasonCode: result.ErrorCode, ErrorClass: result.ErrorClass,
+	}
+	if result.ExitCode != nil {
+		resp.ExitCode = *result.ExitCode
+	}
+	if result.ErrorCode != "" && result.NativeStderr != "" {
+		resp.Error += "; native stderr: " + result.NativeStderr
+	}
+	if result.ErrorCode != "" && result.NativeStderrTruncated {
+		resp.Error += " [native stderr truncated]"
+		if result.NativeStderrCaptureIncomplete {
+			resp.Error += " [remaining raw diagnostic unavailable]"
+		}
+	}
+	return resp
 }
 
 func workspaceSearchStatus(result WorkspaceSearchResult) string {
@@ -498,7 +626,7 @@ func (s *Server) runAstGrepSearch(ctx context.Context, cancel context.CancelFunc
 	if err != nil {
 		return result, "search_start_failed", err
 	}
-	stderr := newBoundedOutputCollector(maxWorkspaceSearchStderrBytes)
+	stderr := workspaceSearchDiagnosticBuffer(req.pattern)
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return result, "search_start_failed", err
@@ -514,9 +642,8 @@ func (s *Server) runAstGrepSearch(ctx context.Context, cancel context.CancelFunc
 			cancel()
 			break
 		}
-		line := append([]byte(nil), scanner.Bytes()...)
 		var raw astGrepMatch
-		if err := json.Unmarshal(line, &raw); err != nil {
+		if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
 			stopReason = "invalid_engine_output"
 			cancel()
 			break
@@ -544,44 +671,14 @@ func (s *Server) runAstGrepSearch(ctx context.Context, cancel context.CancelFunc
 	scanErr := scanner.Err()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		stopReason = "timeout"
-	} else if scanErr != nil && stopReason == "" {
+	} else if ctx.Err() == nil && scanErr != nil && stopReason == "" {
 		stopReason = "match_too_large"
 		cancel()
 	}
 
 	waitErr := cmd.Wait()
-	stderrResult := stderr.Result()
-	if stopReason == "invalid_engine_output" {
-		return result, "search_output_invalid", errors.New("ast-grep returned invalid structured output")
-	}
-	if stopReason != "" && stopReason != "timeout" {
-		result.Complete = false
-		result.Truncated = true
-		result.TruncationReason = stopReason
-		return result, "", nil
-	}
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		result.Complete = false
-		result.Truncated = true
-		result.TruncationReason = "timeout"
-		result.TimedOut = true
-		return result, "", nil
-	}
-	if ctx.Err() != nil {
-		return result, "search_cancelled", ctx.Err()
-	}
-	if waitErr == nil {
-		return result, "", nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 && len(result.Matches) == 0 {
-		return result, "", nil
-	}
-	message := "ast-grep search failed"
-	if stderrResult.Encoding == "utf-8" && strings.TrimSpace(stderrResult.Output) != "" {
-		message += ": " + strings.TrimSpace(stderrResult.Output)
-	}
-	return result, "search_failed", errors.New(message)
+	finishWorkspaceSearch(&result, cmd, waitErr, ctx.Err(), stopReason, "search_failed", stderr, maxWorkspaceSearchStderrBytes)
+	return result, "", nil
 }
 
 func normalizeAstGrepMatch(workspace string, raw astGrepMatch) (WorkspaceSearchMatch, error) {
