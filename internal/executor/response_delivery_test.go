@@ -77,6 +77,60 @@ func TestSemanticReportRetentionPreservesExactPayload(t *testing.T) {
 	}
 }
 
+func TestSearchReportRetentionUsesExactTextBudget(t *testing.T) {
+	mockActiveUnits(t) // this fixture owns no live systemd units
+	s := newSyncOutputTestServer(t)
+	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
+	report := func(size int) Response {
+		raw := `{"matches":["` + strings.Repeat("x", size-len(`{"matches":[""]}`)) + `"]}`
+		return Response{OK: true, Status: "complete", OutputEncoding: "utf-8", Output: raw}
+	}
+	small := report(budget)
+	got := s.retainSearchReport(t.Context(), small)
+	if got.JobID != "" || got.Output != small.Output {
+		t.Fatal("inline search was unnecessarily retained or changed")
+	}
+	large := report(budget + 1)
+	got = s.retainSearchReport(t.Context(), large)
+	if !got.OK || got.JobID == "" || got.Output != large.Output || got.OutputRecoveryError != "" {
+		t.Fatalf("large search retention failed: id=%q error=%q", got.JobID, got.OutputRecoveryError)
+	}
+	restored := s.jobOutputBounded(Request{JobID: got.JobID, Offset: 0, Limit: len(large.Output)})
+	if !restored.OK || restored.Output != large.Output || restored.EOF == nil || !*restored.EOF {
+		t.Fatalf("search artifact did not preserve exact report: %+v", restored)
+	}
+	// The existing non-process artifact path also retains a valid report
+	// from an unsuccessful native search without rewriting the outcome.
+	failure := large
+	failure.OK, failure.Status, failure.ExitCode = false, "partial", 2
+	failure.ErrorCode = "search_engine_error"
+	failureGot := s.retainSearchReport(t.Context(), failure)
+	if failureGot.OK || failureGot.ExitCode != 2 || failureGot.ErrorCode != failure.ErrorCode ||
+		failureGot.JobID == "" || failureGot.OutputRecoveryError != "" {
+		t.Fatalf("failed search retention altered native outcome: ok=%t exit=%d id=%q recovery_error=%q", failureGot.OK, failureGot.ExitCode, failureGot.JobID, failureGot.OutputRecoveryError)
+	}
+	failurePage := s.jobOutputBounded(Request{JobID: failureGot.JobID, Offset: 0, Limit: len(failure.Output)})
+	if !failurePage.OK || failurePage.Output != failure.Output || failurePage.EOF == nil || !*failurePage.EOF {
+		t.Fatal("failed search report could not be recovered exactly")
+	}
+	s.syncSpoolReserveCheckTestHook = func(_ string, reserve int64) (bool, int64, error) {
+		return false, 0, nil
+	}
+	blocked := s.retainSearchReport(t.Context(), large)
+	blockedFailure := s.retainSearchReport(t.Context(), failure)
+	if blockedFailure.OK || blockedFailure.ExitCode != 2 || blockedFailure.JobID != "" ||
+		blockedFailure.Output != failure.Output || blockedFailure.OutputRecoveryError == "" {
+		t.Fatal("storage refusal erased native error or its verified report")
+	}
+	ordinaryFailure := s.retainSearchReport(t.Context(), Response{Output: large.Output, Status: "helper_failed", ErrorCode: "workspace_helper_failed"})
+	if ordinaryFailure.JobID != "" || ordinaryFailure.OutputRecoveryError != "" {
+		t.Fatal("non-report helper failure was incorrectly retained")
+	}
+	if !blocked.OK || blocked.JobID != "" || blocked.Output != large.Output || blocked.OutputRecoveryError == "" {
+		t.Fatal("failed retention concealed outcome or claimed a nonexistent artifact")
+	}
+}
+
 func TestSemanticReportRetentionFailurePreservesEvidence(t *testing.T) {
 	s := newSyncOutputTestServer(t)
 	raw := `{"results":["` + strings.Repeat("report", 10000) + `"]}`

@@ -26,6 +26,8 @@ func TestDiagnosticRedactionMasksIncompleteQuotedAssignments(t *testing.T) {
 		"native failure; password=\"many private words near boundary",
 		"native failure; token='many private words near boundary",
 		"native failure; api_key=\"escaped \\\" inner quote and more private words",
+		`native failure; password="many private words ending with \`,
+		`native failure; token='many private words ending with \`,
 	} {
 		redacted := RedactDiagnosticText(fragment)
 		if strings.Contains(redacted, "private words") || !strings.Contains(redacted, "[REDACTED]") ||
@@ -85,5 +87,26 @@ func TestDiagnosticRedactionMasksCompleteAuthorizationField(t *testing.T) {
 				t.Fatalf("redaction discarded independent diagnostics: %q", out)
 			}
 		})
+	}
+}
+
+func TestBoundedDiagnosticExcerptKeepsCauseAfterSafeRedaction(t *testing.T) {
+	const secret = "synthetic private credential value"
+	raw := "native parse failure; password=\"" + strings.Repeat(secret, 300) + "\"; " +
+		strings.Repeat("echoed-expression ", 500) + "error: unclosed character class"
+	got, omitted := BoundedDiagnosticExcerpt(raw, 4096)
+	if len(got) > 4096 || omitted == 0 || !utf8.ValidString(got) ||
+		strings.Contains(got, secret) || !strings.Contains(got, "password=[REDACTED]") ||
+		!strings.Contains(got, "error: unclosed character class") {
+		t.Fatalf("excerpt lost cause or exposed credential: len=%d omitted=%d", len(got), omitted)
+	}
+	raw = "native parse failure; password='" + strings.Repeat(secret, 300)
+	got, _ = BoundedDiagnosticExcerpt(raw, 4096)
+	if strings.Contains(got, secret) || !strings.Contains(got, "[REDACTED]") {
+		t.Fatal("incomplete credential exposed at capture boundary")
+	}
+	got, omitted = BoundedDiagnosticExcerpt(strings.Repeat("界", 5000)+"cause", 4096)
+	if len(got) > 4096 || omitted == 0 || !utf8.ValidString(got) || !strings.HasSuffix(got, "cause") {
+		t.Fatal("excerpt lost UTF-8 boundary or trailing cause")
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -81,7 +80,7 @@ func workerTextSearch(op workspaceFileOperation) Response {
 	if limit == 0 {
 		limit = defaultWorkspaceSearchLimit
 	}
-	args := []string{"--json", "--no-config", "--no-messages", "--no-follow", "--color=never"}
+	args := []string{"--json", "--no-config", "--no-follow", "--color=never"}
 	// Internal SQL schema navigation must scan hidden migration directories;
 	// ordinary caller-initiated text search keeps its previous behavior.
 	if op.SearchHidden {
@@ -119,9 +118,11 @@ func workerTextSearch(op workspaceFileOperation) Response {
 	cmd.Dir = root.Name()
 	cmd.Env = []string{"HOME=/nonexistent", "RIPGREP_CONFIG_PATH=", "PATH=" + safeCommandPath, "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "NO_COLOR=1"}
 	// Reuse inherited descriptors: opening /dev/null after the sandbox is
-	// intentionally denied by Landlock, and stderr never goes to MCP output.
+	// intentionally denied by Landlock. Capture native diagnostics separately
+	// rather than discarding them when the helper returns a valid JSON reply.
 	cmd.Stdin = strings.NewReader("")
-	cmd.Stderr = os.Stderr
+	stderr := workspaceSearchDiagnosticBuffer(op.Pattern)
+	cmd.Stderr = stderr
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return workspaceSearchError("search_engine_unavailable", "process", "ripgrep output pipe unavailable", true)
@@ -129,7 +130,7 @@ func workerTextSearch(op workspaceFileOperation) Response {
 	if err := cmd.Start(); err != nil {
 		return workspaceSearchError("search_engine_unavailable", "process", fmt.Sprintf("ripgrep failed to start in sandbox: %v", err), true)
 	}
-	result := WorkspaceSearchResult{Mode: "text", Workspace: op.Workspace, Engine: "ripgrep", Limit: limit, Complete: true, Matches: []WorkspaceSearchMatch{}}
+	result := WorkspaceSearchResult{Mode: "text", RequestID: op.RequestID, Workspace: op.Workspace, Engine: "ripgrep", Limit: limit, Complete: true, Matches: []WorkspaceSearchMatch{}}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 32<<10), maxWorkspaceSearchLineBytes)
 	resultBytes := 0
@@ -180,27 +181,44 @@ func workerTextSearch(op workspaceFileOperation) Response {
 				text = text[:end]
 				truncatedText = true
 			}
-			result.Matches = append(result.Matches, WorkspaceSearchMatch{
+			match := WorkspaceSearchMatch{
 				File: path, Language: "text", Text: text, TextTruncated: truncatedText,
 				Range: SearchRange{
 					ByteOffset: SearchByteOffset{Start: event.Data.AbsoluteOffset + int64(sub.Start), End: event.Data.AbsoluteOffset + int64(sub.End)},
 					Start:      SearchPosition{Line: event.Data.LineNumber - 1, Column: sub.Start},
 					End:        SearchPosition{Line: event.Data.LineNumber - 1, Column: sub.End},
 				},
-			})
-			resultBytes += len(path) + len(text) + 256
-			if len(result.Matches) >= limit || resultBytes > maxWorkspaceSearchResultBytes-16384 {
+			}
+			// Only an additional match proves that the count limit omitted data.
+			// Measure encoded bytes, not raw source bytes: JSON escaping can expand
+			// a valid match enough to otherwise turn a bounded search into an error.
+			if len(result.Matches) >= limit {
 				result.Complete = false
 				result.Truncated = true
 				result.TruncationReason = "result_limit"
 				break
 			}
+			encoded, err := json.Marshal(match)
+			if err != nil {
+				result.Complete = false
+				result.Truncated = true
+				result.TruncationReason = "search_encode_failed"
+				break
+			}
+			if resultBytes+len(encoded)+1 > maxWorkspaceSearchResultBytes-16384 {
+				result.Complete = false
+				result.Truncated = true
+				result.TruncationReason = "output_limit"
+				break
+			}
+			result.Matches = append(result.Matches, match)
+			resultBytes += len(encoded) + 1
 		}
 		if result.Truncated {
 			break
 		}
 	}
-	if scanner.Err() != nil && !result.Truncated {
+	if ctx.Err() == nil && scanner.Err() != nil && !result.Truncated {
 		result.Complete = false
 		result.Truncated = true
 		result.TruncationReason = "engine_event_too_large"
@@ -209,23 +227,7 @@ func workerTextSearch(op workspaceFileOperation) Response {
 		cancel()
 	}
 	waitErr := cmd.Wait()
-	timedOut := ctx.Err() == context.DeadlineExceeded
-	if timedOut {
-		result.Complete = false
-		result.Truncated = true
-		result.TimedOut = true
-		result.TruncationReason = "timeout"
-	}
-	if waitErr != nil && !result.Truncated {
-		var exit *exec.ExitError
-		if !errors.As(waitErr, &exit) || exit.ExitCode() != 1 {
-			return workspaceSearchError("search_engine_error", "process", fmt.Sprintf("ripgrep search ended unsuccessfully: %T", waitErr), false)
-		}
-	}
+	finishWorkspaceSearch(&result, cmd, waitErr, ctx.Err(), result.TruncationReason, "search_engine_error", stderr, workspaceHelperDiagnosticBytes)
 	result.DurationMS = time.Since(started).Milliseconds()
-	payload, err := json.Marshal(result)
-	if err != nil || len(payload) > maxWorkspaceSearchResultBytes {
-		return workspaceSearchError("search_encode_failed", "resource", "bounded text search response could not be encoded", false)
-	}
-	return Response{OK: true, Status: workspaceSearchStatus(result), Output: string(payload), OutputEncoding: "utf-8", BytesSeen: int64(len(payload)), BytesReturned: int64(len(payload)), DurationMS: result.DurationMS, TimedOut: result.TimedOut, Truncated: result.Truncated}
+	return workspaceSearchResponse(result)
 }

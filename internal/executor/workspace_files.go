@@ -28,6 +28,7 @@ import (
 // per-goroutine Unix credentials inside the concurrent root executor.
 type workspaceFileOperation struct {
 	Action              string              `json:"action"`
+	RequestID           string              `json:"request_id,omitempty"`
 	TransferRoot        string              `json:"transfer_root,omitempty"`
 	PrincipalID         string              `json:"principal_id,omitempty"`
 	PrincipalClass      string              `json:"principal_class,omitempty"`
@@ -76,13 +77,18 @@ const workspaceEditDeadlineEnv = "AI_SERVER_AGENT_WORKSPACE_EDIT_DEADLINE_NS"
 // The helper's stderr is never a substitute for its authoritative JSON
 // response; retain a bounded independent native diagnostic on failure.
 type workspaceHelperDiagnosticBuffer struct {
-	buf  bytes.Buffer
-	seen int64
+	buf   bytes.Buffer
+	seen  int64
+	limit int
 }
 
 func (b *workspaceHelperDiagnosticBuffer) Write(p []byte) (int, error) {
 	b.seen += int64(len(p))
-	if n := workspaceHelperDiagnosticBytes - b.buf.Len(); n > 0 {
+	limit := b.limit
+	if limit == 0 {
+		limit = workspaceHelperDiagnosticBytes
+	}
+	if n := limit - b.buf.Len(); n > 0 {
 		_, _ = b.buf.Write(p[:min(n, len(p))])
 	}
 	return len(p), nil
@@ -193,6 +199,9 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 		Edits: req.WorkspaceEdits, Pattern: req.Pattern, SearchLimit: req.SearchLimit,
 		SearchPaths: req.SearchPaths, Globs: req.Globs, Literal: req.Literal, SearchHidden: req.SearchHidden,
 		TimeoutMS: req.TimeoutMS,
+	}
+	if req.Action == "workspace_text_search" && allowWait {
+		op.RequestID = req.RequestID
 	}
 	payload, err := json.Marshal(op)
 	if err != nil {
@@ -343,6 +352,11 @@ func (s *Server) workspaceFileWithAdmission(parent context.Context, req Request,
 			// audit would mislead callers and hinder later diagnosis.
 			markReadAuditFailure(&resp, auditErr)
 		}
+	}
+	// Only direct client searches need text-only report recovery. Include
+	// any observed diagnostic audit failure in the report before retention.
+	if allowWait && req.Action == "workspace_text_search" {
+		resp = s.retainSearchReport(parent, resp)
 	}
 	return resp
 }

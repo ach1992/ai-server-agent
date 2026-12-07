@@ -223,6 +223,7 @@ classify_paths(){
         # these test surfaces (some host-specific tests remain manual).
         case "$path" in
           internal/executor/terminal_wait_test.go) terminal_changed=true ;;
+          internal/executor/workspace_text_search_test.go) sql_changed=true ;;
           internal/executor/workspace_transfer_landlock_test.go|internal/mcp/workspace_transfer_acceptance_test.go)
             transfer_changed=true; sql_changed=true; lsp_changed=true
             root_workspace_changed=true; installed_runtime_changed=true ;;
