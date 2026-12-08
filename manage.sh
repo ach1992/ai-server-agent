@@ -2834,21 +2834,25 @@ cleanup_disable(){
   cleanup_timer_status
 }
 cleanup_root_pressure(){
-  local available used
-  read -r available used < <(LC_ALL=C df -Pk -- / | awk 'NR==2 {gsub(/%/,"",$5); print $4,$5}')
-  [[ "$available" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ ]] || return 2
+  local available used sample
+  if ! sample="$(LC_ALL=C df -Pk -- / | awk 'NR==2 {gsub(/%/,"",$5); print $4,$5}')" ||
+     ! read -r available used <<< "$sample" ||
+     ! [[ "$available" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ ]]; then
+    printf 'Root filesystem pressure unavailable; skipped native cleanup.\n' >&2
+    return 2
+  fi
   (( used >= cleanup_max_used || available < cleanup_min_free*1024 ))
 }
 cleanup_system(){
   local apply="$1" rc=0 rows name rev state pressure
   printf 'root_filesystem:\n' >&2
-  LC_ALL=C df -h -- / >&2
+  LC_ALL=C df -h -- / >&2 || rc=1
   if [ "$apply" = false ]; then
     if command -v snap >/dev/null 2>&1; then
       printf 'inactive_snap_revisions:\n' >&2
       if rows="$(LC_ALL=C snap list --all)"; then
         printf '%s\n' "$rows" | awk 'NR>1 && $NF ~ /(^|,)disabled(,|$)/ {print $1,$3}' >&2
-      else printf "Snap inventory unavailable; skipped.\n" >&2; fi
+      else printf "Snap inventory unavailable; skipped.\n" >&2; rc=1; fi
     fi
     if command -v journalctl >/dev/null 2>&1; then journalctl --disk-usage >&2 || rc=1; fi
     return "$rc"
@@ -2859,7 +2863,7 @@ cleanup_system(){
     if command -v apt-get >/dev/null 2>&1; then apt-get clean >&2 || rc=1; fi
   else
     pressure=$?; [ "$pressure" = 1 ] || return "$pressure"
-    return 0
+    return "$rc"
   fi
   if cleanup_root_pressure; then
     if command -v snap >/dev/null 2>&1; then
@@ -2868,11 +2872,16 @@ cleanup_system(){
           [ -n "$name" ] || continue
           [[ "$name" =~ ^[a-z0-9][a-z0-9_-]*$ && "$rev" =~ ^([0-9]+|x[0-9]+)$ ]] || { rc=1; continue; }
           if cleanup_root_pressure; then
-            # Revalidate the exact disabled revision; native snapd is the
-            # authority for concurrent snap state changes.
-            if state="$(LC_ALL=C snap list --all "$name")" &&
-               printf '%s\n' "$state" | awk -v n="$name" -v r="$rev" 'NR>1 && $1==n && $3==r && $NF ~ /(^|,)disabled(,|$)/ { found=1 } END { exit !found }'; then
-              snap remove "$name" --revision="$rev" >&2 || rc=1
+            # Revalidate against the native inventory. An absent or newly
+            # active revision is a normal skip, not a provider failure. A
+            # failed inventory query cannot establish either condition.
+            if state="$(LC_ALL=C snap list --all)"; then
+              if printf '%s\n' "$state" | awk -v n="$name" -v r="$rev" 'NR>1 && $1==n && $3==r && $NF ~ /(^|,)disabled(,|$)/ { found=1 } END { exit !found }'; then
+                snap remove "$name" --revision="$rev" >&2 || rc=1
+              fi
+            else
+              printf 'Snap inventory revalidation failed for %s revision %s; skipped.\n' "$name" "$rev" >&2
+              rc=1; break
             fi
           else
             pressure=$?; [ "$pressure" = 1 ] || rc=1; break
@@ -2888,7 +2897,7 @@ cleanup_system(){
     fi
   else pressure=$?; [ "$pressure" = 1 ] || rc=1; fi
   printf 'root_filesystem_after:\n' >&2
-  LC_ALL=C df -h -- / >&2
+  LC_ALL=C df -h -- / >&2 || rc=1
   return "$rc"
 }
 cleanup_dispatch(){

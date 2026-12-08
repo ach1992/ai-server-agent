@@ -121,9 +121,14 @@ The mount proof requires native util-linux user/mount namespaces and creates
 its own private namespace and temporary bind mount; no installed cache or
 host mount topology is changed. The requested opt-in test fails if the
 namespace or mount cannot be established. CI selects the disposable installed
-manager/timer acceptance for production cachemaintenance source changes;
-these source and native fixture proofs do not establish installed Dev Server
-maintenance activation or real workload contention.
+manager/timer acceptance for production cachemaintenance source changes.
+`bash tests/installed_maintenance.sh --native-fixture` exercises the same
+native-system maintenance functions with isolated shell fixtures, including
+pressure-query errors, early stop after pressure relief, exact disabled Snap
+revision revalidation, and partial-result exit status; the installed acceptance
+also runs these fixtures. No actual package or journal mutation occurs in the
+fixture mode. These source and native fixture proofs do not establish installed
+Dev Server maintenance activation or real workload contention.
 
 If a **heavy development/test command** fails with `ENOSPC` or an explicit spool/audit capacity reserve error, first inspect the filesystem actually holding its scratch/test-state files (for example `df -hT /tmp /var/tmp`), including available bytes versus the reported reserve. Where `/tmp` is a constrained tmpfs and `/var/tmp` is a writable disk-backed filesystem with enough headroom, rerun **only the affected command** with short, per-command scratch paths:
 
