@@ -1330,11 +1330,14 @@ jobs:
           if [ "${{ needs.change-scope.outputs.installed_console_changed }}" = true ]; then
             printf 'INSTALLED_ACCEPTANCE_STAGE=console START %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             ASA_DISPOSABLE_OPERATOR_ACCEPTANCE=1 bash tests/installed_operator_console.sh
+            ASA_DISPOSABLE_OPERATOR_ACCEPTANCE=1 bash tests/installed_maintenance.sh
           fi
           unset profile_bearer
           rm -f -- "$profile_credential_log"
           trap - EXIT
           sudo env AI_SERVER_AGENT_YES=1 bash uninstall.sh --purge
+          sudo test ! -e /etc/systemd/system/ai-server-agent-maintenance.timer
+          sudo test ! -e /etc/systemd/system/ai-server-agent-maintenance.service
           id aiworker >/dev/null
           getent group aiworker >/dev/null
           sudo test -e /srv/ai-workspace/lifecycle-workspace-sentinel

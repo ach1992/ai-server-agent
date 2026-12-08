@@ -64,11 +64,13 @@ type report struct {
 
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: ai-server-agent cache [status | run -- GO_ARGS... | prune [--apply] [--force] [--older-than=1h] [--max-used-percent=85] [--min-free-mib=2048]]")
+		fmt.Fprintln(stderr, "usage: ai-server-agent cache [status | maintenance [--workspace PATH] [--apply] | run -- GO_ARGS... | prune [--apply] [--force] [--older-than=1h] [--max-used-percent=85] [--min-free-mib=2048]]")
 		return 2
 	}
 	start := time.Now()
 	switch args[0] {
+	case "maintenance":
+		return runMaintenance(args[1:], stdout, stderr)
 	case "status":
 		if len(args) != 1 {
 			fmt.Fprintln(stderr, "cache status takes no arguments")

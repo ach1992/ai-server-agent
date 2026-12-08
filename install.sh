@@ -252,9 +252,9 @@ verify_privileged_search_path(){
 verify_privileged_command_targets(){
   local command_name selected real type_name
   for command_name in \
-    apt-get awk bash base64 cat chmod chown cmp cp curl cut date dirname dpkg env \
-    find flock getent git grep groupadd groupdel head hostname id install jq ln mkdir \
-    mktemp mv od openssl readlink rm runuser sed sha256sum sleep sort stat \
+    apt-get awk bash base64 cat chmod chown cmp cp curl cut date df dirname dpkg env \
+    find flock getent git grep groupadd groupdel head hostname id install jq journalctl ln mkdir \
+    mktemp mv od openssl readlink rm runuser sed sha256sum sleep snap sort stat \
     sync systemctl tail tar tee timeout tr uname useradd userdel usermod xz; do
     type_name="$(builtin type -t -- "$command_name" 2>/dev/null || true)"
     [[ "$type_name" != function && "$type_name" != alias ]] ||

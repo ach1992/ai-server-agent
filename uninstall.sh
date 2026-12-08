@@ -122,6 +122,34 @@ if [ "$tunnel_selected" = openai-tunnel ] || {
   fi
 fi
 
+# Optional maintenance units are created only by explicit cleanup enable.
+# Remove only our own files, not a foreign unit with the same name. The
+# lifecycle lock excludes an active installed maintenance manager here.
+maintenance_marker='# AI Server Agent managed host maintenance v1'
+for unit in ai-server-agent-maintenance.timer ai-server-agent-maintenance.service; do
+  file="/etc/systemd/system/$unit"
+  if [ ! -e "$file" ] && [ ! -L "$file" ]; then continue; fi
+  if [ ! -f "$file" ] || [ -L "$file" ] ||
+     [ "$(stat -c '%u:%g:%a:%h' "$file")" != 0:0:644:1 ] ||
+     ! grep -Fxq "$maintenance_marker" "$file"; then
+    cli_message WARNING "Unowned maintenance unit $unit left untouched."
+    continue
+  fi
+  fragment="$(systemctl show -p FragmentPath --value "$unit")" ||
+    { cli_error "Could not inspect maintenance unit $unit."; exit 1; }
+  load="$(systemctl show -p LoadState --value "$unit")" ||
+    { cli_error "Could not inspect maintenance unit load state $unit."; exit 1; }
+  if [ "$fragment" != "$file" ] && { [ -n "$fragment" ] || [ "$load" != not-found ]; }; then
+    cli_error "Maintenance unit $unit resolves to a different definition; reconcile before uninstall."
+    exit 1
+  fi
+  if [ "$unit" = ai-server-agent-maintenance.timer ]; then systemctl disable "$unit"; fi
+  if [ "$load" != not-found ]; then systemctl stop "$unit"; fi
+  state="$(systemctl show -p ActiveState --value "$unit")"
+  case "$state" in inactive|failed) ;; *) cli_error "Maintenance unit $unit is not quiescent."; exit 1;; esac
+  rm -f -- "$file"
+done
+
 systemctl disable --now ai-server-agent.service ai-server-agent-executor.service 2>/dev/null || true
 rm -f /etc/systemd/system/ai-server-agent.service /etc/systemd/system/ai-server-agent-executor.service
 rm -f /usr/local/bin/ai-server-agent /usr/local/sbin/ai-server-agent-manage
