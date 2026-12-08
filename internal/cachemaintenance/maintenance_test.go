@@ -1,10 +1,12 @@
 package cachemaintenance
 
 import (
+	"bufio"
 	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -245,37 +247,256 @@ func TestToolCacheMaintenancePressureAndPreservation(t *testing.T) {
 	ageFixture(t, cache, now.Add(-10*24*time.Hour))
 	o := fixturePolicy(t)
 	o.apply = true
-	r, err := cleanStaleTree(now, cache, []string{"npm"}, nil, o, idle)
+	r, err := cleanStaleTree(now, home, cache, []string{"npm"}, nil, o, idle)
 	if err != nil || r.Status != "retained" {
 		t.Fatalf("no pressure: %+v %v", r, err)
 	}
 	o.minFree = 1 << 30
-	r, err = cleanStaleTree(now, cache, []string{"npm"}, nil, o, occupied)
+	r, err = cleanStaleTree(now, home, cache, []string{"npm"}, nil, o, occupied)
 	if err != nil || r.Status != "skipped" {
 		t.Fatalf("active: %+v %v", r, err)
 	}
 	o.apply = false
-	r, err = cleanStaleTree(now, cache, []string{"npm"}, nil, o, idle)
+	r, err = cleanStaleTree(now, home, cache, []string{"npm"}, nil, o, idle)
 	if err != nil || r.Status != "eligible" || r.Removed != 0 {
 		t.Fatalf("preview: %+v %v", r, err)
 	}
 	present(t, cache)
 	o.apply = true
-	r, err = cleanStaleTree(now, cache, []string{"npm"}, nil, o, idle)
+	r, err = cleanStaleTree(now, home, cache, []string{"npm"}, nil, o, idle)
 	if err != nil || r.Status != "cleaned" {
 		t.Fatalf("apply: %+v %v", r, err)
 	}
 	absent(t, cache)
 	present(t, keep)
 }
+func TestDirectCacheMaintenanceMountBoundaries(t *testing.T) {
+	now := time.Now()
+	home := t.TempDir()
+	o := fixturePolicy(t)
+	o.minFree = 1 << 30
+	for _, base := range []string{home, o.workspace} {
+		cacheRoot := filepath.Join(base, ".cache")
+		pip := filepath.Join(cacheRoot, "pip")
+		goCache := filepath.Join(cacheRoot, "go-build")
+		goEntry := filepath.Join(goCache, "aa", "aa"+strings.Repeat("7", 62)+"-d")
+		pipEntry := filepath.Join(pip, "download")
+		sentinel := filepath.Join(cacheRoot, "unrelated")
+		fixtureWrite(t, pipEntry, []byte("cache"))
+		fixtureWrite(t, filepath.Join(goCache, "README"), []byte("This directory holds cached build artifacts from the Go build system.\n"))
+		fixtureWrite(t, goEntry, bytes.Repeat([]byte{1}, 2<<20))
+		fixtureWrite(t, sentinel, []byte("preserve"))
+		ageFixture(t, cacheRoot, now.Add(-10*24*time.Hour))
+		for _, apply := range []bool{false, true} {
+			o.apply = apply
+			for _, mount := range []string{cacheRoot, pip, pipEntry} {
+				r, err := cleanStaleTree(now, base, pip, []string{"pip"}, []string{"/", base, mount}, o, idle)
+				if err != nil || r.Status != "skipped" || r.Removed != 0 || !strings.Contains(r.Reason, "mount") {
+					t.Fatalf("tool cache mount %q: %+v %v", mount, r, err)
+				}
+				present(t, pipEntry)
+			}
+			for _, mount := range []string{cacheRoot, goCache, goEntry} {
+				r, err := cleanSharedGo(now, goCache, home, []string{"/", base, mount}, o, idle)
+				if err != nil || r.Status != "skipped" || r.Removed != 0 || !strings.Contains(r.Reason, "mount") {
+					t.Fatalf("shared Go mount %q: %+v %v", mount, r, err)
+				}
+				present(t, goEntry)
+			}
+			present(t, sentinel)
+			// The configured HOME/workspace may be a mount itself.
+			want := "eligible"
+			if apply {
+				want = "cleaned"
+			}
+			r, err := cleanStaleTree(now, base, pip, []string{"pip"}, []string{"/", base}, o, idle)
+			if err != nil || r.Status != want {
+				t.Fatalf("configured tool cache root: %+v %v", r, err)
+			}
+			r, err = cleanSharedGo(now, goCache, home, []string{"/", base}, o, idle)
+			if err != nil || r.Status != want {
+				t.Fatalf("configured shared Go root: %+v %v", r, err)
+			}
+			present(t, sentinel)
+		}
+		absent(t, pip)
+		absent(t, goEntry)
+	}
+}
+
+// Opt-in native bind-mount proof, always inside a disposable user/mount
+// namespace. It cannot mount over any real workspace or installed cache.
+func TestMaintenanceNativeMountBoundary(t *testing.T) {
+	if os.Getenv("ASA_NATIVE_MAINTENANCE_MOUNT_TEST") != "1" {
+		t.Skip("set ASA_NATIVE_MAINTENANCE_MOUNT_TEST=1 for isolated native bind-mount proof")
+	}
+	namespace, err := os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := os.Getenv("ASA_MAINTENANCE_MOUNT_PARENT_NS")
+	if parent == "" {
+		cmd := exec.Command("unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", os.Args[0], "-test.run=^TestMaintenanceNativeMountBoundary$", "-test.v", "-test.count=1")
+		cmd.Env = append(os.Environ(), "ASA_MAINTENANCE_MOUNT_PARENT_NS="+namespace)
+		out, err := cmd.CombinedOutput()
+		t.Logf("isolated native mount test: %s", out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if parent == namespace || os.Geteuid() != 0 {
+		t.Fatal("native mount fixture requires a different mapped-root mount namespace")
+	}
+
+	now := time.Now()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", "")
+	o := fixturePolicy(t)
+	o.minFree = 1 << 30
+	storage := t.TempDir()
+	cacheRoot := filepath.Join(home, ".cache")
+	if err := os.Mkdir(cacheRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	pipArtifact := filepath.Join(storage, "pip", "download")
+	goEntry := filepath.Join(storage, "go-build", "aa", "aa"+strings.Repeat("9", 62)+"-d")
+	sentinel := filepath.Join(storage, "unrelated-sentinel")
+	fixtureWrite(t, pipArtifact, []byte("preserve pip"))
+	fixtureWrite(t, filepath.Join(storage, "go-build", "README"), []byte("This directory holds cached build artifacts from the Go build system.\n"))
+	fixtureWrite(t, goEntry, bytes.Repeat([]byte{1}, 2<<20))
+	fixtureWrite(t, sentinel, []byte("preserve unrelated"))
+	managed := filepath.Join(storage, "ai-server-agent", "go-task-caches")
+	if err := os.MkdirAll(managed, 0700); err != nil {
+		t.Fatal(err)
+	}
+	task := testEntry(t, managed, "go-run-mount-fixture", now.Add(-48*time.Hour))
+	ageFixture(t, storage, now.Add(-10*24*time.Hour))
+	if out, err := exec.Command("mount", "--bind", storage, cacheRoot).CombinedOutput(); err != nil {
+		t.Fatalf("native bind mount: %v %s", err, out)
+	}
+	t.Cleanup(func() {
+		if out, err := exec.Command("umount", cacheRoot).CombinedOutput(); err != nil {
+			t.Errorf("unmount fixture: %v %s", err, out)
+		}
+	})
+	mounts, err := mountPoints()
+	if err != nil || !mountAt(cacheRoot, mounts) {
+		t.Fatalf("native mount inventory missing fixture: %v", err)
+	}
+	for _, apply := range []bool{false, true} {
+		o.apply = apply
+		r, err := cleanStaleTree(now, home, filepath.Join(cacheRoot, "pip"), []string{"pip"}, mounts, o, idle)
+		if err != nil || r.Status != "skipped" || r.Removed != 0 || !strings.Contains(r.Reason, "mount boundary") {
+			t.Fatalf("native mounted pip: %+v %v", r, err)
+		}
+		r, err = cleanSharedGo(now, filepath.Join(cacheRoot, "go-build"), home, mounts, o, idle)
+		if err != nil || r.Status != "skipped" || r.Removed != 0 || !strings.Contains(r.Reason, "mount boundary") {
+			t.Fatalf("native mounted Go: %+v %v", r, err)
+		}
+		pr, err := pruneWithMounts(now, apply, true, time.Hour, 85, 0, mounts)
+		if err != nil || pr.MountBoundary != cacheRoot || pr.DeletedEntries != 0 || pr.EligibleEntries != 0 {
+			t.Fatalf("native mounted private cache: %+v %v", pr, err)
+		}
+		for _, p := range []string{pipArtifact, goEntry, sentinel, filepath.Join(task, "data", "artifact")} {
+			present(t, p)
+		}
+	}
+	// Explicitly configuring this same mounted XDG cache root authorizes
+	// the existing leased private-cache operation, not other data.
+	t.Setenv("XDG_CACHE_HOME", cacheRoot)
+	pr, err := pruneWithMounts(now, true, true, time.Hour, 85, 0, mounts)
+	if err != nil || pr.MountBoundary != "" || pr.DeletedEntries != 1 {
+		t.Fatalf("configured native XDG mount: %+v %v", pr, err)
+	}
+	absent(t, task)
+	for _, p := range []string{pipArtifact, goEntry, sentinel} {
+		present(t, p)
+	}
+	t.Log("NATIVE_MOUNT_BOUNDARY_PASS")
+}
+
+func TestToolProcessRecognition(t *testing.T) {
+	for _, tc := range []struct {
+		title string
+		tools []string
+		want  bool
+	}{
+		{"npm", []string{"npm", "npx"}, true},
+		{"npm install", []string{"npm", "npx"}, true},
+		{"npm ci", []string{"npm", "npx"}, true},
+		{"npm install fix", []string{"npm", "npx"}, true},
+		{"npm-cli", []string{"npm", "npx"}, true},
+		{"npx some-tool", []string{"npm", "npx"}, true},
+		{"node", []string{"npm", "npx"}, false},
+		{"npmx install", []string{"npm", "npx"}, false},
+		{"go1.26.0", []string{"go"}, true},
+		{"rust-analyzer", []string{"rust-analyzer"}, true},
+		{"pip3", []string{"pip", "pip3"}, true},
+	} {
+		if got := matchesToolProcess(tc.title, tc.tools); got != tc.want {
+			t.Errorf("match %q: got %t want %t", tc.title, got, tc.want)
+		}
+	}
+}
+
+func TestActiveNPMTitleDefersCacheMaintenance(t *testing.T) {
+	// Exercise the actual Linux process inventory without npm installation,
+	// network, package changes or access to any real cache. Bash writes the
+	// same truncated comm title that a native launcher can expose.
+	cmd := exec.Command("bash", "-c", `printf '%s' 'npm install fixture' > /proc/self/comm || exit 1; printf 'ready\n'; read -r hold`)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		in.Close()
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		in.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { in.Close(); _ = cmd.Wait() })
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil || line != "ready\n" {
+		t.Fatalf("process title fixture: %q %v", line, err)
+	}
+	comm, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "comm"))
+	if err != nil || strings.TrimSpace(string(comm)) != "npm install fix" {
+		t.Fatalf("expected actual truncated npm title: %q %v", comm, err)
+	}
+	now := time.Now()
+	home := t.TempDir()
+	cache := filepath.Join(home, ".npm", "_cacache")
+	artifact := filepath.Join(cache, "download")
+	fixtureWrite(t, artifact, []byte("preserve"))
+	ageFixture(t, cache, now.Add(-10*24*time.Hour))
+	o := fixturePolicy(t)
+	o.minFree = 1 << 30
+	for _, apply := range []bool{false, true} {
+		o.apply = apply
+		r, err := cleanStaleTree(now, home, cache, []string{"npm", "npx"}, nil, o, workerBusy)
+		if err != nil || r.Status != "skipped" || r.Removed != 0 || !strings.Contains(r.Reason, "active") {
+			t.Fatalf("active npm title: %+v %v", r, err)
+		}
+		present(t, artifact)
+	}
+}
+
 func TestMaintenanceLeaseDoesNotOverlap(t *testing.T) {
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	f, err := maintenanceLease()
+	home := t.TempDir()
+	cache := filepath.Join(home, ".cache")
+	t.Setenv("XDG_CACHE_HOME", cache)
+	f, err := maintenanceLease(home)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release(f)
-	if second, err := maintenanceLease(); err == nil {
+	absent(t, cache)
+	if second, err := maintenanceLease(home); err == nil {
 		release(second)
 		t.Fatal("parallel apply admitted")
 	}

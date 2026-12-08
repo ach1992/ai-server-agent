@@ -188,6 +188,18 @@ func mountAt(path string, mounts []string) bool {
 	return false
 }
 
+// A configured storage root may itself be mounted. A different mount
+// strictly inside that root must not be crossed by direct candidate discovery.
+func nestedMount(base, path string, mounts []string) string {
+	base = filepath.Clean(base)
+	for _, m := range mounts {
+		if m != base && beneath(base, m) && beneath(m, path) {
+			return m
+		}
+	}
+	return ""
+}
+
 func containsMount(path string, mounts []string) bool {
 	for _, m := range mounts {
 		if beneath(path, m) {
@@ -235,18 +247,22 @@ func visitWorkerProcesses(visit func(string, string) (bool, error)) (bool, error
 	return false, nil
 }
 
-func workerBusy(names ...string) (bool, error) {
-	matches := func(comm string) bool {
-		for _, name := range names {
-			if comm == name || strings.HasPrefix(comm, name+"-") ||
-				(name == "go" && strings.HasPrefix(comm, "go1.")) {
-				return true
-			}
+func matchesToolProcess(comm string, names []string) bool {
+	for _, name := range names {
+		// Native launchers may use a suffix (npm-cli) or set a process
+		// title (npm install). Linux comm truncation preserves these prefixes.
+		if comm == name || strings.HasPrefix(comm, name+"-") ||
+			strings.HasPrefix(comm, name+" ") ||
+			(name == "go" && strings.HasPrefix(comm, "go1.")) {
+			return true
 		}
-		return false
 	}
+	return false
+}
+
+func workerBusy(names ...string) (bool, error) {
 	return visitWorkerProcesses(func(dir, comm string) (bool, error) {
-		if matches(comm) {
+		if matchesToolProcess(comm, names) {
 			return true, nil
 		}
 		if !(strings.HasPrefix(comm, "python") || strings.HasPrefix(comm, "php") || comm == "node") {
@@ -261,7 +277,7 @@ func workerBusy(names ...string) (bool, error) {
 		}
 		for _, arg := range strings.Split(string(b), "\x00") {
 			base := strings.TrimSuffix(strings.TrimSuffix(filepath.Base(arg), ".js"), ".phar")
-			if matches(base) {
+			if matchesToolProcess(base, names) {
 				return true, nil
 			}
 		}
@@ -290,19 +306,14 @@ func workerUsesTree(path string) (bool, error) {
 }
 
 // Serialize maintenance applies, without locking ordinary project commands.
-func maintenanceLease() (*os.File, error) {
-	dir, err := managedPath()
-	if err != nil {
+func maintenanceLease(home string) (*os.File, error) {
+	if err := realDir(home); err != nil {
 		return nil, err
 	}
-	dir = filepath.Dir(dir)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
-	}
-	if err := realDir(dir); err != nil {
-		return nil, err
-	}
-	path := filepath.Join(dir, "maintenance.lock")
+	// The lease belongs to the configured worker HOME, not a cache path
+	// that may have a protected mounted ancestor. Do not create directories
+	// or a lock inside such a mount merely to maintain other caches.
+	path := filepath.Join(home, ".ai-server-agent-maintenance.lock")
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return nil, err
@@ -335,7 +346,7 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 		}
 	}
 	if o.apply {
-		lease, err := maintenanceLease()
+		lease, err := maintenanceLease(home)
 		if err != nil {
 			return r, err
 		}
@@ -447,7 +458,7 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			item, e := cleanStaleTree(now, path, c.processes, mounts, o, busy)
+			item, e := cleanStaleTree(now, base, path, c.processes, mounts, o, busy)
 			addItem(item, e)
 		}
 	}
@@ -478,8 +489,16 @@ func goEntry(bucket, name string) bool {
 }
 func cleanSharedGo(now time.Time, path, home string, mounts []string, o maintenanceOptions, busy busyCheck) (cleanupItem, error) {
 	item := cleanupItem{Kind: "go-build", Path: path, Status: "skipped"}
-	if !beneath(home, path) && !beneath(o.workspace, path) {
+	base := home
+	if beneath(o.workspace, path) && (!beneath(home, path) || beneath(home, o.workspace)) {
+		base = o.workspace
+	}
+	if !beneath(base, path) {
 		item.Reason = "effective cache outside worker HOME/workspace"
+		return item, nil
+	}
+	if m := nestedMount(base, path, mounts); m != "" {
+		item.Reason = "cache crosses mount boundary: " + m
 		return item, nil
 	}
 	if err := realDir(path); err != nil {
@@ -776,8 +795,12 @@ func treeStats(root fs.FS, name string) (size int64, newest time.Time, err error
 	return
 }
 
-func cleanStaleTree(now time.Time, path string, processes, mounts []string, o maintenanceOptions, busy busyCheck) (cleanupItem, error) {
+func cleanStaleTree(now time.Time, base, path string, processes, mounts []string, o maintenanceOptions, busy busyCheck) (cleanupItem, error) {
 	item := cleanupItem{Kind: "tool-cache", Path: path, Status: "skipped"}
+	if m := nestedMount(base, path, mounts); m != "" {
+		item.Reason = "cache crosses mount boundary: " + m
+		return item, nil
+	}
 	if err := realDir(path); err != nil {
 		item.Reason = err.Error()
 		return item, nil

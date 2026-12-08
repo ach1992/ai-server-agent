@@ -108,6 +108,23 @@ go test -race -vet=off -count=1 ./...
 
 Production binary and installation checks are selected independently.
 
+**Optional development-host maintenance:** the cachemaintenance package covers
+preview/apply, native cache markers and leases, nested mount boundaries and
+actual Linux worker process-title observation. Run the optional native
+regeneration and bind-mount proofs on a suitable development fixture:
+
+```bash
+ASA_NATIVE_MAINTENANCE_TEST=1 ASA_NATIVE_MAINTENANCE_MOUNT_TEST=1 go test ./internal/cachemaintenance -run '^TestMaintenanceNative' -count=1 -v
+```
+
+The mount proof requires native util-linux user/mount namespaces and creates
+its own private namespace and temporary bind mount; no installed cache or
+host mount topology is changed. The requested opt-in test fails if the
+namespace or mount cannot be established. CI selects the disposable installed
+manager/timer acceptance for production cachemaintenance source changes;
+these source and native fixture proofs do not establish installed Dev Server
+maintenance activation or real workload contention.
+
 If a **heavy development/test command** fails with `ENOSPC` or an explicit spool/audit capacity reserve error, first inspect the filesystem actually holding its scratch/test-state files (for example `df -hT /tmp /var/tmp`), including available bytes versus the reported reserve. Where `/tmp` is a constrained tmpfs and `/var/tmp` is a writable disk-backed filesystem with enough headroom, rerun **only the affected command** with short, per-command scratch paths:
 
 ```bash

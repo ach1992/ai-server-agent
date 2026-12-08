@@ -51,6 +51,7 @@ type report struct {
 	InvalidEntries       int    `json:"invalid_entries"`
 	RecentEntries        int    `json:"recent_entries,omitempty"`
 	MountedEntries       int    `json:"mounted_entries,omitempty"`
+	MountBoundary        string `json:"mount_boundary,omitempty"`
 	EligibleEntries      int    `json:"eligible_entries,omitempty"`
 	DeletedEntries       int    `json:"deleted_entries,omitempty"`
 	DeletedBytes         int64  `json:"deleted_bytes,omitempty"`
@@ -461,6 +462,31 @@ func pruneWithMounts(now time.Time, apply, force bool, minAge time.Duration, max
 		r.FreeDeltaMeasured = true
 	}()
 	r.Pressure = pressure(r.Disk, maxUsed, minFree)
+	// An explicit XDG_CACHE_HOME is a configured storage root. Otherwise
+	// only HOME is intentional; a mount at HOME/.cache (or deeper) is not.
+	base := os.Getenv("XDG_CACHE_HOME")
+	if base == "" {
+		base, err = os.UserHomeDir()
+		if err != nil {
+			return r, err
+		}
+	}
+	if m := nestedMount(base, root, mounts); m != "" {
+		r.MountBoundary = m
+		return r, nil
+	}
+	if err := verifyRoot(root, false); err != nil {
+		return r, err
+	}
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return r, nil
+	} else if err != nil {
+		return r, err
+	}
+	// Reject symlinked ancestors as well as a symlinked final directory.
+	if err := realDir(root); err != nil {
+		return r, err
+	}
 	r.ManagedBytes, err = measure(root, mounts...)
 	if err != nil {
 		return r, err
