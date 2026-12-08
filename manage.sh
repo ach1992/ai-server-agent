@@ -2843,6 +2843,29 @@ cleanup_root_pressure(){
   fi
   (( used >= cleanup_max_used || available < cleanup_min_free*1024 ))
 }
+cleanup_snap_candidates(){
+  local all current
+  # snap list --all marks every non-active revision disabled, including
+  # an intentionally disabled current revision. The default unfiltered
+  # list selects the installed current revision even for disabled snaps.
+  if ! all="$(LC_ALL=C snap list --all)"; then
+    printf 'Snap full inventory unavailable; skipped.\n' >&2
+    return 1
+  fi
+  if ! current="$(LC_ALL=C snap list)"; then
+    printf 'Snap current-revision inventory unavailable; skipped.\n' >&2
+    return 1
+  fi
+  # Require positive evidence of a different current revision for each
+  # instance. Empty inventories are valid; a missing current row is not
+  # evidence that a disabled revision is historical.
+  LC_ALL=C awk '
+    FNR==1 { next }
+    NF<6 || $1 !~ /^[a-z0-9][a-z0-9_-]*$/ || $3 !~ /^(x)?[0-9]+$/ { next }
+    FILENAME==ARGV[1] { current[$1]=$3; next }
+    ($1 in current) && current[$1]!=$3 && $NF ~ /(^|,)disabled(,|$)/ { print $1,$3 }
+  ' <(printf '%s\n' "$current") <(printf '%s\n' "$all")
+}
 cleanup_system(){
   local apply="$1" rc=0 rows name rev state pressure
   printf 'root_filesystem:\n' >&2
@@ -2850,9 +2873,9 @@ cleanup_system(){
   if [ "$apply" = false ]; then
     if command -v snap >/dev/null 2>&1; then
       printf 'inactive_snap_revisions:\n' >&2
-      if rows="$(LC_ALL=C snap list --all)"; then
-        printf '%s\n' "$rows" | awk 'NR>1 && $NF ~ /(^|,)disabled(,|$)/ {print $1,$3}' >&2
-      else printf "Snap inventory unavailable; skipped.\n" >&2; rc=1; fi
+      if rows="$(cleanup_snap_candidates)"; then
+        if [ -n "$rows" ]; then printf '%s\n' "$rows" >&2; fi
+      else rc=1; fi
     fi
     if command -v journalctl >/dev/null 2>&1; then journalctl --disk-usage >&2 || rc=1; fi
     return "$rc"
@@ -2867,16 +2890,16 @@ cleanup_system(){
   fi
   if cleanup_root_pressure; then
     if command -v snap >/dev/null 2>&1; then
-      if rows="$(LC_ALL=C snap list --all)"; then
+      if rows="$(cleanup_snap_candidates)"; then
         while read -r name rev; do
           [ -n "$name" ] || continue
           [[ "$name" =~ ^[a-z0-9][a-z0-9_-]*$ && "$rev" =~ ^([0-9]+|x[0-9]+)$ ]] || { rc=1; continue; }
           if cleanup_root_pressure; then
-            # Revalidate against the native inventory. An absent or newly
-            # active revision is a normal skip, not a provider failure. A
-            # failed inventory query cannot establish either condition.
-            if state="$(LC_ALL=C snap list --all)"; then
-              if printf '%s\n' "$state" | awk -v n="$name" -v r="$rev" 'NR>1 && $1==n && $3==r && $NF ~ /(^|,)disabled(,|$)/ { found=1 } END { exit !found }'; then
+            # Apply the same eligibility as preview to fresh native
+            # inventories. Missing, newly active or current revisions
+            # are normal skips; a failed query is a partial failure.
+            if state="$(cleanup_snap_candidates)"; then
+              if printf '%s\n' "$state" | awk -v n="$name" -v r="$rev" '$1==n && $2==r { found=1 } END { exit !found }'; then
                 snap remove "$name" --revision="$rev" >&2 || rc=1
               fi
             else
@@ -2886,7 +2909,7 @@ cleanup_system(){
           else
             pressure=$?; [ "$pressure" = 1 ] || rc=1; break
           fi
-        done < <(printf '%s\n' "$rows" | awk 'NR>1 && $NF ~ /(^|,)disabled(,|$)/ {print $1,$3}')
+        done <<< "$rows"
       else rc=1; fi
     fi
   else pressure=$?; [ "$pressure" = 1 ] || rc=1; fi

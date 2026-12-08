@@ -124,8 +124,10 @@ namespace or mount cannot be established. CI selects the disposable installed
 manager/timer acceptance for production cachemaintenance source changes.
 `bash tests/installed_maintenance.sh --native-fixture` exercises the same
 native-system maintenance functions with isolated shell fixtures, including
-pressure-query errors, early stop after pressure relief, exact disabled Snap
-revision revalidation, and partial-result exit status; the installed acceptance
+pressure-query errors, early stop after pressure relief, historical Snap
+revision discovery/revalidation against the native current inventory (including
+intentionally disabled current revisions and empty/failed inventories), and
+partial-result exit status; the installed acceptance
 also runs these fixtures. No actual package or journal mutation occurs in the
 fixture mode. These source and native fixture proofs do not establish installed
 Dev Server maintenance activation or real workload contention.
