@@ -112,6 +112,10 @@ check 'installed_acceptance=true installed_profile_changed=true installed_runtim
 check 'installed_acceptance=true installed_profile_changed=true installed_runtime_changed=false installed_console_changed=false installed_lifecycle_changed=false' tests/installed_first_run.py
 check 'installed_acceptance=true installed_profile_changed=true installed_runtime_changed=false installed_console_changed=false installed_lifecycle_changed=false' tests/test_installed_first_run.py
 check 'installed_acceptance=true installed_console_changed=true installed_runtime_changed=false installed_profile_changed=false installed_lifecycle_changed=false' tests/installed_operator_console.sh
+for path in internal/cachemaintenance/cache.go internal/cachemaintenance/maintenance.go; do
+  check 'go_targets=source:internal/cachemaintenance installed_acceptance=true installed_console_changed=true installed_runtime_changed=false installed_profile_changed=false installed_lifecycle_changed=false browser_flow_changed=false cloudflare_security_changed=false' "$path"
+done
+check 'go_targets=test:internal/cachemaintenance installed_acceptance=false installed_console_changed=false' internal/cachemaintenance/maintenance_test.go
 check 'installed_acceptance=true installed_go_changed=true credential_changed=false installed_lifecycle_changed=false' tests/installed_go_environment.sh
 check 'operator_runtime_changed=true operator_profile_changed=false operator_menu_changed=false operator_presentation_changed=false installed_acceptance=false root_trust_security_changed=false' tests/runtime_settings.sh
 check 'operator_profile_changed=true operator_runtime_changed=false operator_menu_changed=false installed_acceptance=false' tests/environment_profiles.sh

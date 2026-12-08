@@ -2702,6 +2702,236 @@ cloudflare_cleanup(){ (
   log "Recorded Agent-owned Cloudflare resources were removed or already absent; external DNS and unrecorded rules were preserved."
 ) }
 
+# Optional host maintenance uses the same worker CLI for preview, manual and
+# scheduled cleanup. Never execute cache discovery/deletion as root.
+CLEANUP_SERVICE=ai-server-agent-maintenance.service
+CLEANUP_TIMER=ai-server-agent-maintenance.timer
+CLEANUP_MARKER='# AI Server Agent managed host maintenance v1'
+CLEANUP_UNIT_DIR=/etc/systemd/system
+
+cleanup_unit_owned(){
+  local file="$CLEANUP_UNIT_DIR/$1"
+  [ -f "$file" ] && [ ! -L "$file" ] &&
+    [ "$(stat -c '%u:%g:%a:%h' "$file")" = 0:0:644:1 ] &&
+    grep -Fxq "$CLEANUP_MARKER" "$file"
+}
+cleanup_unit_available(){
+  local unit="$1" file="$CLEANUP_UNIT_DIR/$1" fragment load active job
+  [ -d "$CLEANUP_UNIT_DIR" ] && [ ! -L "$CLEANUP_UNIT_DIR" ] &&
+    [ "$(stat -c '%u' "$CLEANUP_UNIT_DIR")" = 0 ] &&
+    [ -z "$(find "$CLEANUP_UNIT_DIR" -maxdepth 0 -perm /022 -print)" ] || return 1
+  fragment="$(systemctl show -p FragmentPath --value "$unit")" || return 1
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    cleanup_unit_owned "$unit" || return 1
+    [ "$fragment" = "$file" ] && return 0
+  fi
+  load="$(systemctl show -p LoadState --value "$unit")" || return 1
+  active="$(systemctl show -p ActiveState --value "$unit")" || return 1
+  job="$(systemctl show -p Job --value "$unit")" || return 1
+  [ -z "$fragment" ] && [ "$load" = not-found ] &&
+    { [ "$active" = inactive ] || [ "$active" = failed ]; } &&
+    { [ -z "$job" ] || [ "$job" = 0 ]; }
+}
+cleanup_worker(){
+  local worker state workspace home uid
+  worker="$(config_get worker_user)"
+  state="$(config_get state_dir)"
+  workspace="$(config_get workspace_dir)"
+  [ -n "$worker" ] && uid="$(id -u "$worker")" && [[ "$uid" =~ ^[0-9]+$ ]] && [ "$uid" != 0 ] ||
+    die "Invalid maintenance worker identity."
+  [[ "$state" = /* && "$workspace" = /* ]] || die "Missing configured state/workspace paths."
+  home="$state/worker-home"
+  # Match the existing worker runtime environment. In particular, do not
+  # source user HOME or run package/cache tooling with root authority.
+  runuser -u "$worker" -- /usr/bin/env -i HOME="$home" \
+    PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$home/.cargo/bin" \
+    LANG=C.UTF-8 LC_ALL=C.UTF-8 AI_SERVER_AGENT=1 \
+    /usr/local/bin/ai-server-agent cache maintenance --workspace "$workspace" "$@" 9>&-
+}
+cleanup_timer_status(){
+  local enabled active
+  enabled="$(systemctl is-enabled "$CLEANUP_TIMER" 2>/dev/null || true)"
+  active="$(systemctl is-active "$CLEANUP_TIMER" 2>/dev/null || true)"
+  printf 'maintenance_timer: %s (%s)\n' "${enabled:-not-installed}" "${active:-unknown}" >&2
+}
+cleanup_enable(){
+  acquire_management_lock
+  local unit tmp
+  for unit in "$CLEANUP_SERVICE" "$CLEANUP_TIMER"; do
+    cleanup_unit_available "$unit" || die "Maintenance unit name is occupied or unsafe: $unit"
+  done
+  # A compatible update preserves these units and the selected policy. An
+  # older rollback which lacks the worker maintenance command skips the
+  # oneshot rather than executing an unsupported manager action.
+  tmp="$(mktemp)" || die "Could not stage maintenance service."
+  {
+    printf '%s\n' "$CLEANUP_MARKER"
+    cat <<'ASA_CLEANUP_SERVICE'
+[Unit]
+Description=AI Server Agent optional host maintenance
+ConditionFileIsExecutable=/usr/local/bin/ai-server-agent
+ConditionFileIsExecutable=/usr/local/sbin/ai-server-agent-manage
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecCondition=/usr/local/sbin/ai-server-agent-manage cleanup --supported
+ASA_CLEANUP_SERVICE
+    printf 'ExecStart=/usr/local/sbin/ai-server-agent-manage cleanup --scheduled'
+    # cleanup_dispatch has validated every persisted argument as one numeric
+    # flag; no shell/systemd expansion or operator-supplied executable.
+    if [ "$#" -gt 0 ]; then printf ' %s' "$@"; fi
+    printf '\n'
+  } > "$tmp"
+  if ! atomic_install_file "$tmp" "$CLEANUP_UNIT_DIR/$CLEANUP_SERVICE" root root 0644; then
+    rm -f -- "$tmp"; die "Could not install maintenance service."
+  fi
+  {
+    printf '%s\n' "$CLEANUP_MARKER"
+    cat <<'ASA_CLEANUP_TIMER'
+[Unit]
+Description=Daily optional AI Server Agent host maintenance
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+ASA_CLEANUP_TIMER
+  } > "$tmp"
+  if ! atomic_install_file "$tmp" "$CLEANUP_UNIT_DIR/$CLEANUP_TIMER" root root 0644; then
+    rm -f -- "$tmp"; die "Could not install maintenance timer."
+  fi
+  rm -f -- "$tmp"
+  systemctl daemon-reload
+  systemctl enable --now "$CLEANUP_TIMER"
+  systemctl is-enabled --quiet "$CLEANUP_TIMER" && systemctl is-active --quiet "$CLEANUP_TIMER" ||
+    die "Maintenance timer activation not verified."
+  cleanup_timer_status
+}
+cleanup_disable(){
+  acquire_management_lock
+  local unit
+  for unit in "$CLEANUP_TIMER" "$CLEANUP_SERVICE"; do
+    cleanup_unit_available "$unit" || die "Maintenance unit name is occupied or unsafe: $unit"
+  done
+  if cleanup_unit_owned "$CLEANUP_TIMER"; then
+    systemctl disable --now "$CLEANUP_TIMER"
+  fi
+  # The lifecycle lock excludes an active cleanup manager. Cancel a queued
+  # activation too, so disable cannot leave a delayed destructive run behind.
+  if cleanup_unit_owned "$CLEANUP_SERVICE"; then
+    systemctl stop "$CLEANUP_SERVICE"
+    case "$(systemctl show -p ActiveState --value "$CLEANUP_SERVICE")" in
+      inactive|failed) ;;
+      *) die "Maintenance service shutdown not verified." ;;
+    esac
+  fi
+  cleanup_timer_status
+}
+cleanup_root_pressure(){
+  local available used
+  read -r available used < <(LC_ALL=C df -Pk -- / | awk 'NR==2 {gsub(/%/,"",$5); print $4,$5}')
+  [[ "$available" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ ]] || return 2
+  (( used >= cleanup_max_used || available < cleanup_min_free*1024 ))
+}
+cleanup_system(){
+  local apply="$1" rc=0 rows name rev state pressure
+  printf 'root_filesystem:\n' >&2
+  LC_ALL=C df -h -- / >&2
+  if [ "$apply" = false ]; then
+    if command -v snap >/dev/null 2>&1; then
+      printf 'inactive_snap_revisions:\n' >&2
+      if rows="$(LC_ALL=C snap list --all)"; then
+        printf '%s\n' "$rows" | awk 'NR>1 && $NF ~ /(^|,)disabled(,|$)/ {print $1,$3}' >&2
+      else printf "Snap inventory unavailable; skipped.\n" >&2; fi
+    fi
+    if command -v journalctl >/dev/null 2>&1; then journalctl --disk-usage >&2 || rc=1; fi
+    return "$rc"
+  fi
+  # Native package/log operations only on real root-filesystem pressure,
+  # and stop as soon as the configured free-space target is met.
+  if cleanup_root_pressure; then
+    if command -v apt-get >/dev/null 2>&1; then apt-get clean >&2 || rc=1; fi
+  else
+    pressure=$?; [ "$pressure" = 1 ] || return "$pressure"
+    return 0
+  fi
+  if cleanup_root_pressure; then
+    if command -v snap >/dev/null 2>&1; then
+      if rows="$(LC_ALL=C snap list --all)"; then
+        while read -r name rev; do
+          [ -n "$name" ] || continue
+          [[ "$name" =~ ^[a-z0-9][a-z0-9_-]*$ && "$rev" =~ ^([0-9]+|x[0-9]+)$ ]] || { rc=1; continue; }
+          if cleanup_root_pressure; then
+            # Revalidate the exact disabled revision; native snapd is the
+            # authority for concurrent snap state changes.
+            if state="$(LC_ALL=C snap list --all "$name")" &&
+               printf '%s\n' "$state" | awk -v n="$name" -v r="$rev" 'NR>1 && $1==n && $3==r && $NF ~ /(^|,)disabled(,|$)/ { found=1 } END { exit !found }'; then
+              snap remove "$name" --revision="$rev" >&2 || rc=1
+            fi
+          else
+            pressure=$?; [ "$pressure" = 1 ] || rc=1; break
+          fi
+        done < <(printf '%s\n' "$rows" | awk 'NR>1 && $NF ~ /(^|,)disabled(,|$)/ {print $1,$3}')
+      else rc=1; fi
+    fi
+  else pressure=$?; [ "$pressure" = 1 ] || rc=1; fi
+  if cleanup_root_pressure; then
+    if (( cleanup_journal_mib > 0 )) && command -v journalctl >/dev/null 2>&1; then
+      # Native vacuum only affects archived journals; no global log policy.
+      journalctl --vacuum-size="${cleanup_journal_mib}M" >&2 || rc=1
+    fi
+  else pressure=$?; [ "$pressure" = 1 ] || rc=1; fi
+  printf 'root_filesystem_after:\n' >&2
+  LC_ALL=C df -h -- / >&2
+  return "$rc"
+}
+cleanup_dispatch(){
+  local action="${1:-apply}" arg rc=0
+  local cleanup_max_used=80 cleanup_min_free=4096 cleanup_journal_mib=500
+  local -a worker_args=() policy_args=()
+  if [ "$#" -gt 0 ]; then shift; fi
+  case "$action" in
+    --supported) [ "$#" = 0 ] || return 2; /usr/local/bin/ai-server-agent cache maintenance --supported; return ;;
+    status|--dry-run|preview|apply|--apply|--scheduled|enable|disable) ;;
+    *) die "Usage: ai-server-agent-manage cleanup [status|--dry-run|--apply|enable|disable] [policy flags]" ;;
+  esac
+  for arg in "$@"; do
+    # The numeric-only form is also safe to store in a systemd ExecStart.
+    [[ "$arg" =~ ^--(max-used-percent|min-free-mib|go-cache-mib|older-days|go-older-hours|journal-mib)=(0|[1-9][0-9]{0,9})$ ]] ||
+      die "Invalid cleanup policy flag: $arg"
+    policy_args+=("$arg")
+    case "$arg" in
+      --journal-mib=*) cleanup_journal_mib="${arg#*=}";;
+      --max-used-percent=*) cleanup_max_used="${arg#*=}"; worker_args+=("$arg");;
+      --min-free-mib=*) cleanup_min_free="${arg#*=}"; worker_args+=("$arg");;
+      *) worker_args+=("$arg");;
+    esac
+  done
+  /usr/local/bin/ai-server-agent cache maintenance --check-policy "${worker_args[@]}" ||
+    die "Invalid worker cleanup policy."
+  (( cleanup_journal_mib <= 1073741824 )) || die "Invalid journal cleanup policy."
+  case "$action" in
+    enable) cleanup_enable "${policy_args[@]}";;
+    disable) [ "${#policy_args[@]}" = 0 ] || die "cleanup disable takes no policy flags"; cleanup_disable;;
+    status|--dry-run|preview)
+      cleanup_timer_status
+      cleanup_worker "${worker_args[@]}" || rc=1
+      cleanup_system false || rc=1
+      return "$rc";;
+    apply|--apply|--scheduled)
+      acquire_management_lock
+      cleanup_worker --apply "${worker_args[@]}" || rc=1
+      cleanup_system true || rc=1
+      return "$rc";;
+  esac
+}
+
 update_agent(){ [ -x "$UPDATE_HELPER" ] || die "Update helper is missing: $UPDATE_HELPER"; "$UPDATE_HELPER"; }
 
 repair(){
@@ -2927,6 +3157,7 @@ manage_usage(){
   ui_wrap '  ' 'credential-prepare-rollback (explicitly remove optional credentials before a compatible older release)'
   ui_section 'Connection and lifecycle'
   ui_wrap '  ' 'configure-openai-tunnel, configure-cloudflare, configure-local, configure-manual-tls, cloudflare-cleanup'
+  ui_wrap '  ' 'cleanup [status|--dry-run|--apply|enable|disable] (optional host maintenance)'
   ui_wrap '  ' 'update, repair, uninstall, purge'
   ui_section 'Safety'
   ui_wrap '  ' 'State-changing commands may restart services or change protected settings. Use the interactive menu for guided confirmations; noninteractive subcommands keep their documented arguments, locks and security requirements.'
@@ -2965,6 +3196,7 @@ case "${1:-menu}" in
   configure-local) configure_local ;;
   configure-manual-tls) configure_manual_tls ;;
   cloudflare-cleanup) cloudflare_cleanup ;;
+  cleanup) shift; cleanup_dispatch "$@" ;;
   update) update_agent ;;
   repair) repair ;;
   uninstall) run_uninstall 0 ;;

@@ -276,8 +276,10 @@ classify_paths(){
       internal/executor/service_*|internal/serviceaccess/*|cmd/ai-server-agent/service_access*|internal/mcp/service_*|internal/managedincus/*|internal/mcp/managed*|internal/executor/managed_*)
         browser_flow_changed=true ;;
       internal/cachemaintenance/*)
-        # Cache prune has isolated ownership/lease tests in its package.
-        ;;
+        # The installed manager and timer invoke this worker engine. A
+        # source change invalidates installed maintenance evidence even when
+        # incremental PR validation reuses the unchanged shell lifecycle.
+        installed_console_changed=true ;;
       internal/executor/php_index*|internal/executor/php_cache*)
         lsp_changed=true ;;
       internal/executor/repository*|internal/mcp/repository*|internal/executor/environment*|internal/mcp/environment*)
@@ -433,7 +435,7 @@ classify_paths(){
         runtime_changed=true; shell_changed=true; installed_runtime_changed=true ;;
       tests/installed_environment_profiles.sh|tests/installed_first_run.py|tests/test_installed_first_run.py)
         runtime_changed=true; shell_changed=true; installed_profile_changed=true ;;
-      tests/installed_operator_console.sh)
+      tests/installed_operator_console.sh|tests/installed_maintenance.sh)
         runtime_changed=true; shell_changed=true; installed_console_changed=true ;;
       tests/source_ref_resolution.sh)
         runtime_changed=true; shell_changed=true; source_ref_changed=true ;;

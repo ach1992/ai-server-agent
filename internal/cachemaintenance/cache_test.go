@@ -155,6 +155,67 @@ func TestPruneRejectsUnknownEntriesAndSymlinks(t *testing.T) {
 	}
 }
 
+func TestPrunePreservesMountedEntries(t *testing.T) {
+	root := testRoot(t)
+	now := time.Now()
+	old := testEntry(t, root, "go-run-unmounted", now.Add(-48*time.Hour))
+	mounted := testEntry(t, root, "go-run-mounted", now.Add(-48*time.Hour))
+	nested := testEntry(t, root, "go-run-nested-mount", now.Add(-48*time.Hour))
+	// Synthetic mount inventory keeps this test independent of host privileges.
+	mounts := []string{mounted, filepath.Join(nested, "data")}
+	for _, apply := range []bool{false, true} {
+		r, err := pruneWithMounts(now, apply, true, time.Hour, 85, 0, mounts)
+		if err != nil || r.MountedEntries != 2 || r.EligibleEntries != 1 || (!apply && r.DeletedEntries != 0) || (apply && r.DeletedEntries != 1) {
+			t.Fatalf("mounted entries: %+v %v", r, err)
+		}
+		for _, p := range []string{mounted, nested} {
+			present(t, filepath.Join(p, "data", "artifact"))
+		}
+	}
+	absent(t, old)
+}
+
+func TestPrunePreservesMountedAncestors(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", "")
+	cacheHome := filepath.Join(home, ".cache")
+	root, err := managedPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	old := testEntry(t, root, "go-run-old-mount-boundary", now.Add(-48*time.Hour))
+	sentinel := filepath.Join(cacheHome, "unrelated")
+	fixtureWrite(t, sentinel, []byte("preserve"))
+	for _, apply := range []bool{false, true} {
+		for _, mount := range []string{cacheHome, filepath.Dir(root), root} {
+			r, err := pruneWithMounts(now, apply, true, time.Hour, 85, 0, []string{"/", home, mount})
+			if err != nil || r.MountBoundary != mount || r.EligibleEntries != 0 || r.DeletedEntries != 0 || r.ManagedBytes != 0 {
+				t.Fatalf("protected cache root %q: %+v %v", mount, r, err)
+			}
+			present(t, filepath.Join(old, "data", "artifact"))
+			present(t, sentinel)
+		}
+	}
+	// HOME itself can be mounted. An explicitly configured XDG cache home
+	// can also be mounted without disabling the existing private lifecycle.
+	r, err := pruneWithMounts(now, false, true, time.Hour, 85, 0, []string{"/", home})
+	if err != nil || r.MountBoundary != "" || r.EligibleEntries != 1 {
+		t.Fatalf("mounted HOME: %+v %v", r, err)
+	}
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
+	r, err = pruneWithMounts(now, true, true, time.Hour, 85, 0, []string{"/", home, cacheHome})
+	if err != nil || r.MountBoundary != "" || r.DeletedEntries != 1 {
+		t.Fatalf("mounted configured XDG root: %+v %v", r, err)
+	}
+	absent(t, old)
+	present(t, sentinel)
+}
+
 func TestPruneRefusesSymlinkRoot(t *testing.T) {
 	root := testRoot(t)
 	if err := os.Remove(root); err != nil {

@@ -554,13 +554,98 @@ ai-server-agent cache prune
 ai-server-agent cache prune --apply
 ```
 
-`status` reports JSON including the **actual effective shared `GOCACHE`** obtained from `go env GOCACHE`, shared bytes, the separate Agent-owned task-cache directory and disk usage of its actual filesystem. Status is read-only and has no scheduled side effects. Go itself already trims old shared entries; this Agent **does not** inspect Go's hashed cache internals or silently reset the shared cache. If an operator explicitly needs an exceptional full reset of the shared cache, native `go clean -cache` remains available as an ordinary worker command once the operator has ensured no Go jobs need its contents; **this removes all Go build artifacts** and may increase subsequent build time. `GOMODCACHE` is not touched.
+`status` reports JSON including the **actual effective shared `GOCACHE`** obtained from `go env GOCACHE`, shared bytes, the separate Agent-owned task-cache directory and disk usage of its actual filesystem. Status is read-only and has no scheduled side effects. Go itself already trims old shared entries; this narrow command does not inspect Go's hashed cache internals or reset the shared cache. The separate optional host-maintenance pass below can retire recognized stale shared-cache entries. If an operator explicitly needs an exceptional full reset of the shared cache, native `go clean -cache` remains available as an ordinary worker command once the operator has ensured no Go jobs need its contents; **this removes all Go build artifacts** and may increase subsequent build time. `GOMODCACHE` is not touched.
 
 `cache run -- <go-arguments>` starts a **foreground Go command** with a fresh private `GOCACHE` under worker XDG cache state and removes that one owned cache after the command exits (including nonzero exits). Select it for expensive or temporary Go build/test jobs when preserving the shared cache matters; normal `go test`/build without this wrapper keeps the ordinary shared cache and remains supported. Do not use the wrapper for detached long-lived child processes. A process crash may leave an abandoned private task cache. The foreground Go child inherits the cache lease, so killing the wrapper alone does not make a still-running Go process eligible for pruning.
 
-`cache prune` is dry-run by default. With `--apply`, only correctly marked, private, lease-unlocked **abandoned task caches** older than one hour are eligible, and only when the task-cache filesystem is at least 85% used **or** has less than 2 GiB available. `--older-than`, `--max-used-percent` and `--min-free-mib` adjust these settings; `--force` bypasses only the pressure threshold for explicit operator cleanup, not ownership/age/active-lease safeguards. JSON includes invalid/recent/active skips, eligible and deleted entry counts, measured deleted contents, and the actual free-space delta (which can differ under concurrent filesystem activity). A partially failed `--apply` returns **nonzero**, but still prints structured JSON with already completed deletions, the affected entry/error, `free_delta_measured`, and the final filesystem free-space delta; some contents of the failed entry may also have been removed. Active private cache leases are not removed. Unknown directories, symlinked entries and unrelated files are never candidates. The **shared** Go build cache, module/download cache, workspace, VM snapshots, Agent state and logs are never pruned by this tool.
+`cache prune` is dry-run by default. With `--apply`, only correctly marked, private, lease-unlocked **abandoned task caches** older than one hour are eligible, and only when the task-cache filesystem is at least 85% used **or** has less than 2 GiB available. `--older-than`, `--max-used-percent` and `--min-free-mib` adjust these settings; `--force` bypasses only the pressure threshold for explicit operator cleanup, not ownership/age/active-lease safeguards. JSON includes invalid/recent/active skips, eligible and deleted entry counts, measured deleted contents, and the actual free-space delta (which can differ under concurrent filesystem activity). A partially failed `--apply` returns **nonzero**, but still prints structured JSON with already completed deletions, the affected entry/error, `free_delta_measured`, and the final filesystem free-space delta; some contents of the failed entry may also have been removed. Active private cache leases are not removed. Entries containing a mount in the inspected native mount inventory are skipped (`mounted_entries`); the prune byte total excludes nested mounts. If a mount between HOME (or explicitly configured XDG_CACHE_HOME) and the managed cache root would be crossed, prune skips that root and reports `mount_boundary`. The configured storage root itself may be a dedicated filesystem. Unknown directories, symlinked entries and unrelated files are never candidates. The **shared** Go build cache, module/download cache, workspace, VM snapshots, Agent state and logs are never pruned by this tool.
 
-This v1 intentionally has **no automatic deletion** and no scheduled job. Its narrow private-entry ownership, lease and pressure decision are reusable for another *evidenced* cache kind later; this does not prebuild adapters for npm/pip/Cargo or a general filesystem GC engine. Status and dry-run can be performed on a real host without modifying the shared cache. Review the output before any explicit `--apply`.
+The standalone `cache prune` remains manual and dry-run by default. The optional maintenance command below reuses this ownership/lease contract. Review the preview before manual `--apply`.
+
+## Optional development-host maintenance
+
+The installed manager can run a small, opt-in maintenance pass without a new
+daemon, dependency, service restart or MCP tool. The ordinary worker CLI and
+existing native lifecycle commands remain available. Automatic execution is
+**off until an operator enables it**, including on Development and Validation
+hosts; do not enable it on a Production host without deliberate authorization.
+
+```bash
+sudo ai-server-agent-manage cleanup status
+sudo ai-server-agent-manage cleanup --dry-run
+sudo ai-server-agent-manage cleanup
+sudo ai-server-agent-manage cleanup enable
+sudo ai-server-agent-manage cleanup disable
+journalctl -u ai-server-agent-maintenance.service
+```
+
+`status` and `--dry-run` use the same read-only preview; `cleanup` (or
+`cleanup --apply`) applies the eligible actions. The manager runs all worker
+filesystem cleanup as the configured unprivileged worker with its normal
+private HOME and configured workspace. The worker JSON reports allocated
+candidate bytes, planned/removed bytes, skip reasons and actual before/after
+available bytes for the home/workspace filesystems. Planned bytes are an
+estimate, not a promise of space recovered. Native OS outcomes and timer
+status are emitted separately. A failed/partial operation returns nonzero.
+
+| Area | Default policy |
+| --- | --- |
+| Abandoned private Go task caches | Reuse the existing marked-entry/lease-aware prune with its one-hour grace; disposable abandoned caches need not wait for pressure. |
+| Shared Go build cache | Discover the actual `GOCACHE`, recognize the native cache marker and regular hashed entries, retain recent and unfamiliar entries, and prune oldest eligible files only when recognized cache data exceeds 5120 MiB or its filesystem is pressured. Default minimum age is 48 hours plus the native one-hour mtime grace. Stop after the needed estimated space; never reset the entire shared cache or alter Go trim/fuzz metadata. |
+| Rust debug intermediates | Recognize conventional Cargo targets in the worker workspace, require Git-ignored untracked output, acquire the existing Cargo build-directory lock without waiting, and remove only stale `deps`, `incremental`, `build` and `.fingerprint` subtrees after 7 idle days. Preserve the lock inode, final debug binaries, other profiles, release assets, and custom validation data. Unknown/nonstandard target layouts are left alone. |
+| Other worker caches | Known npm content, pip, Composer download/repository, NuGet HTTP and selected analysis caches in the worker HOME/workspace are eligible only after 7 idle days and real filesystem pressure. No package stores, toolchains, arbitrary directories or configuration files are adopted. |
+| Native system maintenance | Under remaining root-filesystem pressure, use `apt-get clean`, remove only exact still-disabled Snap revisions through snapd, then vacuum archived system journals to 500 MiB. Stop once pressure clears; no global package or journal retention settings change. Set `--journal-mib=0` to preserve archived journals. Existing OS timers and Incus image expiry remain authoritative; no guest/image deletion or Swap changes are automated. |
+
+Pressure defaults to **80% used or less than 4096 MiB available on the
+candidate's actual filesystem**. Thresholds trigger cleanup; they never impose
+a storage quota or deny a project operation. A pass may recover less than
+requested if suitable stale data is unavailable. Defaults are adjustable using
+numeric flags, for example:
+
+```bash
+sudo ai-server-agent-manage cleanup --dry-run --go-cache-mib=8192 --older-days=10
+sudo ai-server-agent-manage cleanup enable --max-used-percent=85 --min-free-mib=4096 --go-cache-mib=8192 --go-older-hours=72 --older-days=10 --journal-mib=0
+```
+
+`--go-cache-mib=0` makes shared Go cleanup pressure-only.
+`--go-older-hours` and `--older-days` are positive age settings.
+The timer runs daily with a small randomized delay and persistent catch-up;
+re-enable with flags to change its policy. A manually invoked pass uses its
+own flags/defaults. Disable stops future activations without removing
+workspace data. The existing management lifecycle lock serializes privileged
+manager operations; preview and apply can temporarily reject new persistent-job
+admissions with a retryable resource-limit result while the manager holds the
+lock. Duration depends on actual discovery and native cleanup; the worker-only
+CLI does not acquire the privileged lifecycle lock. The worker apply
+lease prevents overlapping maintenance passes, not ordinary work.
+
+The native Go cache uses approximate access mtimes and Cargo uses a native
+build-directory lease. Maintenance additionally checks observed worker tool
+processes and rechecks age/identity before deletion. This is not a global
+quiescence guarantee for arbitrary external shell commands or other users;
+uncoordinated commands can start concurrently. An exceptional complete
+shared Go reset remains an explicit native `go clean -cache` in a known idle
+window. Unknown layouts, unsafe/symlinked paths and mounted subtrees identified
+in the native mount inventory are skipped, including direct cache paths that
+cross a nested mount beneath their configured storage root. HOME and workspace
+may themselves reside on dedicated filesystems. Process recognition includes
+native tool titles such as `npm install` and `npm ci`. Do not change mount topology
+during an active cleanup pass. Sources, Git worktrees, modules/registries, credentials, Agent
+control-plane state, databases, backups, release/test evidence and live
+guests are not cleanup targets.
+
+For an AI client, ordinary structured worker execution is sufficient:
+```bash
+ai-server-agent cache maintenance --workspace /srv/ai-workspace
+ai-server-agent cache maintenance --workspace /srv/ai-workspace --apply
+```
+Use the configured workspace rather than assuming the example path. Root-only
+system operations and timer management use the authorized installed manager.
+No separate MCP tool duplicates this CLI. Compatible Agent updates retain
+the owned timer units and policy; rollback to a release without the
+maintenance command skips the scheduled action. Disable before permanently
+uninstalling with an older release; current safe uninstall/purge removes the
+owned units and preserves the workspace.
 
 ## Managed test guests and service credentials (accepted in Stable v0.1.23; closed #65)
 
