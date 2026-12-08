@@ -155,6 +155,26 @@ func TestPruneRejectsUnknownEntriesAndSymlinks(t *testing.T) {
 	}
 }
 
+func TestPrunePreservesMountedEntries(t *testing.T) {
+	root := testRoot(t)
+	now := time.Now()
+	old := testEntry(t, root, "go-run-unmounted", now.Add(-48*time.Hour))
+	mounted := testEntry(t, root, "go-run-mounted", now.Add(-48*time.Hour))
+	nested := testEntry(t, root, "go-run-nested-mount", now.Add(-48*time.Hour))
+	// Synthetic mount inventory keeps this test independent of host privileges.
+	mounts := []string{mounted, filepath.Join(nested, "data")}
+	for _, apply := range []bool{false, true} {
+		r, err := pruneWithMounts(now, apply, true, time.Hour, 85, 0, mounts)
+		if err != nil || r.MountedEntries != 2 || r.EligibleEntries != 1 || (!apply && r.DeletedEntries != 0) || (apply && r.DeletedEntries != 1) {
+			t.Fatalf("mounted entries: %+v %v", r, err)
+		}
+		for _, p := range []string{mounted, nested} {
+			present(t, filepath.Join(p, "data", "artifact"))
+		}
+	}
+	absent(t, old)
+}
+
 func TestPruneRefusesSymlinkRoot(t *testing.T) {
 	root := testRoot(t)
 	if err := os.Remove(root); err != nil {

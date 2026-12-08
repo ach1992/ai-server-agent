@@ -50,6 +50,7 @@ type report struct {
 	ActiveEntries        int    `json:"active_entries"`
 	InvalidEntries       int    `json:"invalid_entries"`
 	RecentEntries        int    `json:"recent_entries,omitempty"`
+	MountedEntries       int    `json:"mounted_entries,omitempty"`
 	EligibleEntries      int    `json:"eligible_entries,omitempty"`
 	DeletedEntries       int    `json:"deleted_entries,omitempty"`
 	DeletedBytes         int64  `json:"deleted_bytes,omitempty"`
@@ -214,7 +215,7 @@ func diskAt(path string) (disk, error) {
 	return disk{Path: root, TotalBytes: total, AvailableBytes: available, UsedPercent: used}, nil
 }
 
-func measure(path string) (int64, error) {
+func measure(path string, mounts ...string) (int64, error) {
 	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
@@ -226,9 +227,15 @@ func measure(path string) (int64, error) {
 		return 0, fmt.Errorf("refusing symlink cache path %q", path)
 	}
 	var total int64
-	err = filepath.WalkDir(path, func(_ string, entry os.DirEntry, err error) error {
+	err = filepath.WalkDir(path, func(p string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if p != path && mountAt(p, mounts) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if entry.Type().IsRegular() {
 			info, err := entry.Info()
@@ -419,7 +426,15 @@ func freeBytesDelta(before, after disk) int64 {
 	return int64(after.AvailableBytes) - int64(before.AvailableBytes)
 }
 
-func prune(now time.Time, apply, force bool, minAge time.Duration, maxUsed int, minFree uint64) (r report, resultErr error) {
+func prune(now time.Time, apply, force bool, minAge time.Duration, maxUsed int, minFree uint64) (report, error) {
+	mounts, err := mountPoints()
+	if err != nil {
+		return report{}, fmt.Errorf("inspect cache mounts: %w", err)
+	}
+	return pruneWithMounts(now, apply, force, minAge, maxUsed, minFree, mounts)
+}
+
+func pruneWithMounts(now time.Time, apply, force bool, minAge time.Duration, maxUsed int, minFree uint64, mounts []string) (r report, resultErr error) {
 	root, err := managedPath()
 	if err != nil {
 		return report{}, err
@@ -446,7 +461,7 @@ func prune(now time.Time, apply, force bool, minAge time.Duration, maxUsed int, 
 		r.FreeDeltaMeasured = true
 	}()
 	r.Pressure = pressure(r.Disk, maxUsed, minFree)
-	r.ManagedBytes, err = measure(root)
+	r.ManagedBytes, err = measure(root, mounts...)
 	if err != nil {
 		return r, err
 	}
@@ -460,6 +475,11 @@ func prune(now time.Time, apply, force bool, minAge time.Duration, maxUsed int, 
 		}
 		r.ManagedEntries++
 		entry := filepath.Join(root, item.Name())
+		// A cache marker and lease do not establish ownership of mounted data.
+		if containsMount(entry, mounts) {
+			r.MountedEntries++
+			continue
+		}
 		f, meta, active, err := lockEntry(entry, item.Name())
 		if err != nil {
 			r.InvalidEntries++

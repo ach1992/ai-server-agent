@@ -209,10 +209,15 @@ func TestRustMaintenanceSkipsTrackedRecentAndMounted(t *testing.T) {
 	o := fixturePolicy(t)
 	o.apply = true
 	artifact := filepath.Join(target, "debug", "deps", "artifact")
-	r, err := cleanRust(now, target, []string{filepath.Join(target, "debug", "deps")}, o, idle)
-	if err != nil || r.Status != "skipped" {
-		t.Fatalf("mount: %+v %v", r, err)
+	for _, mount := range []string{target, filepath.Join(target, "debug"), filepath.Join(target, "debug", "deps")} {
+		r, err := cleanRust(now, target, []string{mount}, o, idle)
+		if err != nil || r.Status != "skipped" || !strings.Contains(r.Reason, "mount") {
+			t.Fatalf("mount %q: %+v %v", mount, r, err)
+		}
+		present(t, artifact)
 	}
+	var r cleanupItem
+	var err error
 	if err := os.Chtimes(artifact, now, now); err != nil {
 		t.Fatal(err)
 	}

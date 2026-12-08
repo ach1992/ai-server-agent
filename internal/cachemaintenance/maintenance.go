@@ -179,6 +179,15 @@ func mountPoints() ([]string, error) {
 	}
 	return paths, nil
 }
+func mountAt(path string, mounts []string) bool {
+	for _, m := range mounts {
+		if path == m {
+			return true
+		}
+	}
+	return false
+}
+
 func containsMount(path string, mounts []string) bool {
 	for _, m := range mounts {
 		if beneath(path, m) {
@@ -364,7 +373,7 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 	// Reuse the existing leased, marked disposable Go task-cache mechanism.
 	// An abandoned task cache has no reuse value; the existing one-hour grace
 	// and active lease remain mandatory even when storage is not pressured.
-	managed, err := prune(now, o.apply, true, time.Hour, o.maxUsed, uint64(o.minFree)*1024*1024)
+	managed, err := pruneWithMounts(now, o.apply, true, time.Hour, o.maxUsed, uint64(o.minFree)*1024*1024, mounts)
 	if err != nil {
 		managed.Error = err.Error()
 		resultErr = errors.Join(resultErr, err)
@@ -399,6 +408,10 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 		if path == o.workspace {
 			return nil
 		}
+		// Check mounts before recognizing a Cargo target.
+		if mountAt(path, mounts) {
+			return fs.SkipDir
+		}
 		switch d.Name() {
 		case ".git", "node_modules", "vendor", ".cache", ".npm", ".cargo", ".rustup", ".venv":
 			return fs.SkipDir
@@ -408,12 +421,6 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 				addItem(item, e)
 			}
 			return fs.SkipDir
-		}
-		// Do not scan separate mounts beneath the workspace.
-		for _, m := range mounts {
-			if path == m {
-				return fs.SkipDir
-			}
 		}
 		return nil
 	})
@@ -616,8 +623,8 @@ func cleanRust(now time.Time, target string, mounts []string, o maintenanceOptio
 		item.Reason = err.Error()
 		return item, nil
 	}
-	if containsMount(profile, mounts) {
-		item.Reason = "profile contains a mount"
+	if mountAt(target, mounts) || containsMount(profile, mounts) {
+		item.Reason = "Cargo target or profile contains a mount"
 		return item, nil
 	}
 	tag, err := readOwnershipMarker(filepath.Join(target, "CACHEDIR.TAG"))
