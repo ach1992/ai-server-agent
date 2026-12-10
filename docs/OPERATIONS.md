@@ -586,8 +586,15 @@ metadata. The store is separate from project worktrees; no existing directory is
 adopted. List/status return JSON and do not create a store. Labels are optional,
 non-secret descriptions, not authorization or unique keys. If a create response
 is lost, list by project/work and reconcile the ID instead of blindly creating
-again. The store is local to the host; durable project state remains in Git/GitHub
-or the appropriate evidence owner.
+again. First-use store initialization and resource creation publish complete
+directories atomically; concurrent inspection and maintenance do not claim
+unpublished allocations. If no matching ID appears after an interrupted
+create, inspect the unfiltered list and maintenance report for unpublished
+paths (`.allocating-...` under the store or
+`.ai-server-agent-scratch.init-...` in the workspace). These paths are not
+automatically adopted or removed; a genuinely interrupted initialization
+can need manual reconciliation. The store is local to the host; durable
+project state remains in Git/GitHub or the appropriate evidence owner.
 
 The state is open until explicit release, even if a job exits, the client
 disconnects or time passes. Foreground commands invoked through `scratch run`
@@ -603,8 +610,11 @@ are conservative safeguards, not a proof of global quiescence.
 Release starts the per-resource retention interval (default 24h; configurable
 with `--retain` at create or release, including `0s` for the next eligible
 pass). `--pressure-only` additionally requires the existing maintenance
-pressure trigger; it may be changed explicitly at release. Repeated release
-does not reset the original completion time. `pin`/`unpin` preserve or
+pressure trigger before committing retirement; it may be changed explicitly
+at release. A previously committed retirement may finish after pressure
+clears, even if interrupted before detaching the payload. Pin still prevents
+cleanup, and resume can cancel an undetached intent. Repeated release does
+not reset the original completion time. `pin`/`unpin` preserve or
 restore cleanup eligibility without changing that time; `resume` reopens
 released work before payload detachment. State-changing operations require an
 idle resource lease; retry a busy resource after its consumer/transition ends.

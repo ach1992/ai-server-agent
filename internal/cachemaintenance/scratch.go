@@ -23,13 +23,15 @@ import (
 )
 
 const (
-	scratchRootName      = ".ai-server-agent-scratch"
-	scratchRootMark      = ".scratch-root.json"
-	scratchMark          = ".scratch.json"
-	scratchData          = "data"
-	scratchRetiring      = ".retiring-data"
-	scratchMetaLimit     = 4096
-	scratchDefaultRetain = 24 * time.Hour
+	scratchRootName        = ".ai-server-agent-scratch"
+	scratchRootStagePrefix = scratchRootName + ".init-"
+	scratchStagePrefix     = ".allocating-"
+	scratchRootMark        = ".scratch-root.json"
+	scratchMark            = ".scratch.json"
+	scratchData            = "data"
+	scratchRetiring        = ".retiring-data"
+	scratchMetaLimit       = 4096
+	scratchDefaultRetain   = 24 * time.Hour
 )
 
 type scratchIdentity struct {
@@ -212,6 +214,87 @@ func scratchBusy(err error) bool {
 	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
 }
 
+// Publish an initialized directory in one no-replace rename. Discovery
+// never takes a lease on an unpublished resource name.
+func publishScratchDir(parent *os.Root, staged, final string, entry *os.Root) error {
+	if err := scratchDirMatches(parent, staged, entry); err != nil {
+		return err
+	}
+	fd, err := parent.Open(".")
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	return unix.Renameat2(int(fd.Fd()), staged, int(fd.Fd()), final, unix.RENAME_NOREPLACE)
+}
+
+func scratchDirMatches(parent *os.Root, name string, entry *os.Root) error {
+	info, err := parent.Lstat(name)
+	if err != nil {
+		return err
+	}
+	actual, err := entry.Stat(".")
+	if err != nil || !info.IsDir() || !owned(info) || info.Mode().Perm()&0077 != 0 || !os.SameFile(info, actual) {
+		return errors.New("scratch directory identity changed")
+	}
+	return nil
+}
+
+// Concurrent first-use callers initialize independent, empty stages. The
+// winning rename publishes the complete store. A losing caller removes
+// only its own verified empty stage/marker, then opens the winner.
+func initializeScratchRoot(ws *os.Root) (resultErr error) {
+	stage := scratchRootStagePrefix + scratchToken()
+	if err := ws.Mkdir(stage, 0700); err != nil {
+		return err
+	}
+	published := false
+	defer func() {
+		if resultErr != nil && !published {
+			resultErr = fmt.Errorf("inspect unpublished scratch store at %s: %w", filepath.Join(ws.Name(), stage), resultErr)
+		}
+	}()
+	entry, err := openScratchDir(ws, stage)
+	if err != nil {
+		return err
+	}
+	defer entry.Close()
+	info, err := entry.Stat(".")
+	if err != nil {
+		return err
+	}
+	if err := writeScratchMeta(entry, scratchRootMark, scratchRootRecord{1, scratchID(info)}); err != nil {
+		return err
+	}
+	err = publishScratchDir(ws, stage, scratchRootName, entry)
+	if errors.Is(err, fs.ErrExist) {
+		if err := scratchDirMatches(ws, stage, entry); err != nil {
+			return err
+		}
+		items, err := fs.ReadDir(entry.FS(), ".")
+		if err != nil {
+			return err
+		}
+		if len(items) != 1 || items[0].Name() != scratchRootMark {
+			return errors.New("unexpected contents in unpublished scratch store")
+		}
+		// Never recursively remove a losing or unverified stage.
+		if err := entry.Remove(scratchRootMark); err != nil {
+			return err
+		}
+		if err := ws.Remove(stage); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	published = true // the stage no longer exists, even if parent sync fails
+	if err := syncScratchDir(ws); err != nil {
+		return fmt.Errorf("reconcile scratch store at %s: %w", filepath.Join(ws.Name(), scratchRootName), err)
+	}
+	return nil
+}
+
 func openScratchStore(workspace string, create bool, mounts []string) (*scratchStore, error) {
 	if !filepath.IsAbs(workspace) {
 		return nil, errors.New("absolute configured workspace required")
@@ -237,20 +320,10 @@ func openScratchStore(workspace string, create bool, mounts []string) (*scratchS
 	if err != nil || !before.IsDir() || !owned(before) || !os.SameFile(before, opened) {
 		return nil, errors.New("workspace identity changed")
 	}
-	// Only initialization needs a workspace lease. Once initialized,
-	// independent resource allocations use independent directory inodes.
-	var made bool
 	if create {
 		_, err := ws.Lstat(scratchRootName)
 		if errors.Is(err, fs.ErrNotExist) {
-			lease, err := scratchLease(ws, syscall.LOCK_EX)
-			if err != nil {
-				return nil, fmt.Errorf("scratch initialization lease (retry if busy): %w", err)
-			}
-			defer lease.Close()
-			err = ws.Mkdir(scratchRootName, 0700)
-			made = err == nil
-			if err != nil && !errors.Is(err, fs.ErrExist) {
+			if err := initializeScratchRoot(ws); err != nil {
 				return nil, err
 			}
 		} else if err != nil {
@@ -263,12 +336,6 @@ func openScratchStore(workspace string, create bool, mounts []string) (*scratchS
 	}
 	s := &scratchStore{r, path}
 	info, err := r.Stat(".")
-	if err == nil && made {
-		err = writeScratchMeta(r, scratchRootMark, scratchRootRecord{1, scratchID(info)})
-		if err == nil {
-			err = syncScratchDir(ws)
-		}
-	}
 	if err == nil {
 		var proof scratchRootRecord
 		err = readScratchMeta(r, scratchRootMark, &proof)
@@ -310,15 +377,7 @@ func (s *scratchStore) checkEntry(id string, entry *os.Root) error {
 	if err := s.checkRoot(); err != nil {
 		return err
 	}
-	now, err := s.root.Lstat(id)
-	if err != nil {
-		return err
-	}
-	original, err := entry.Stat(".")
-	if err != nil || !now.IsDir() || now.Mode().Perm()&0077 != 0 || !os.SameFile(now, original) || !owned(now) {
-		return errors.New("scratch entry changed")
-	}
-	return nil
+	return scratchDirMatches(s.root, id, entry)
 }
 
 // Return the actual payload location. After a committed retirement a missing
@@ -383,21 +442,33 @@ func (s *scratchStore) create(project, work string, retain time.Duration, pressu
 	if err := s.checkRoot(); err != nil {
 		return scratchView{}, err
 	}
-	if err := s.root.Mkdir(id, 0700); err != nil {
+	stage := scratchStagePrefix + id
+	if err := s.root.Mkdir(stage, 0700); err != nil {
 		return scratchView{}, err
 	}
-	entry, err := openScratchDir(s.root, id)
+	v, err := s.initializeAndPublish(stage, &r)
 	if err != nil {
-		return scratchView{}, fmt.Errorf("inspect partial allocation %s: %w", id, err)
+		return scratchView{}, fmt.Errorf("reconcile allocation %s with scratch list (unpublished path if present: %s): %w", id, filepath.Join(s.path, stage), err)
+	}
+	return v, nil
+}
+
+// No normal resource name is visible until both payload and durable record
+// exist and the exclusive resource lease is held. Unknown stages are never
+// adopted or removed by discovery, including genuinely interrupted creates.
+func (s *scratchStore) initializeAndPublish(stage string, r *scratchRecord) (scratchView, error) {
+	entry, err := openScratchDir(s.root, stage)
+	if err != nil {
+		return scratchView{}, err
 	}
 	defer entry.Close()
 	lease, err := scratchLease(entry, syscall.LOCK_EX)
 	if err != nil {
-		return scratchView{}, fmt.Errorf("inspect partial allocation %s: %w", id, err)
+		return scratchView{}, err
 	}
 	defer lease.Close()
 	if err := entry.Mkdir(scratchData, 0700); err != nil {
-		return scratchView{}, fmt.Errorf("inspect partial allocation %s: %w", id, err)
+		return scratchView{}, err
 	}
 	info, err := entry.Stat(".")
 	if err != nil {
@@ -410,18 +481,36 @@ func (s *scratchStore) create(project, work string, retain time.Duration, pressu
 	}
 	r.Data = scratchID(info)
 	if err := writeScratchMeta(entry, scratchMark, r); err != nil {
-		return scratchView{}, fmt.Errorf("inspect partial allocation %s: %w", id, err)
+		return scratchView{}, err
+	}
+	if err := s.checkRoot(); err != nil {
+		return scratchView{}, err
+	}
+	if err := publishScratchDir(s.root, stage, r.ID, entry); err != nil {
+		return scratchView{}, err
 	}
 	if err := syncScratchDir(s.root); err != nil {
-		return scratchView{}, fmt.Errorf("inspect allocation %s: %w", id, err)
+		return scratchView{}, fmt.Errorf("published allocation %s; inspect before retrying: %w", r.ID, err)
 	}
-	return scratchSnapshot(s, id, r, scratchData, false), nil
+	return scratchSnapshot(s, r.ID, *r, scratchData, false), nil
+}
+
+func scratchRootStage(name string) bool {
+	token := strings.TrimPrefix(name, scratchRootStagePrefix)
+	return token != name && len(token) == 32 && goHex(token)
+}
+
+func unknownScratchReason(name string) string {
+	if strings.HasPrefix(name, scratchStagePrefix) && validScratchID(strings.TrimPrefix(name, scratchStagePrefix)) {
+		return "unpublished scratch allocation; inspect manually if interrupted"
+	}
+	return "unregistered scratch entry"
 }
 
 func (s *scratchStore) inspect(id string) scratchView {
 	v := scratchView{ID: id, Path: filepath.Join(s.path, id), State: "unknown"}
 	if !validScratchID(id) {
-		v.Reason = "unregistered scratch entry"
+		v.Reason = unknownScratchReason(id)
 		return v
 	}
 	entry, err := openScratchDir(s.root, id)
@@ -638,7 +727,7 @@ func cleanScratch(now time.Time, s *scratchStore, id string, mounts []string, o 
 	measured := false
 	item = cleanupItem{Kind: "managed-scratch", Path: filepath.Join(s.path, id), Status: "skipped", ResourceID: id, SizeMeasured: &measured}
 	if !validScratchID(id) {
-		item.Reason = "unregistered scratch entry"
+		item.Reason = unknownScratchReason(id)
 		return
 	}
 	if containsMount(item.Path, mounts) {

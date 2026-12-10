@@ -364,6 +364,287 @@ func TestScratchRootNeverAdopts(t *testing.T) {
 	present(t, filepath.Join(path, "existing"))
 }
 
+// Exercise the exact pre-publication window: discovery must not take the
+// allocation lease, and both preview and apply must preserve the stage.
+func TestScratchAllocationPublication(t *testing.T) {
+	now := time.Now()
+	s, o := scratchFixture(t)
+	r := scratchRecord{Version: 1, ID: "scratch-" + scratchToken(), Project: "publication", Work: "fixture", Created: now.UTC()}
+	stage := scratchStagePrefix + r.ID
+	if err := s.root.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	interruptedID := "scratch-" + scratchToken()
+	interruptedStage := scratchStagePrefix + interruptedID
+	interrupted := filepath.Join(s.path, interruptedStage)
+	fixtureWrite(t, filepath.Join(interrupted, scratchMark), []byte("{"))
+	unknown := filepath.Join(s.path, "unregistered")
+	fixtureWrite(t, filepath.Join(unknown, "keep"), []byte("keep"))
+
+	assertDiscovery := func() {
+		t.Helper()
+		entries, err := s.list("", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stages := map[string]bool{}
+		for _, v := range entries {
+			if validScratchID(v.ID) {
+				t.Fatalf("unpublished final ID visible: %+v", v)
+			}
+			if v.ID == stage || v.ID == interruptedStage {
+				if v.State != "unknown" || v.Busy || !strings.Contains(v.Reason, "unpublished") {
+					t.Fatalf("stage status: %+v", v)
+				}
+				stages[v.ID] = true
+			}
+		}
+		if len(stages) != 2 {
+			t.Fatalf("missing unpublished stages: %v", stages)
+		}
+		if filtered, err := s.list("publication", "fixture"); err != nil || len(filtered) != 0 {
+			t.Fatalf("unpublished resource found by label: %+v %v", filtered, err)
+		}
+		for _, apply := range []bool{false, true} {
+			o.apply = apply
+			seen := map[string]bool{}
+			maintainScratch(now, nil, o, func(item cleanupItem, err error) {
+				if err != nil || item.Status != "skipped" {
+					t.Fatalf("discovery: %+v %v", item, err)
+				}
+				seen[item.ResourceID] = true
+			})
+			if !seen[stage] || !seen[interruptedStage] || !seen["unregistered"] {
+				t.Fatalf("incomplete discovery: %v", seen)
+			}
+		}
+		absent(t, filepath.Join(s.path, r.ID))
+		present(t, filepath.Join(s.path, stage))
+		present(t, interrupted)
+		present(t, unknown)
+	}
+	// Before the creator acquires its lease.
+	assertDiscovery()
+	entry, err := openScratchDir(s.root, stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := scratchLease(entry, syscall.LOCK_EX)
+	if err != nil {
+		entry.Close()
+		t.Fatal(err)
+	}
+	// Discovery while the unpublished inode is leased, before metadata exists.
+	assertDiscovery()
+	lease.Close()
+	entry.Close()
+	v, err := s.initializeAndPublish(stage, &r)
+	if err != nil || v.ID != r.ID || v.State != "open" {
+		t.Fatalf("publish: %+v %v", v, err)
+	}
+	absent(t, filepath.Join(s.path, stage))
+	present(t, v.Path)
+	recovered, err := openScratchStore(o.workspace, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.root.Close()
+	list, err := recovered.list("publication", "fixture")
+	if err != nil || len(list) != 1 || list[0].ID != r.ID || list[0].Record == nil {
+		t.Fatalf("recover published ID: %+v %v", list, err)
+	}
+	// A lost or malformed unpublished allocation is reported and preserved;
+	// a later valid allocation does not adopt it.
+	if v := recovered.inspect(interruptedStage); !strings.Contains(v.Reason, "unpublished") {
+		t.Fatalf("interrupted allocation not diagnosable: %+v", v)
+	}
+	present(t, filepath.Join(interrupted, scratchMark))
+	present(t, filepath.Join(unknown, "keep"))
+}
+
+func TestScratchConcurrentFirstUseAndDiscovery(t *testing.T) {
+	now := time.Now()
+	o := fixturePolicy(t)
+	o.apply = true
+	const count = 16
+	start, stop, observerReady := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	errs := make(chan error, count+1)
+	var allocators sync.WaitGroup
+	var observer sync.WaitGroup
+	observer.Add(1)
+	go func() {
+		defer observer.Done()
+		close(observerReady)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			s, err := openScratchStore(o.workspace, false, nil)
+			if err == nil {
+				list, listErr := s.list("", "")
+				s.root.Close()
+				if listErr != nil {
+					errs <- listErr
+					return
+				}
+				for _, v := range list {
+					if validScratchID(v.ID) && (v.Record == nil || v.State != "open") {
+						errs <- fmt.Errorf("incomplete published resource: %+v", v)
+						return
+					}
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				errs <- fmt.Errorf("incomplete published store: %w", err)
+				return
+			}
+			var discoveryErr error
+			maintainScratch(now, nil, o, func(item cleanupItem, err error) {
+				if err != nil || (validScratchID(item.ResourceID) && item.Status != "retained") ||
+					(item.ResourceID == "" && item.Status == "skipped") {
+					discoveryErr = fmt.Errorf("discovery encountered incomplete publication: %+v %v", item, err)
+				}
+			})
+			if discoveryErr != nil {
+				errs <- discoveryErr
+				return
+			}
+		}
+	}()
+	<-observerReady
+	for i := 0; i < count; i++ {
+		allocators.Add(1)
+		go func(i int) {
+			defer allocators.Done()
+			<-start
+			s, err := openScratchStore(o.workspace, true, nil)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer s.root.Close()
+			_, err = s.create("first-use", fmt.Sprint(i), 0, false, now)
+			errs <- err
+		}(i)
+	}
+	close(start)
+	allocators.Wait()
+	close(stop)
+	observer.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := openScratchStore(o.workspace, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.root.Close()
+	all, err := s.list("", "")
+	if err != nil || len(all) != count {
+		t.Fatalf("incomplete allocations left by cooperating operations: %d %+v %v", len(all), all, err)
+	}
+	for _, v := range all {
+		if v.State != "open" || v.Record == nil || v.Record.Project != "first-use" {
+			t.Fatalf("invalid allocation: %+v", v)
+		}
+		present(t, v.Path)
+	}
+	entries, err := os.ReadDir(o.workspace)
+	if err != nil || len(entries) != 1 || entries[0].Name() != scratchRootName {
+		t.Fatalf("first-use stages left behind: %+v %v", entries, err)
+	}
+}
+
+func TestScratchInterruptedRootInitialization(t *testing.T) {
+	o := fixturePolicy(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("GOCACHE", filepath.Join(home, "go-cache"))
+	stage := filepath.Join(o.workspace, scratchRootStagePrefix+scratchToken())
+	fixtureWrite(t, filepath.Join(stage, scratchRootMark), []byte("{"))
+	s, err := openScratchStore(o.workspace, true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.root.Close()
+	// Exercise an actual no-replace losing root publish, even if scheduling
+	// in the concurrent first-use test happened to initialize serially.
+	ws, err := os.OpenRoot(o.workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	if err := initializeScratchRoot(ws); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.checkRoot(); err != nil {
+		t.Fatalf("existing store replaced: %v", err)
+	}
+	o.apply = true
+	report, err := maintain(time.Now(), home, o, idle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, item := range report.Items {
+		if item.Path == stage && item.Status == "skipped" && strings.Contains(item.Reason, "unpublished scratch store") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("interrupted root stage not reported: %+v", report)
+	}
+	present(t, filepath.Join(stage, scratchRootMark))
+	entries, err := os.ReadDir(o.workspace)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("unexpected stage leftovers: %+v %v", entries, err)
+	}
+}
+
+func TestScratchPressureOnlyCommittedRetirement(t *testing.T) {
+	now := time.Now()
+	s, o := scratchFixture(t)
+	o.apply = true
+	// No pressure. An untouched resource remains protected, but a durable
+	// retirement decision, including undetached intent, can finish safely.
+	o.maxUsed, o.minFree = 100, 0
+	for _, detached := range []bool{false, true} {
+		v := newScratch(t, s, now, 0, true)
+		fixtureWrite(t, filepath.Join(v.Path, "artifact"), []byte("disposable"))
+		scratchChange(t, s, v.ID, "release", now)
+		if got := scratchClean(t, s, v.ID, now, o); got.Reason != "no filesystem pressure" {
+			t.Fatalf("untouched: %+v", got)
+		}
+		// Model an interruption after committing retirement under pressure.
+		if err := s.withEntry(v.ID, syscall.LOCK_EX, func(entry *os.Root, _ *os.File, r scratchRecord, name string) error {
+			r.Retiring = true
+			if err := writeScratchMeta(entry, scratchMark, r); err != nil {
+				return err
+			}
+			if detached {
+				return entry.Rename(name, scratchRetiring)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		scratchChange(t, s, v.ID, "pin", now)
+		if got := scratchClean(t, s, v.ID, now, o); got.Reason != "pinned" {
+			t.Fatalf("committed pin: %+v", got)
+		}
+		scratchChange(t, s, v.ID, "unpin", now)
+		if got := scratchClean(t, s, v.ID, now, o); got.Status != "cleaned" {
+			t.Fatalf("committed retirement after pressure relieved: %+v", got)
+		}
+		absent(t, filepath.Dir(v.Path))
+	}
+}
+
 func TestScratchConcurrentAllocationAndLease(t *testing.T) {
 	now := time.Now()
 	s, o := scratchFixture(t)

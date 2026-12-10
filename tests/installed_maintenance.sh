@@ -218,7 +218,7 @@ sudo test ! -e "$entry"
 sudo test ! -e "$scratch_path"
 sudo test -e "$pinned_path/artifact"
 scratch_cli unpin --workspace "$workspace" --id "$pinned_id" >/dev/null
-sudo ai-server-agent-manage cleanup "${policy[@]}" >/dev/null
+sudo ai-server-agent-manage cleanup --apply "${policy[@]}" >/dev/null
 sudo test ! -e "$pinned_path"
 printf 'INSTALLED_MANAGED_SCRATCH_PASS\n'
 sudo journalctl -u ai-server-agent-maintenance.service --no-pager -o cat |

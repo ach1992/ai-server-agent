@@ -120,7 +120,9 @@ ASA_NATIVE_MAINTENANCE_TEST=1 ASA_NATIVE_MAINTENANCE_MOUNT_TEST=1 go test ./inte
 Managed disposable scratch tests in the same package exercise explicit
 release, retention/pressure, pin/resume, read-only preview, stable identity,
 unregistered/malformed data, native child lease after wrapper death,
-concurrent independent allocation/cleanup, Git and symlink preservation,
+concurrent first-use publication, discovery overlapping unpublished allocation,
+interrupted initialization diagnostics, pressure-only committed-retirement
+recovery, concurrent independent allocation/cleanup, Git and symlink preservation,
 real unprivileged removal failure/retry and interrupted retirement. The
 installed maintenance acceptance uses the actual candidate worker CLI,
 manager preview and timer oneshot to reclaim a released fixture and preserve

@@ -437,6 +437,12 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 		if path == scratchArea {
 			return fs.SkipDir
 		}
+		// First-use store stages are private metadata-only allocations.
+		// Report but never adopt or scan them as independent cache trees.
+		if filepath.Dir(path) == filepath.Clean(o.workspace) && scratchRootStage(d.Name()) {
+			addItem(cleanupItem{Kind: "managed-scratch", Path: path, Status: "skipped", Reason: "unpublished scratch store initialization; inspect manually if interrupted"}, nil)
+			return fs.SkipDir
+		}
 		// Check mounts before recognizing a Cargo target.
 		if mountAt(path, mounts) {
 			return fs.SkipDir
