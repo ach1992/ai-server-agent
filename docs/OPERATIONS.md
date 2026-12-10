@@ -581,7 +581,9 @@ ai-server-agent scratch list --workspace "$workspace" --project example/project 
 ai-server-agent scratch status --workspace "$workspace" --id "$id"
 # First copy required evidence to its durable owner, or pin the whole resource.
 ai-server-agent scratch release --workspace "$workspace" --id "$id"
-ai-server-agent cache maintenance --workspace "$workspace"
+# Exact-resource preview; add --apply only when the selected result is eligible.
+ai-server-agent cache maintenance --workspace "$workspace" --scratch-id "$id"
+ai-server-agent cache maintenance --workspace "$workspace" --scratch-id "$id" --apply
 ```
 
 Creation returns a stable random ID, a worker-owned payload path and versioned
@@ -624,11 +626,20 @@ released work before payload detachment. State-changing operations require an
 idle resource lease; retry a busy resource after its consumer/transition ends.
 
 Only the existing maintenance preview/apply/timer retires released, unpinned,
-eligible scratch. The report includes resource ID, skip reason and whether
-size was measured; allocated/planned bytes are estimates. Partial deletion
+eligible scratch. With `--scratch-id ID`, preview and apply inspect/retire only
+that exact resource, never peer scratch or native caches; without it the normal
+maintenance scope is unchanged. The same release, retention, pressure, pin,
+lease, identity and revalidation checks apply. An empty/invalid selector is
+rejected instead of expanding scope. The report includes resource ID, skip
+reason and whether size was measured; allocated/planned bytes are estimates. Partial deletion
 returns an error and may have removed some data; before/after filesystem
 measurements remain available. Retirement intent is persisted before detaching
-the identified payload. On interruption, inspect the same ID: a detached
+the identified payload. Readable/searchable worker-owned read-only directories
+(for example, a temporary Go module cache) are made owner-writable only inside
+the fully validated detached disposable payload and only during apply. Files,
+symlinks, group/other permission bits, and paths outside that payload are not
+changed by this preparation. Uninspectable trees and actual removal failures
+remain diagnostic, recoverable failures. On interruption, inspect the same ID: a detached
 payload is potentially partial, not an intact reopened workspace. Pin it and
 copy required remaining files out before retrying; an undetached intent may
 be cancelled with resume. Missing or changed ownership/identity, corrupt

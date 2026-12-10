@@ -610,7 +610,7 @@ func TestCacheHelpDoesNotAllocateOrClean(t *testing.T) {
 			t.Fatalf("cache %v: exit=%d stdout=%q stderr=%q", args, code, out.String(), stderr.String())
 		}
 		if len(args) == 1 {
-			for _, cue := range []string{"private GOCACHE", "marked private Go-task caches only", "not age/ownership/active leases", "configured workspace", "partial failure", ScratchHelpCommand} {
+			for _, cue := range []string{"private GOCACHE", "marked private Go-task caches only", "not age/ownership/active leases", "configured workspace", "--scratch-id selects only that managed scratch resource", "Without --scratch-id maintenance", "partial failure", ScratchHelpCommand} {
 				if !strings.Contains(out.String(), cue) {
 					t.Errorf("cache help missing %q", cue)
 				}

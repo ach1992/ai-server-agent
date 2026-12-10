@@ -21,7 +21,7 @@ import (
 // MCP execution stack. It only retires known regenerable data; ordinary Go,
 // Cargo and other tool invocations remain unchanged.
 type maintenanceOptions struct {
-	workspace                                           string
+	workspace, scratchID                                string
 	apply                                               bool
 	maxUsed, minFree, goBudget, olderDays, goOlderHours int
 }
@@ -41,6 +41,7 @@ type cleanupItem struct {
 type maintenanceReport struct {
 	Operation       string        `json:"operation"`
 	Apply           bool          `json:"apply"`
+	ScratchID       string        `json:"scratch_id,omitempty"`
 	Time            string        `json:"timestamp"`
 	WorkspaceBefore disk          `json:"workspace_before"`
 	WorkspaceAfter  disk          `json:"workspace_after"`
@@ -57,6 +58,7 @@ func maintenanceFlags(args []string, stderr io.Writer) (maintenanceOptions, erro
 	f.SetOutput(stderr)
 	f.StringVar(&o.workspace, "workspace", "", "configured absolute worker workspace")
 	f.BoolVar(&o.apply, "apply", false, "apply eligible cleanup (default is preview)")
+	f.StringVar(&o.scratchID, "scratch-id", "", "restrict preview/apply to this exact managed scratch ID (never other caches)")
 	f.IntVar(&o.maxUsed, "max-used-percent", 80, "filesystem pressure percentage")
 	f.IntVar(&o.minFree, "min-free-mib", 4096, "desired available MiB")
 	f.IntVar(&o.goBudget, "go-cache-mib", 5120, "shared Go cache cleanup trigger in MiB (0: pressure only)")
@@ -64,6 +66,16 @@ func maintenanceFlags(args []string, stderr io.Writer) (maintenanceOptions, erro
 	f.IntVar(&o.goOlderHours, "go-older-hours", 48, "minimum shared Go cache age in hours, plus native one-hour mtime grace")
 	if err := f.Parse(args); err != nil {
 		return o, err
+	}
+	// An explicitly empty selector must never fall back to global apply.
+	var selected bool
+	f.Visit(func(fl *flag.Flag) {
+		if fl.Name == "scratch-id" {
+			selected = true
+		}
+	})
+	if selected && !validScratchID(o.scratchID) {
+		return o, errors.New("invalid scratch ID; use scratch list")
 	}
 	if f.NArg() != 0 || o.maxUsed < 1 || o.maxUsed > 100 || o.minFree < 0 || o.minFree > 1<<30 || o.goBudget < 0 || o.goBudget > 1<<30 ||
 		o.olderDays < 1 || o.olderDays > 36500 || o.goOlderHours < 1 || o.goOlderHours > 876000 {
@@ -348,7 +360,7 @@ var rustProcesses = []string{"cargo", "rustc", "rustdoc", "rust-analyzer"}
 // rechecks its own filesystem and current metadata. Active processes are an
 // additional conservative deferral, not a global lock on arbitrary shell work.
 func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) (r maintenanceReport, resultErr error) {
-	r = maintenanceReport{Operation: "maintenance", Apply: o.apply, Time: now.UTC().Format(time.RFC3339), Items: []cleanupItem{}}
+	r = maintenanceReport{Operation: "maintenance", Apply: o.apply, ScratchID: o.scratchID, Time: now.UTC().Format(time.RFC3339), Items: []cleanupItem{}}
 	for _, p := range []string{home, o.workspace} {
 		if err := realDir(p); err != nil {
 			return r, fmt.Errorf("inspect %q: %w", p, err)
@@ -388,6 +400,13 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 	mounts, err := mountPoints()
 	if err != nil {
 		return r, err
+	}
+
+	// An exact target uses the same maintenance lease, policy, diagnostics
+	// and retirement implementation, but never visits other cache owners.
+	if o.scratchID != "" {
+		maintainScratch(now, mounts, o, addItem)
+		return r, resultErr
 	}
 
 	// Reuse the existing leased, marked disposable Go task-cache mechanism.

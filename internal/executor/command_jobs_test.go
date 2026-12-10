@@ -111,7 +111,7 @@ func TestBoundedJobLogRetainsLogicalTail(t *testing.T) {
 	if !resp.RetentionTruncated || resp.AvailableFromOffset != 128 || resp.CurrentEnd != maxJobLogBytes+128 {
 		t.Fatalf("unexpected logical retention metadata: %+v", resp)
 	}
-	if resp.NextOffset == nil || *resp.NextOffset != 144 || resp.BytesReturned != 16 || resp.Output != strings.Repeat("a", 16) {
+	if resp.NextOffset == nil || *resp.NextOffset != 144 || resp.BytesSeen != 16 || resp.BytesReturned != 16 || resp.ExitCode != -1 || resp.Output != strings.Repeat("a", 16) {
 		t.Fatalf("unexpected bounded range response: %+v", resp)
 	}
 }
@@ -148,8 +148,34 @@ func TestJobOutputIsBinarySafe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(decoded) != string(raw) {
-		t.Fatalf("decoded output = %v, want %v", decoded, raw)
+	if string(decoded) != string(raw) || resp.BytesSeen != int64(len(raw)) || resp.BytesReturned != int64(len(raw)) || resp.ExitCode != -1 {
+		t.Fatalf("decoded output = %v, want %v, response %+v", decoded, raw, resp)
+	}
+}
+
+func TestJobStatusLiveLifecyclePreservesNativeEvidence(t *testing.T) {
+	s, _, _ := verifiedStopFixture(t)
+	bin := t.TempDir()
+	native := "MainPID=123\nExecMainStatus=0\nActiveState=active\nSubState=running"
+	script := "#!/bin/sh\nprintf '%s\n' '" + native + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	r := s.jobStatus(Request{JobID: "123"})
+	if !r.OK || r.JobID != "123" || r.JobState != "running" || r.Status != native || !strings.Contains(r.Output, "ExecMainStatus=0") || r.ExitCode != -1 {
+		t.Fatalf("live job status %+v", r)
+	}
+	for _, tc := range []Response{
+		{OK: true, Status: "ActiveState=active-but-unknown"},
+		{OK: true, Status: "OtherActiveState=active"},
+		{OK: true, Status: "ActiveState=active", Truncated: true},
+		{OK: false, Status: "completed"},
+		{OK: true, Status: "ActiveState=inactive"},
+	} {
+		if state := jobLifecycle(tc); state != "unknown" {
+			t.Fatalf("unsupported evidence %+v classified as %q", tc, state)
+		}
 	}
 }
 
@@ -1140,7 +1166,7 @@ func TestJobStatusReportsUnknownCompletionMarker(t *testing.T) {
 	}
 	server := &Server{cfg: config.Config{StateDir: state}, workerUID: uint32(os.Geteuid())}
 	resp := server.jobStatus(Request{JobID: "799"})
-	if resp.OK || resp.ErrorCode != "unknown_completion" || resp.ReasonCode != "unknown_completion" || resp.Status != "unknown" || resp.JobID != "799" {
+	if resp.OK || resp.ErrorCode != "unknown_completion" || resp.ReasonCode != "unknown_completion" || resp.Status != "unknown" || resp.JobState != "unknown" || resp.ExitCode != -1 || resp.JobID != "799" {
 		t.Fatalf("unknown job status = %+v", resp)
 	}
 }
@@ -1159,7 +1185,7 @@ func TestJobStatusReturnsStructuredExitCode(t *testing.T) {
 	}
 	server := &Server{cfg: config.Config{StateDir: state}, workerUID: uint32(os.Geteuid())}
 	resp := server.jobStatus(Request{JobID: "789"})
-	if !resp.OK || resp.Status != "completed" || resp.ExitCode != 7 {
+	if !resp.OK || resp.Status != "completed" || resp.JobState != "completed" || resp.ExitCode != 7 {
 		t.Fatalf("completed job status = %+v", resp)
 	}
 	if resp.Output != "7" || resp.OutputEncoding != "utf-8" || resp.BytesReturned != 1 {

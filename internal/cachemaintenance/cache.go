@@ -81,13 +81,14 @@ func printCacheHelp(w io.Writer) {
                                Go commands keep the reusable shared cache.
   prune [--apply] [--force]    Preview/apply abandoned, marked private Go-task caches only.
                                Force bypasses pressure, not age/ownership/active leases.
-  maintenance --workspace PATH [--apply]
+  maintenance --workspace PATH [--scratch-id ID] [--apply]
                                Preview/apply eligible worker caches and released managed
                                scratch in the configured workspace and worker HOME.
+                               --scratch-id selects only that managed scratch resource.
 
 Use the worker account for cleanup. For scratch output across calls see %s.
-Preview before an authorized manual apply; maintenance is not scoped to one
-resource, and partial failure may remove some data. Neither command changes
+Preview before an authorized manual apply. Without --scratch-id maintenance
+covers all eligible resources; partial failure may remove some data. Neither command changes
 timer policy. For host maintenance settings use ai-server-agent-manage help.
 See prune --help and maintenance --help for actual policy flags/defaults.
 `, cacheUsage, ScratchHelpCommand)

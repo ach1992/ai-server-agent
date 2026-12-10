@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -305,22 +304,11 @@ func (s *Server) readPlanStatus(c jobClaim, lifecycle string, after, limit int, 
 	return p, nil
 }
 
-func planLifecycle(r Response) string {
-	switch r.Status {
-	case "accepted", "completed", "stopped", "unknown":
-		return r.Status
-	}
-	if r.OK && (strings.Contains(r.Status, "ActiveState=active") || strings.Contains(r.Status, "ActiveState=activating") || strings.Contains(r.Status, "ActiveState=deactivating")) {
-		return "running"
-	}
-	return "unknown"
-}
-
 // Plans share exact-ID access with ordinary jobs. Principal-scoped replay and
 // inventory do not imply a new per-job ACL for either existing or new views.
 func (s *Server) attachPlanStatus(resp Response, req Request, c jobClaim) Response {
 	resp.JobID = c.JobID
-	lifecycle := planLifecycle(resp)
+	lifecycle := jobLifecycle(resp)
 	p, err := s.readPlanStatus(c, lifecycle, req.StageAfter, req.Limit, req.StageID)
 	if err != nil {
 		r := fileError("job_plan_evidence_unavailable", "state", err)

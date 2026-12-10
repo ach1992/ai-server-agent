@@ -29,6 +29,9 @@ func fileError(code, class string, err error) Response {
 		ReasonCode: code,
 		ErrorCode:  code,
 		ErrorClass: class,
+		// Semantic failure, not an observed native process exit. Callers
+		// with actual child exit evidence may explicitly set it.
+		ExitCode: -1,
 	}
 }
 
