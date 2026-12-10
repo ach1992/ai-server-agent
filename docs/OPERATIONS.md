@@ -632,6 +632,10 @@ test/release evidence there unless it is genuinely disposable. Pin or copy
 needed artifacts before release. No quotas, new privileges, installation
 dependencies, scheduler, or new MCP tool are required. Older builds without
 this capability do not understand the store; verify the installed version.
+Before rolling back to such a build, disable automatic maintenance and preserve
+required scratch data outside the store before running or re-enabling older
+maintenance. Older native cache discovery does not honor scratch leases or pins
+when it encounters otherwise eligible native cache layouts in the store.
 
 ## Optional development-host maintenance
 
