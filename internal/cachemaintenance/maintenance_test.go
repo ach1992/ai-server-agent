@@ -403,6 +403,34 @@ func TestMaintenanceNativeMountBoundary(t *testing.T) {
 			present(t, p)
 		}
 	}
+	// The managed scratch lifecycle must also respect a real nested bind.
+	scratch, scratchPolicy := scratchFixture(t)
+	v := newScratch(t, scratch, now, 0, false)
+	scratchChange(t, scratch, v.ID, "release", now)
+	bind := filepath.Join(v.Path, "bind")
+	if err := os.Mkdir(bind, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("mount", "--bind", storage, bind).CombinedOutput(); err != nil {
+		t.Fatalf("scratch bind mount: %v %s", err, out)
+	}
+	t.Cleanup(func() {
+		if out, err := exec.Command("umount", bind).CombinedOutput(); err != nil {
+			t.Errorf("unmount scratch fixture: %v %s", err, out)
+		}
+	})
+	scratchMounts, err := mountPoints()
+	if err != nil || !mountAt(bind, scratchMounts) {
+		t.Fatalf("native scratch mount inventory: %v", err)
+	}
+	for _, apply := range []bool{false, true} {
+		scratchPolicy.apply = apply
+		if got := scratchClean(t, scratch, v.ID, now, scratchPolicy, scratchMounts...); got.Status != "skipped" || !strings.Contains(got.Reason, "mount") {
+			t.Fatalf("native mounted scratch: %+v", got)
+		}
+		present(t, filepath.Join(bind, "unrelated-sentinel"))
+		present(t, sentinel)
+	}
 	// Explicitly configuring this same mounted XDG cache root authorizes
 	// the existing leased private-cache operation, not other data.
 	t.Setenv("XDG_CACHE_HOME", cacheRoot)

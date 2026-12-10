@@ -52,7 +52,7 @@ sudo ai-server-agent-manage update
 sudo ai-server-agent-manage repair
 ```
 
-Optional daily [host maintenance](docs/OPERATIONS.md#optional-development-host-maintenance) can reclaim stale development caches/build intermediates without changing project usage limits. It is disabled until explicitly enabled.
+Optional daily [host maintenance](docs/OPERATIONS.md#optional-development-host-maintenance) can reclaim stale development caches/build intermediates and explicitly released [managed scratch](docs/OPERATIONS.md#managed-disposable-work-resources) on compatible builds without changing project usage limits. It is disabled until explicitly enabled.
 
 Use the [ChatGPT connection guide](docs/CONNECT_CHATGPT.md) to set up a custom MCP connection. The [operator guide](docs/OPERATIONS.md) covers authentication, connection modes, safe updates, service management, and uninstalling.
 

@@ -184,11 +184,30 @@ printf '{"version":1,"kind":"go-build","id":"%s","created_unix":%s}\n' "$id" "$(
   sudo -u aiworker tee "$entry/.agent-cache.json" >/dev/null
 sudo -u aiworker touch "$entry/.agent-cache.lock" "$entry/data/artifact"
 sudo -u aiworker chmod 0600 "$entry/.agent-cache.json" "$entry/.agent-cache.lock"
+# Exercise the real worker CLI and the same installed maintenance timer.
+workspace="$(sudo jq -er '.workspace_dir' /etc/ai-server-agent/config.json)"
+scratch_cli(){ sudo -u aiworker env HOME="$home" /usr/local/bin/ai-server-agent scratch "$@"; }
+disposable="$(scratch_cli create --workspace "$workspace" --project ci --work maintenance --retain=0s)"
+scratch_id="$(jq -er '.id' <<<"$disposable")"
+scratch_path="$(jq -er '.path' <<<"$disposable")"
+scratch_cli run --workspace "$workspace" --id "$scratch_id" -- sh -c 'printf "fixture" > "$AI_SERVER_AGENT_SCRATCH/artifact"'
+scratch_cli release --workspace "$workspace" --id "$scratch_id" >/dev/null
+pinned="$(scratch_cli create --workspace "$workspace" --project ci --work preserve --retain=0s)"
+pinned_id="$(jq -er '.id' <<<"$pinned")"
+pinned_path="$(jq -er '.path' <<<"$pinned")"
+scratch_cli run --workspace "$workspace" --id "$pinned_id" -- sh -c 'printf "evidence" > "$AI_SERVER_AGENT_SCRATCH/artifact"'
+scratch_cli pin --workspace "$workspace" --id "$pinned_id" >/dev/null
+scratch_cli release --workspace "$workspace" --id "$pinned_id" >/dev/null
+scratch_cli list --workspace "$workspace" --project ci --work maintenance |
+  jq -e --arg id "$scratch_id" 'length==1 and .[0].id==$id and .[0].state=="released"' >/dev/null
 # Keep pressure-based shared/OS cleanup inert on this acceptance runner.
 policy=(--max-used-percent=100 --min-free-mib=0 --go-cache-mib=0 --journal-mib=0)
 report="$(sudo ai-server-agent-manage cleanup --dry-run "${policy[@]}")"
 jq -e '.operation=="maintenance" and .apply==false and .managed_go_cache.eligible_entries>=1' <<<"$report" >/dev/null
 sudo test -e "$entry/data/artifact"
+jq -e --arg id "$scratch_id" --arg pin "$pinned_id" 'any(.items[]; .resource_id==$id and .status=="eligible" and .size_measured==true) and any(.items[]; .resource_id==$pin and .reason=="pinned")' <<<"$report" >/dev/null
+sudo test -e "$scratch_path/artifact"
+sudo test -e "$pinned_path/artifact"
 sudo ai-server-agent-manage cleanup enable "${policy[@]}"
 sudo systemctl is-enabled --quiet ai-server-agent-maintenance.timer
 sudo systemctl is-active --quiet ai-server-agent-maintenance.timer
@@ -196,6 +215,12 @@ sudo grep -Fq 'ExecStart=/usr/local/sbin/ai-server-agent-manage cleanup --schedu
 # Run the same oneshot used by the daily timer, not a source-only mock.
 sudo systemctl start ai-server-agent-maintenance.service
 sudo test ! -e "$entry"
+sudo test ! -e "$scratch_path"
+sudo test -e "$pinned_path/artifact"
+scratch_cli unpin --workspace "$workspace" --id "$pinned_id" >/dev/null
+sudo ai-server-agent-manage cleanup "${policy[@]}" >/dev/null
+sudo test ! -e "$pinned_path"
+printf 'INSTALLED_MANAGED_SCRATCH_PASS\n'
 sudo journalctl -u ai-server-agent-maintenance.service --no-pager -o cat |
   grep -F '"operation":"maintenance"' >/dev/null
 sudo ai-server-agent-manage cleanup disable

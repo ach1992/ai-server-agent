@@ -27,13 +27,15 @@ type maintenanceOptions struct {
 }
 
 type cleanupItem struct {
-	Kind    string `json:"kind"`
-	Path    string `json:"path"`
-	Bytes   int64  `json:"allocated_bytes"`
-	Planned int64  `json:"planned_bytes"`
-	Removed int64  `json:"removed_bytes"`
-	Status  string `json:"status"`
-	Reason  string `json:"reason,omitempty"`
+	Kind         string `json:"kind"`
+	Path         string `json:"path"`
+	Bytes        int64  `json:"allocated_bytes"`
+	Planned      int64  `json:"planned_bytes"`
+	Removed      int64  `json:"removed_bytes"`
+	Status       string `json:"status"`
+	Reason       string `json:"reason,omitempty"`
+	ResourceID   string `json:"resource_id,omitempty"`
+	SizeMeasured *bool  `json:"size_measured,omitempty"`
 }
 
 type maintenanceReport struct {
@@ -384,17 +386,28 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 	// Reuse the existing leased, marked disposable Go task-cache mechanism.
 	// An abandoned task cache has no reuse value; the existing one-hour grace
 	// and active lease remain mandatory even when storage is not pressured.
-	managed, err := pruneWithMounts(now, o.apply, true, time.Hour, o.maxUsed, uint64(o.minFree)*1024*1024, mounts)
-	if err != nil {
-		managed.Error = err.Error()
-		resultErr = errors.Join(resultErr, err)
+	scratchArea := filepath.Join(o.workspace, scratchRootName)
+	// A custom cache location inside the reserved scratch area must not bypass
+	// its explicit release/preservation contract during automated maintenance.
+	if path, e := managedPath(); e == nil && beneath(scratchArea, path) {
+		addItem(cleanupItem{Kind: "go-task-cache", Path: path, Status: "skipped", Reason: "managed scratch lifecycle owns this path"}, nil)
+	} else {
+		managed, err := pruneWithMounts(now, o.apply, true, time.Hour, o.maxUsed, uint64(o.minFree)*1024*1024, mounts)
+		if err != nil {
+			managed.Error = err.Error()
+			resultErr = errors.Join(resultErr, err)
+		}
+		r.Managed = &managed
 	}
-	r.Managed = &managed
+
+	maintainScratch(now, mounts, o, addItem)
 
 	if _, err := exec.LookPath("go"); err == nil {
 		_, shared, err := paths()
 		if err != nil {
 			r.Items = append(r.Items, cleanupItem{Kind: "go-build", Status: "skipped", Reason: err.Error()})
+		} else if beneath(scratchArea, shared) {
+			addItem(cleanupItem{Kind: "go-build", Path: shared, Status: "skipped", Reason: "managed scratch lifecycle owns this path"}, nil)
 		} else {
 			item, e := cleanSharedGo(now, shared, home, mounts, o, busy)
 			addItem(item, e)
@@ -418,6 +431,11 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 		}
 		if path == o.workspace {
 			return nil
+		}
+		// This namespace has one owner; do not discover independent cache
+		// candidates within active, pinned, or otherwise retained scratch.
+		if path == scratchArea {
+			return fs.SkipDir
 		}
 		// Check mounts before recognizing a Cargo target.
 		if mountAt(path, mounts) {
@@ -455,6 +473,9 @@ func maintain(now time.Time, home string, o maintenanceOptions, busy busyCheck) 
 			{".cache/goimports", []string{"goimports"}},
 		} {
 			path := filepath.Join(base, c.rel)
+			if beneath(scratchArea, path) {
+				continue
+			}
 			if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
 				continue
 			}

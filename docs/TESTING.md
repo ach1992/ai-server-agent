@@ -117,6 +117,16 @@ regeneration and bind-mount proofs on a suitable development fixture:
 ASA_NATIVE_MAINTENANCE_TEST=1 ASA_NATIVE_MAINTENANCE_MOUNT_TEST=1 go test ./internal/cachemaintenance -run '^TestMaintenanceNative' -count=1 -v
 ```
 
+Managed disposable scratch tests in the same package exercise explicit
+release, retention/pressure, pin/resume, read-only preview, stable identity,
+unregistered/malformed data, native child lease after wrapper death,
+concurrent independent allocation/cleanup, Git and symlink preservation,
+real unprivileged removal failure/retry and interrupted retirement. The
+installed maintenance acceptance uses the actual candidate worker CLI,
+manager preview and timer oneshot to reclaim a released fixture and preserve
+a pinned fixture until explicitly unpinned. These tests do not change occupied
+Agent hosts or prove arbitrary detached native-process quiescence.
+
 The mount proof requires native util-linux user/mount namespaces and creates
 its own private namespace and temporary bind mount; no installed cache or
 host mount topology is changed. The requested opt-in test fails if the
