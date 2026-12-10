@@ -57,7 +57,7 @@ func (s *Server) registerManagedTools() {
 		return s.responseResult(resp)
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "service_access",
-		Description: "Manage protected service credentials for host/Incus/HTTP/SSH/SQL/Browser. register then generate stores a private password/token; local add/enroll imports existing secrets. list/inspect expose metadata only; update/renew/revoke/delete/cleanup manage lifecycle. Use an authorized target-specific consumer and verify real login/role. Manual secret retrieval requires an authorized root-capable local terminal with service-access reveal; never expose values via MCP or run_root_command.",
+		Description: "Manage protected service credentials for host/Incus/HTTP/SSH/SQL/Browser. register then generate stores a private password/token, not a provisioned account or installed target credential; local add/enroll imports existing secrets. list/inspect expose metadata only; update/renew/revoke/delete/cleanup manage lifecycle. Use an authorized target-specific consumer and verify real login/role. Manual secret retrieval requires an authorized root-capable local terminal with service-access reveal; never expose values via MCP or run_root_command.",
 		Annotations: annotations(false, true, false, true)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in ServiceAccessInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		reg := serviceaccess.Registration{Project: in.Project, Guest: in.Guest, GuestUUID: in.GuestUUID, Service: in.Service, Purpose: in.Purpose, Endpoint: in.Endpoint, Username: in.Username}
 		op := serviceaccess.Input{Operation: in.Operation, Ref: in.Ref, Registration: reg, Kind: in.Kind, Username: in.Username, TTLDays: in.TTLDays, NeverExpires: in.NeverExpires}

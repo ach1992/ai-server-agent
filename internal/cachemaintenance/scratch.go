@@ -1022,7 +1022,7 @@ func maintainScratch(now time.Time, mounts []string, o maintenanceOptions, add f
 const ScratchHelpCommand = "ai-server-agent scratch --help"
 
 // ScratchUsageHint is shared by the worker tools and environment guidance.
-const ScratchUsageHint = "For disposable build/test output across calls, see " + ScratchHelpCommand + " (worker; optional)."
+const ScratchUsageHint = "For disposable build/test output across calls, see " + ScratchHelpCommand + " (worker; optional). scratch run --tmpdir sets TMPDIR/GOTMPDIR; ordinary execution does not automatically set them."
 
 const scratchUsage = "usage: ai-server-agent scratch [create|list|status|run|release|resume|pin|unpin] --workspace PATH ..."
 

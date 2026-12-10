@@ -71,6 +71,20 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 					t.Errorf("job_status missing %q", cue)
 				}
 			}
+		case "browser_session_capture", "browser_session_image", "workspace_search", "workspace_apply_edits", "debug_configure", "service_access":
+			cues := map[string][]string{
+				"browser_session_capture": {"content blocks", "browser_session_image", "structured metadata"},
+				"browser_session_image":   {"direct screenshot content is unavailable", "next_offset/EOF"},
+				"workspace_search":        {"UTF-8 bytes", "native ast-grep positions", "UTF-16"},
+				"workspace_apply_edits":   {"sequentially", "non-overlapping exact matches"},
+				"debug_configure":         {"debug_status", "not proof"},
+				"service_access":          {"not a provisioned account"},
+			}
+			for _, cue := range cues[tool.Name] {
+				if !strings.Contains(tool.Description, cue) {
+					t.Errorf("%s missing decision cue %q", tool.Name, cue)
+				}
+			}
 		case "browser_session_credential_login":
 			for _, cue := range []string{"Private secret injection", "page evidence may be sensitive", "browser_session_status"} {
 				if !strings.Contains(tool.Description, cue) {
@@ -105,6 +119,11 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		totalDescription += len(tool.Description)
 		totalMetadata += len(full)
 		totalSchema += schema
+	}
+	for _, cue := range []string{"error_code/error_class", "output_encoding=json", "isolated profiles for disposable/concurrent tests"} {
+		if !strings.Contains(session.InitializeResult().Instructions, cue) {
+			t.Errorf("initialize instructions missing decision cue %q", cue)
+		}
 	}
 	// Representative high-value development capabilities must be findable
 	// through real authenticated tools/list as well as initialize instructions.

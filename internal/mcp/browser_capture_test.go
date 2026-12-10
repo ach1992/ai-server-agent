@@ -201,7 +201,7 @@ func TestBrowserSessionCaptureMCP(t *testing.T) {
 				t.Fatalf("structured screenshot leaked base64 or lost MIME metadata: %s", js)
 			}
 			text := got.Content[0].(*mcpsdk.TextContent).Text
-			if len(text) > 700 || !strings.Contains(text, "base64") {
+			if len(text) > 700 || !strings.Contains(text, "base64") || !strings.Contains(text, "browser_session_image") || !strings.Contains(text, "client exposes text content") {
 				t.Fatalf("fallback guidance missing: %q", text)
 			}
 			if test.region && (!strings.Contains(string(js), `"capture_region_verified":true`) ||
