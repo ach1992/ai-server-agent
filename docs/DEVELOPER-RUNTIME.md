@@ -112,6 +112,8 @@ Go task-cache lifecycle (Issue #219) follows the same ownership boundary: `ai-se
 
 Optional host maintenance is an operator-selected CLI/timer workflow using worker authority for cache/build data and the installed manager for native OS actions. It reuses the private Go lease lifecycle, preserves ordinary build commands, and is not a generic scheduler or storage quota. See [Operations](OPERATIONS.md#optional-development-host-maintenance).
 
+Managed disposable scratch (Issue #303) extends this existing maintenance owner with explicitly allocated worker directories for test/build output across commands and chats. A stable resource ID and small durable record carry release, preservation and retention intent; native directory leases coordinate foreground consumers. Ordinary commands and existing Go/Browser/Job/Worktree lifecycles remain independent. The reserved store is excluded from other automatic cache discovery. See [Operations](OPERATIONS.md#managed-disposable-work-resources) for recovery and the explicit boundary around uncoordinated native consumers.
+
 Exact filesystem paths are implementation details. The invariant is separation of ownership and lifecycle.
 
 ## 5. Repository/worktree identity versus Git CLI

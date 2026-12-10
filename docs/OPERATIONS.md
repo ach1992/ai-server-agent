@@ -562,6 +562,91 @@ ai-server-agent cache prune --apply
 
 The standalone `cache prune` remains manual and dry-run by default. The optional maintenance command below reuses this ownership/lease contract. Review the preview before manual `--apply`.
 
+## Managed disposable work resources
+
+On builds containing this capability, use the existing worker command or Job
+transport to allocate temporary test/build output explicitly. Ordinary commands
+and worktrees do not need registration. Use the configured absolute workspace,
+not a project worktree, for the scratch store.
+
+```bash
+workspace=/srv/ai-workspace # substitute the configured workspace
+resource="$(ai-server-agent scratch create --workspace "$workspace" --project example/project --work issue-123)"
+id="$(printf '%s' "$resource" | jq -r .id)"
+ai-server-agent scratch run --workspace "$workspace" --id "$id" -- sh -c 'go test -c -o "$AI_SERVER_AGENT_SCRATCH/project.test" .'
+ai-server-agent scratch list --workspace "$workspace" --project example/project --work issue-123
+ai-server-agent scratch status --workspace "$workspace" --id "$id"
+# First copy required evidence to its durable owner, or pin the whole resource.
+ai-server-agent scratch release --workspace "$workspace" --id "$id"
+ai-server-agent cache maintenance --workspace "$workspace"
+```
+
+Creation returns a stable random ID, a worker-owned payload path and versioned
+metadata. The store is separate from project worktrees; no existing directory is
+adopted. List/status return JSON and do not create a store. Labels are optional,
+non-secret descriptions, not authorization or unique keys. If a create response
+is lost, list by project/work and reconcile the ID instead of blindly creating
+again. First-use store initialization and resource creation publish complete
+directories atomically; concurrent inspection and maintenance do not claim
+unpublished allocations. If no matching ID appears after an interrupted
+create, inspect the unfiltered list and maintenance report for unpublished
+paths (`.allocating-...` under the store or
+`.ai-server-agent-scratch.init-...` in the workspace). These paths are not
+automatically adopted or removed; a genuinely interrupted initialization
+can need manual reconciliation. The store is local to the host; durable
+project state remains in Git/GitHub or the appropriate evidence owner.
+
+The state is open until explicit release, even if a job exits, the client
+disconnects or time passes. Foreground commands invoked through `scratch run`
+hold a shared native lease, inherited by the direct child, and receive the
+payload path in `AI_SERVER_AGENT_SCRATCH`. CWD, stdout/stderr and normal exit
+status remain those of ordinary command execution. `--tmpdir` additionally
+sets command-local TMPDIR/GOTMPDIR; use native short temp paths when a tool
+requires short Unix-domain socket paths. Do not release while any direct or
+detached consumer still needs the resource. Uncoordinated native processes
+are not globally tracked; observed worker cwd/exe and the cooperating lease
+are conservative safeguards, not a proof of global quiescence.
+
+Release starts the per-resource retention interval (default 24h; configurable
+with `--retain` at create or release, including `0s` for the next eligible
+pass). `--pressure-only` additionally requires the existing maintenance
+pressure trigger before committing retirement; it may be changed explicitly
+at release. A previously committed retirement may finish after pressure
+clears, even if interrupted before detaching the payload. Pin still prevents
+cleanup, and resume can cancel an undetached intent. Repeated release does
+not reset the original completion time. `pin`/`unpin` preserve or
+restore cleanup eligibility without changing that time; `resume` reopens
+released work before payload detachment. State-changing operations require an
+idle resource lease; retry a busy resource after its consumer/transition ends.
+
+Only the existing maintenance preview/apply/timer retires released, unpinned,
+eligible scratch. The report includes resource ID, skip reason and whether
+size was measured; allocated/planned bytes are estimates. Partial deletion
+returns an error and may have removed some data; before/after filesystem
+measurements remain available. Retirement intent is persisted before detaching
+the identified payload. On interruption, inspect the same ID: a detached
+payload is potentially partial, not an intact reopened workspace. Pin it and
+copy required remaining files out before retrying; an undetached intent may
+be cancelled with resume. Missing or changed ownership/identity, corrupt
+metadata, unregistered directories, observed activity, nested mounts, Git
+checkout/bare-repository layouts and unexpected entries outside the payload
+are preserved with diagnostics. If an interrupted initialization/final metadata
+removal leaves an unrecognized directory, inspect it manually; there is no
+automatic adoption or forced deletion. Do not change mount topology or
+replace managed directories while a pass is active. The lease/ownership model
+coordinates workers sharing an account, not hostile same-UID processes.
+
+A scratch payload is explicitly disposable as a whole, not a content classifier.
+Do not put necessary source, credentials, backups, databases or required
+test/release evidence there unless it is genuinely disposable. Pin or copy
+needed artifacts before release. No quotas, new privileges, installation
+dependencies, scheduler, or new MCP tool are required. Older builds without
+this capability do not understand the store; verify the installed version.
+Before rolling back to such a build, disable automatic maintenance and preserve
+required scratch data outside the store before running or re-enabling older
+maintenance. Older native cache discovery does not honor scratch leases or pins
+when it encounters otherwise eligible native cache layouts in the store.
+
 ## Optional development-host maintenance
 
 The installed manager can run a small, opt-in maintenance pass without a new
@@ -590,6 +675,7 @@ status are emitted separately. A failed/partial operation returns nonzero.
 
 | Area | Default policy |
 | --- | --- |
+| Released managed scratch | Explicit release, per-resource retention and optional pressure trigger; preserve active, pinned and unverified resources. Do not independently scan the reserved scratch tree for native cache candidates. |
 | Abandoned private Go task caches | Reuse the existing marked-entry/lease-aware prune with its one-hour grace; disposable abandoned caches need not wait for pressure. |
 | Shared Go build cache | Discover the actual `GOCACHE`, recognize the native cache marker and regular hashed entries, retain recent and unfamiliar entries, and prune oldest eligible files only when recognized cache data exceeds 5120 MiB or its filesystem is pressured. Default minimum age is 48 hours plus the native one-hour mtime grace. Stop after the needed estimated space; never reset the entire shared cache or alter Go trim/fuzz metadata. |
 | Rust debug intermediates | Recognize conventional Cargo targets in the worker workspace, require Git-ignored untracked output, acquire the existing Cargo build-directory lock without waiting, and remove only stale `deps`, `incremental`, `build` and `.fingerprint` subtrees after 7 idle days. Preserve the lock inode, final debug binaries, other profiles, release assets, and custom validation data. Unknown/nonstandard target layouts are left alone. |
