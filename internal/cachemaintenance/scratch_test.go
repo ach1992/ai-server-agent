@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -214,11 +215,20 @@ func TestScratchUnsafeIdentityAndMount(t *testing.T) {
 	t.Run("git-checkout", func(t *testing.T) {
 		v := newScratch(t, s, now, 0, false)
 		fixtureWrite(t, filepath.Join(v.Path, ".git", "HEAD"), []byte("ref: refs/heads/main\n"))
+		locked := filepath.Join(v.Path, "before-git")
+		fixtureWrite(t, filepath.Join(locked, "artifact"), []byte("keep"))
+		if err := os.Chmod(locked, 0555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0755) })
 		scratchChange(t, s, v.ID, "release", now)
 		if got := scratchClean(t, s, v.ID, now, o); !strings.Contains(got.Reason, "Git checkout") {
 			t.Fatalf("Git: %+v", got)
 		}
 		present(t, filepath.Join(v.Path, ".git", "HEAD"))
+		if info, err := os.Stat(locked); err != nil || info.Mode().Perm() != 0555 {
+			t.Fatalf("excluded payload directory mode changed: %v %v", info, err)
+		}
 	})
 }
 
@@ -273,41 +283,94 @@ func TestScratchBareRepositoryPreserved(t *testing.T) {
 	present(t, filepath.Join(repo, "HEAD"))
 }
 
-func TestScratchRetirementFailureAndRetry(t *testing.T) {
+func TestScratchReadOnlyDirectoryRetirement(t *testing.T) {
+	now := time.Now()
+	s, o := scratchFixture(t)
+	v := newScratch(t, s, now, 0, false)
+	locked := filepath.Join(v.Path, "mod-cache", "module@v1")
+	nested := filepath.Join(locked, "nested")
+	fixtureWrite(t, filepath.Join(nested, "artifact"), []byte("disposable"))
+	outside := filepath.Join(o.workspace, "ordinary")
+	fixtureWrite(t, filepath.Join(outside, "keep"), []byte("preserve"))
+	if err := os.Symlink(outside, filepath.Join(nested, "outside-link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{nested, locked, outside, v.Path} {
+		if err := os.Chmod(dir, 0555); err != nil {
+			t.Fatal(err)
+		}
+		dir := dir
+		t.Cleanup(func() { _ = os.Chmod(dir, 0755) })
+	}
+	checkMode := func(path string, want fs.FileMode) {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != want {
+			t.Fatalf("mode %s: %v %v", path, info, err)
+		}
+	}
+	o.apply = true
+	if got := scratchClean(t, s, v.ID, now, o); got.Status != "retained" {
+		t.Fatalf("open: %+v", got)
+	}
+	checkMode(locked, 0555)
+	scratchChange(t, s, v.ID, "release", now)
+	scratchChange(t, s, v.ID, "pin", now)
+	if got := scratchClean(t, s, v.ID, now, o); got.Reason != "pinned" {
+		t.Fatalf("pinned: %+v", got)
+	}
+	checkMode(nested, 0555)
+	scratchChange(t, s, v.ID, "unpin", now)
+	o.apply = false
+	if got := scratchClean(t, s, v.ID, now, o); got.Status != "eligible" {
+		t.Fatalf("preview: %+v", got)
+	}
+	checkMode(locked, 0555)
+	checkMode(nested, 0555)
+	checkMode(v.Path, 0555)
+	o.apply = true
+	if got := scratchClean(t, s, v.ID, now, o); got.Status != "cleaned" {
+		t.Fatalf("apply: %+v", got)
+	}
+	absent(t, filepath.Dir(v.Path))
+	checkMode(outside, 0555)
+	present(t, filepath.Join(outside, "keep"))
+}
+
+// Unreadable directories are not proven disposable by inventory. Preserve
+// their contents and metadata rather than silently changing their modes.
+func TestScratchUninspectableDirectoryPreserved(t *testing.T) {
 	if os.Geteuid() == 0 {
-		t.Skip("permission failure fixture requires unprivileged worker")
+		t.Skip("permission fixture requires unprivileged worker")
 	}
 	now := time.Now()
 	s, o := scratchFixture(t)
 	v := newScratch(t, s, now, 0, false)
-	locked := filepath.Join(v.Path, "read-only")
-	fixtureWrite(t, filepath.Join(locked, "artifact"), []byte("keep until removal succeeds"))
-	if err := os.Chmod(locked, 0500); err != nil {
+	locked := filepath.Join(v.Path, "unreadable")
+	fixtureWrite(t, filepath.Join(locked, "keep"), []byte("fixture"))
+	if err := os.Chmod(locked, 0000); err != nil {
 		t.Fatal(err)
 	}
-	retiredLocked := filepath.Join(filepath.Dir(v.Path), scratchRetiring, "read-only")
-	t.Cleanup(func() {
-		_ = os.Chmod(locked, 0700)
-		_ = os.Chmod(retiredLocked, 0700)
-	})
+	t.Cleanup(func() { _ = os.Chmod(locked, 0700) })
 	scratchChange(t, s, v.ID, "release", now)
 	o.apply = true
-	item, err := cleanScratch(now, s, v.ID, nil, o)
-	if err == nil || item.Status == "cleaned" {
-		t.Fatalf("expected real removal failure: %+v %v", item, err)
+	if got := scratchClean(t, s, v.ID, now, o); got.Status == "cleaned" {
+		t.Fatalf("uninspectable payload: %+v", got)
 	}
-	recovered := s.inspect(v.ID)
-	if recovered.State != "retiring" || recovered.Path != filepath.Join(filepath.Dir(v.Path), scratchRetiring) {
-		t.Fatalf("failure recovery: %+v", recovered)
+	if v := s.inspect(v.ID); v.State != "released" {
+		t.Fatalf("unexpected retirement: %+v", v)
 	}
-	present(t, filepath.Join(retiredLocked, "artifact"))
-	if err := os.Chmod(retiredLocked, 0700); err != nil {
+	info, err := os.Stat(locked)
+	if err != nil || info.Mode().Perm() != 0 {
+		t.Fatalf("unexpected mode: %v %v", info, err)
+	}
+	if err := os.Chmod(locked, 0700); err != nil {
 		t.Fatal(err)
 	}
+	present(t, filepath.Join(locked, "keep"))
 	if got := scratchClean(t, s, v.ID, now, o); got.Status != "cleaned" {
 		t.Fatalf("retry: %+v", got)
 	}
-	absent(t, filepath.Dir(v.Path))
 }
 
 func TestScratchCancelUndetachedRetirement(t *testing.T) {
@@ -708,6 +771,17 @@ func TestScratchInterruptedRetirement(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		v := newScratch(t, s, now, 0, false)
 		fixtureWrite(t, filepath.Join(v.Path, "remaining"), []byte("artifact"))
+		if !missing {
+			locked := filepath.Join(v.Path, "read-only")
+			fixtureWrite(t, filepath.Join(locked, "remaining"), []byte("artifact"))
+			if err := os.Chmod(locked, 0555); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				_ = os.Chmod(locked, 0755)
+				_ = os.Chmod(filepath.Join(filepath.Dir(v.Path), scratchRetiring, "read-only"), 0755)
+			})
+		}
 		scratchChange(t, s, v.ID, "release", now)
 		err := s.withEntry(v.ID, syscall.LOCK_EX, func(entry *os.Root, _ *os.File, r scratchRecord, name string) error {
 			r.Retiring = true

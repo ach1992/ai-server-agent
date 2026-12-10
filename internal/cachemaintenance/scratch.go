@@ -679,11 +679,14 @@ func scratchLayout(entry *os.Root) error {
 	return nil
 }
 
-func scratchBytes(entry *os.Root, name string) (int64, error) {
+// scanScratch is read-only unless prepare is requested for an already
+// detached, completely validated disposable payload.
+func scanScratch(entry *os.Root, name string, prepare bool) (int64, bool, error) {
 	if name == "" {
-		return 0, nil
+		return 0, false, nil
 	}
 	var total int64
+	var needsWrite bool
 	err := fs.WalkDir(entry.FS(), name, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -714,10 +717,44 @@ func scratchBytes(entry *os.Root, name string) (int64, error) {
 			return errors.New("scratch contains data owned by another user")
 		}
 		// WalkDir does not follow symlinks. RemoveAll retires the link itself.
+		if info.IsDir() && info.Mode().Perm()&0200 == 0 {
+			needsWrite = true
+			if prepare {
+				if err := scratchOwnerWrite(entry, path, info); err != nil {
+					return err
+				}
+			}
+		}
 		total += allocated(info)
 		return nil
 	})
-	return total, err
+	return total, needsWrite, err
+}
+
+// Go module caches and other build tools can create readable/searchable
+// directories without owner-write permission. In a verified detached payload,
+// add only the missing owner-write bit, on the opened directory itself.
+// Never chmod files, symlinks or an unverified replacement.
+func scratchOwnerWrite(root *os.Root, path string, expected fs.FileInfo) error {
+	if !expected.IsDir() || !owned(expected) {
+		return errors.New("scratch directory ownership or type changed")
+	}
+	f, err := root.OpenFile(path, os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !actual.IsDir() || !owned(actual) || !os.SameFile(expected, actual) {
+		return errors.New("scratch directory identity changed before removal preparation")
+	}
+	if actual.Mode().Perm()&0200 != 0 {
+		return nil
+	}
+	return f.Chmod(actual.Mode() | 0200)
 }
 
 // Retire only an explicitly released entry. The metadata commit precedes
@@ -789,7 +826,7 @@ func cleanScratch(now time.Time, s *scratchStore, id string, mounts []string, o 
 		item.Reason = "observed active worker use"
 		return
 	}
-	size, err := scratchBytes(entry, name)
+	size, _, err := scanScratch(entry, name, false)
 	if err != nil {
 		item.Reason = err.Error()
 		return
@@ -871,9 +908,36 @@ func cleanScratch(now time.Time, s *scratchStore, id string, mounts []string, o 
 		if nestedMount(o.workspace, s.path, mounts) != "" || containsMount(item.Path, mounts) {
 			return item, errors.New("scratch mount appeared during retirement")
 		}
-		size, err = scratchBytes(entry, name)
+		// Pin the payload's directory identity and confine any removal
+		// preparation to that root, not the resource wrapper or its peers.
+		payload, err := entry.OpenRoot(name)
 		if err != nil {
 			return item, err
+		}
+		defer payload.Close()
+		info, err := payload.Stat(".")
+		if err != nil {
+			return item, err
+		}
+		if name != scratchRetiring || !r.Retiring || !owned(info) || scratchID(info) != r.Data {
+			return item, errors.New("detached scratch payload identity changed")
+		}
+		var needsWrite bool
+		size, needsWrite, err = scanScratch(payload, ".", false)
+		if err != nil {
+			return item, err
+		}
+		// Writable trees take the existing path. Only a proven read-only
+		// directory warrants an extra, scoped preparation pass.
+		if needsWrite {
+			if _, _, err := scanScratch(payload, ".", true); err != nil {
+				return item, fmt.Errorf("prepare detached scratch removal: %w", err)
+			}
+		}
+		if _, current, err := s.record(id, entry); err != nil {
+			return item, err
+		} else if current != name {
+			return item, errors.New("detached scratch payload changed before removal")
 		}
 		if err := entry.RemoveAll(name); err != nil {
 			return item, err

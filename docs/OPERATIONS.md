@@ -634,7 +634,12 @@ rejected instead of expanding scope. The report includes resource ID, skip
 reason and whether size was measured; allocated/planned bytes are estimates. Partial deletion
 returns an error and may have removed some data; before/after filesystem
 measurements remain available. Retirement intent is persisted before detaching
-the identified payload. On interruption, inspect the same ID: a detached
+the identified payload. Readable/searchable worker-owned read-only directories
+(for example, a temporary Go module cache) are made owner-writable only inside
+the fully validated detached disposable payload and only during apply. Files,
+symlinks, group/other permission bits, and paths outside that payload are not
+changed by this preparation. Uninspectable trees and actual removal failures
+remain diagnostic, recoverable failures. On interruption, inspect the same ID: a detached
 payload is potentially partial, not an intact reopened workspace. Pin it and
 copy required remaining files out before retrying; an undetached intent may
 be cancelled with resume. Missing or changed ownership/identity, corrupt
