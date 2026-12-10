@@ -410,7 +410,7 @@ func (s *Server) browserSessionAction(ctx context.Context, req Request) Response
 	case "browser_session_credential_login":
 		return s.browserSessionCredentialLogin(ctx, req)
 	case "browser_session_open":
-		return s.browserSessionOpen(ctx, req)
+		return s.publishSessionRecovery(req, "browser", s.browserSessionOpen(ctx, req))
 	case "browser_session_flow":
 		return s.browserSessionFlow(ctx, req)
 	case "browser_session_script":

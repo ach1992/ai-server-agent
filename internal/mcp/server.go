@@ -112,8 +112,8 @@ type StartJobInput struct {
 type RuntimeListInput struct {
 	After     string `json:"after,omitempty" jsonschema:"Opaque runtime_next_after from a consumed page; reuse the same filters"`
 	Limit     int    `json:"limit,omitempty" jsonschema:"Maximum requested records per page; response budget may yield fewer"`
-	Workspace string `json:"workspace,omitempty" jsonschema:"Optional exact canonical existing worker directory filter"`
-	Kind      string `json:"kind,omitempty" jsonschema:"Optional task, service or terminal filter"`
+	Workspace string `json:"workspace,omitempty" jsonschema:"Optional canonical workspace filter; browser/dap use the exact original absolute path (may no longer exist)"`
+	Kind      string `json:"kind,omitempty" jsonschema:"Optional task, service, terminal, browser or dap filter; omit for job/Terminal inventory"`
 }
 type JobInput struct {
 	JobID string `json:"job_id" jsonschema:"Persistent job id"`
@@ -231,9 +231,9 @@ Choose by task; hints advisory, no blanket preflight.
 - Git and toolchains: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains.
 - Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP). code_project_inspect performs project execution.
 - Build/test: run_command or start_job with job_status/job_output. %s
-- Use run_program for literal argv, local_mcp for downstream MCP sessions. runtime_list observes existing jobs and terminals.
+- Use run_program for literal argv, local_mcp for downstream MCP sessions. runtime_list observes jobs/Terminals; kind=browser or dap recovers existing same-Executor session handles.
 - Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY).
-- Browser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright). Use browser_status for readiness when needed. Use isolated profiles for disposable/concurrent tests; shared for persistent authentication/state.
+- Browser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright). Use browser_status for readiness when needed. Use isolated profiles for disposable/concurrent tests (state persists within the session); shared reuses the profile across sessions.
 - Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login.
 - Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
@@ -431,7 +431,7 @@ func (s *Server) registerTools() {
 		return s.responseResult(resp)
 	})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "runtime_list", Description: "Paged own tasks/services and worker Terminals; workspace/kind filter, partial/unknown state. Consume page (job_id: job_output JSON), then runtime_next_after as after. Browser: browser_status.", Annotations: annotations(true, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "runtime_list", Description: "Paged own tasks/services and worker Terminals by default; kind=browser or dap recovers current Executor session handles without renewing leases. Session entries are broker observations, not protocol readiness or historical cleanup proof. Use exact browser_session_status/close or debug_status/stop. Consume page (job_id: job_output JSON for job/Terminal inventory), then runtime_next_after as after; restart on partial/changed observations.", Annotations: annotations(true, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input RuntimeListInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "runtime_list", Workspace: input.Workspace, Kind: input.Kind, RuntimeAfter: input.After, Limit: input.Limit})
 			if err != nil {

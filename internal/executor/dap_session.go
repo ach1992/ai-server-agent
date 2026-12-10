@@ -160,7 +160,7 @@ func (s *Server) debugAction(ctx context.Context, req Request) Response {
 			return "unavailable"
 		}(), Output: string(b), OutputEncoding: "json", BytesReturned: int64(len(b)), BytesSeen: int64(len(b))}
 	case "debug_launch":
-		return s.debugLaunch(ctx, req)
+		return s.publishSessionRecovery(req, "dap", s.debugLaunch(ctx, req))
 	case "debug_status":
 		return s.debugStatus(ctx, req)
 	case "debug_action":

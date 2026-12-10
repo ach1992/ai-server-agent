@@ -75,9 +75,11 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 		return fileError("invalid_principal", "authorization", errors.New("authenticated principal required for runtime discovery"))
 	}
 	switch req.Kind {
+	case "browser", "dap":
+		return s.runtimeSessionList(ctx, req)
 	case "", "task", "service", "terminal":
 	default:
-		return fileError("invalid_kind", "validation", errors.New("kind must be task, service, terminal or omitted"))
+		return fileError("invalid_kind", "validation", errors.New("kind must be task, service, terminal, browser, dap or omitted"))
 	}
 	workspace := ""
 	if req.Workspace != "" {
@@ -89,7 +91,7 @@ func (s *Server) runtimeListContext(parent context.Context, req Request) Respons
 	}
 	prefix := runtimePagePrefix(req, workspace)
 	after, err := runtimePageAfter(prefix, req.RuntimeAfter)
-	if err != nil || req.Limit < 0 {
+	if err != nil || after.Phase == "session" || req.Limit < 0 {
 		return fileError("invalid_runtime_page", "validation", errors.New("invalid runtime page cursor or limit"))
 	}
 	limit := req.Limit

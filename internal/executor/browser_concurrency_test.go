@@ -245,6 +245,15 @@ func TestBrowserTwoRealBrokerIsolatedSessions(t *testing.T) {
 		t.Fatalf("second isolated: %+v", second)
 	}
 	defer s.browserSessionClose(browserOwnerControl(other, second.SessionID, "browser_session_close"))
+	for _, check := range []struct {
+		request  Request
+		expected string
+	}{{owner, first.SessionID}, {other, second.SessionID}} {
+		page := s.runtimeListContext(ctx, Request{PrincipalID: check.request.PrincipalID, PrincipalClass: check.request.PrincipalClass, Workspace: check.request.Workspace, Kind: "browser"})
+		if !page.OK || page.Truncated || len(page.RuntimeEntries) != 1 || page.RuntimeEntries[0].ID != check.expected {
+			t.Fatalf("concurrent owner session recovery: %+v", page)
+		}
+	}
 	snap := s.browserAdmissionResponse()
 	if snap.BrowserAdmission.Active != 2 || snap.BrowserAdmission.Limit != 2 || snap.BrowserAdmission.SharedProfileReserved {
 		t.Fatalf("isolated aggregate drift: %+v", snap)

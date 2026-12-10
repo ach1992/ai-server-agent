@@ -140,8 +140,18 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 		addQuoted("first_failure_id", p.FirstFailureID, 48)
 		addQuoted("first_unknown_id", p.FirstUnknownID, 48)
 		add("; stage receipts omitted from text fallback: use structuredContent or request job_status with the same after and a smaller limit, or exact stage_id; do not advance over undelivered receipts")
-	} else if resp.RuntimeCapacity != nil {
+	} else if resp.IsRuntimeInventoryPage() {
 		add("; runtime page omitted from text fallback: use structuredContent or retry the same filters and after with smaller limit; do not advance over undelivered items")
+		// One very long original workspace can exceed even limit=1 at the
+		// minimum text budget. Preserve its exact opaque handle, never a
+		// clipped path or a cursor that skips omitted entries.
+		if len(resp.RuntimeEntries) == 1 {
+			entry := resp.RuntimeEntries[0]
+			if entry.Kind == "browser" || entry.Kind == "dap" {
+				addIdentity("session_id", entry.ID)
+				add(" session_kind=" + entry.Kind + "; use the original exact workspace; full inventory entry omitted")
+			}
+		}
 	} else if resp.RepositoryScanRoot != "" {
 		add("; repository page omitted from text fallback: use structuredContent or retry the same path, filter and after with smaller limit; do not advance over undelivered items")
 	} else if resp.RequestedCursor != nil {

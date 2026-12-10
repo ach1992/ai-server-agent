@@ -91,6 +91,43 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 					t.Errorf("browser credential guidance missing %q", cue)
 				}
 			}
+		case "terminal_read":
+			for _, cue := range []string{"events_only", "Default returns both", "cursor order"} {
+				if !strings.Contains(tool.Description, cue) {
+					t.Errorf("terminal_read missing guidance %q", cue)
+				}
+			}
+			if !strings.Contains(string(in), `"events_only"`) {
+				t.Error("terminal_read compact mode missing from input schema")
+			}
+		case "code_symbols", "code_diagnostics":
+			// Retain the compatible shared schema, but make the cost of the
+			// two optional positional fields explicit; do not enforce a
+			// cosmetic size threshold or silently reject existing callers.
+			var object map[string]json.RawMessage
+			var properties map[string]json.RawMessage
+			if err := json.Unmarshal(in, &object); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(object["properties"], &properties); err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"line", "character"} {
+				if !strings.Contains(string(properties[field]), "omit for symbols/diagnostics") {
+					t.Errorf("%s.%s lacks document-wide omission guidance", tool.Name, field)
+				}
+				delete(properties, field)
+			}
+			compactProperties, err := json.Marshal(properties)
+			if err != nil {
+				t.Fatal(err)
+			}
+			object["properties"] = compactProperties
+			compact, err := json.Marshal(object)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("%s input_schema_bytes=%d hypothetical_positionless_bytes=%d", tool.Name, len(in), len(compact))
 		case "workspace_transfer":
 			if !strings.Contains(tool.Description, "status=preparing") || !strings.Contains(tool.Description, "status=committed") {
 				t.Errorf("transfer publication states are unclear")
@@ -120,7 +157,7 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		totalMetadata += len(full)
 		totalSchema += schema
 	}
-	for _, cue := range []string{"error_code/error_class", "output_encoding=json", "isolated profiles for disposable/concurrent tests"} {
+	for _, cue := range []string{"error_code/error_class", "output_encoding=json", "isolated profiles for disposable/concurrent tests", "state persists within the session", "shared reuses the profile across sessions", "kind=browser or dap recovers existing"} {
 		if !strings.Contains(session.InitializeResult().Instructions, cue) {
 			t.Errorf("initialize instructions missing decision cue %q", cue)
 		}

@@ -66,6 +66,9 @@ type stdioSession struct {
 	ownerID                 string
 	ownerClass              string
 	workspace               string
+	createdAt               time.Time
+	recoveryPublished       bool   // Browser/DAP launch returned an addressable handle; guarded by mu
+	recoveryLabel           string // non-secret launch mode; guarded by mu
 	pid                     int
 	pidPin                  *os.File // The pidfd is a stable process identity; it does NOT reserve the numeric PGID after reaping.
 	cmd                     *exec.Cmd
@@ -466,7 +469,7 @@ func (s *Server) startProcessSessionWithOptions(req Request, kind, workspace, bi
 		terminalRecordPersisted: terminal != nil && terminal.recovered,
 		id:                      priorID, kind: kind,
 		ownerID: req.PrincipalID, ownerClass: req.PrincipalClass,
-		workspace: cwd, done: make(chan struct{}), exitCode: -1, terminal: terminal,
+		workspace: cwd, createdAt: time.Now().UTC(), done: make(chan struct{}), exitCode: -1, terminal: terminal,
 	}
 	if kind == "local_mcp" {
 		entry.localMCP = &localMCPState{gate: make(chan struct{}, 1)}

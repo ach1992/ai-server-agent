@@ -214,7 +214,7 @@ Internal mechanics may cover only the transports needed by accepted consumers:
 
 No public TCP listener is required merely to normalize internal transports.
 
-Session identity is opaque runtime identity, not authority by itself. Session operations remain bound to authenticated principal/authorization context plus decision-relevant workspace/backend/generation state.
+Session identity is opaque runtime identity, not authority by itself. Session operations remain bound to authenticated principal/authorization context plus decision-relevant workspace/backend/generation state. Browser/DAP handle discovery reuses the current Executor broker through explicit `runtime_list` kind filters ([Tool Reference](TOOL-REFERENCE.md#persistent-jobs)); observation is not protocol continuation, lease renewal, a durable session registry, or historical cleanup proof.
 
 Stateful protocols can emit asynchronous events between MCP calls. Preserve bounded ordered sequence/cursor state where needed rather than exposing unbounded raw protocol streams.
 

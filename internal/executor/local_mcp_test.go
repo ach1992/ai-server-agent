@@ -797,3 +797,25 @@ func TestLocalMCPObservedOutcomeSurvivesCaptureFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalMCPHeaderOnlyOutcomeSurvivesDeadline(t *testing.T) {
+	s, _, _ := testStdioBroker(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, native := range []Response{
+		{OK: true, Status: "completed", SessionID: "stdio-fixture"},
+		{Status: "outcome_uncertain", SessionID: "stdio-fixture", Error: "native deadline", ErrorCode: "downstream_transport_error", ErrorClass: "transport", ReasonCode: "downstream_transport_error"},
+		{Status: "protocol_error", SessionID: "stdio-fixture", Error: "native protocol failure", ErrorCode: "downstream_protocol_error", ErrorClass: "protocol", ReasonCode: "downstream_protocol_error"},
+	} {
+		// Header already consumed by localMCPExchange. No pipe or spool
+		// exists, because the header declares zero bytes of body data.
+		got, framingLost := s.captureLocalMCPReply(ctx, nil, localMCPWorkerReply{PayloadBytes: 0}, native)
+		if framingLost || got.OK != native.OK || got.Status != native.Status ||
+			got.Error != native.Error || got.ErrorCode != native.ErrorCode || got.ErrorClass != native.ErrorClass ||
+			got.ReasonCode != native.ReasonCode || got.SessionID != native.SessionID ||
+			got.Delivery != nil || got.Truncated || got.OutputRecoveryError != "" ||
+			got.BytesSeen != 0 || got.BytesReturned != 0 || got.OmittedBytes != 0 || got.JobID != "" {
+			t.Fatalf("complete header outcome was changed: native=%+v got=%+v framingLost=%t", native, got, framingLost)
+		}
+	}
+}
