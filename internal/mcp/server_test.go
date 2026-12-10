@@ -106,7 +106,7 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 	if got := session.InitializeResult().ServerInfo.Version; got != ImplementationVersion() || (strings.HasSuffix(version, "-dev") && got == version) {
 		t.Fatalf("MCP initialize serverInfo.Version = %q, want truthful build identity, not stale development marker %q", got, version)
 	}
-	if got := session.InitializeResult().Instructions; got != instructions(cfg) || !strings.Contains(got, "scratch-CLI=disposable-output") {
+	if got := session.InitializeResult().Instructions; got != instructions(cfg) || !strings.Contains(got, "ai-server-agent scratch --help") {
 		t.Fatalf("MCP initialize instructions did not expose server tool-routing guidance: got %q", got)
 	}
 
@@ -641,58 +641,66 @@ func TestInstructionsRouteToolsConciselyAndPreserveSafety(t *testing.T) {
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("valid instruction profile rejected: %+v: %v", tc, err)
 		}
-		if got := instructions(cfg); len(strings.Fields(got)) > 180 {
-			t.Fatalf("MCP instructions use %d words for profile=%q label=%q workspace=%q, want at most 180", len(strings.Fields(got)), tc.profile, tc.label, cfg.WorkspaceDir)
+		got := instructions(cfg)
+		if !strings.Contains(got, "Environment purpose: "+tc.profile) || !strings.Contains(got, "Role guidance; it is not an authorization boundary") {
+			t.Errorf("profile guidance missing for %q: %q", tc.profile, got)
 		}
-	}
-	got := instructions(config.Default())
-	for _, want := range []string{
-		"Configured workspace root is persistent",
-		"repository_discover",
-		"repository_inspect",
-		"worktree_create",
-		"worktree_remove",
-		"repository_environment: toolchains",
-		"workspace_search",
-		"workspace_read",
-		"workspace_apply_edits",
-		"workspace_transfer",
-		"code_definition",
-		"code_references",
-		"code_symbols",
-		"code_diagnostics (optional LSP)",
-		"Build/test: run_command or start_job with job_status/job_output",
-		"debug_adapter_status, debug_launch (DAP)",
-		"terminal_open (PTY)",
-		"browser_e2e (one call)",
-		"browser_session_open→browser_session_flow (cross-call)",
-		"argv=run_program;downstream=local_mcp",
-		"browser_run (Playwright)",
-		"Choose by task",
-		"no blanket preflight",
-		"runtime_list passive",
-		"browser_status readiness",
-		"Workspace labels are not project ACLs",
-		"hints advisory",
-		"service_access refs",
-		"service_use HTTP/SSH/SQL",
-		"Host run_root_command, Guest managed_environment",
-		"verify role/login",
-		"Preserve Agent access before host changes",
-		"agent_environment may help",
-		"Never delete dirty, untracked or uncertain state",
-		"privileged read_file/write_file only when necessary",
-		"approval_required",
-		"explicit human authorization",
-		"instructions grant no additional permissions",
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("MCP instructions missing %q", want)
+		if tc.label != "" && !strings.Contains(got, "Server label: "+tc.label) {
+			t.Errorf("configured server label missing for %q", tc.profile)
 		}
-	}
-	for _, implementationDetail := range []string{"Landlock ABI", "ports 80/443", "nginx", "managed state", "Node.js"} {
-		if strings.Contains(got, implementationDetail) {
-			t.Errorf("MCP instructions duplicate implementation detail %q", implementationDetail)
+		if tc.profile == "production" && (!strings.Contains(got, "Before each change") || !strings.Contains(got, "never reuse prior approval") || !strings.Contains(got, "Agent cannot verify consent")) {
+			t.Error("production fresh-consent guidance missing")
+		}
+		for _, want := range []string{
+			"Configured workspace root is persistent",
+			"repository_discover",
+			"repository_inspect",
+			"worktree_create",
+			"worktree_remove",
+			"repository_environment: toolchains",
+			"workspace_search",
+			"workspace_read",
+			"workspace_apply_edits",
+			"workspace_transfer",
+			"code_definition",
+			"code_references",
+			"code_symbols",
+			"code_diagnostics (optional LSP)",
+			"Build/test: run_command or start_job with job_status/job_output",
+			"ai-server-agent scratch --help",
+			"code_project_inspect performs project execution",
+			"debug_adapter_status, debug_launch (DAP)",
+			"terminal_open (PTY)",
+			"browser_e2e (one call)",
+			"browser_session_open followed by browser_session_flow (cross-call)",
+			"run_program for literal argv, local_mcp for downstream MCP sessions",
+			"browser_run (Playwright)",
+			"Choose by task",
+			"no blanket preflight",
+			"runtime_list observes existing jobs and terminals",
+			"browser_status for readiness",
+			"Workspace labels are not project ACLs",
+			"hints advisory",
+			"service_access refs",
+			"service_use HTTP/SSH/SQL",
+			"Host run_root_command, Guest managed_environment",
+			"verify role/login",
+			"Preserve Agent access before host changes",
+			"agent_environment may help",
+			"Never delete dirty, untracked or uncertain state",
+			"privileged read_file/write_file only when necessary",
+			"approval_required",
+			"explicit human authorization",
+			"instructions grant no additional permissions",
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("MCP instructions missing %q", want)
+			}
+		}
+		for _, implementationDetail := range []string{"Landlock ABI", "ports 80/443", "nginx", "managed state", "Node.js"} {
+			if strings.Contains(got, implementationDetail) {
+				t.Errorf("MCP instructions duplicate implementation detail %q", implementationDetail)
+			}
 		}
 	}
 }

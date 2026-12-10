@@ -19,7 +19,7 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 	}
 	ts := httptest.NewServer(s.Handler())
 	defer ts.Close()
-	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "metadata-budget-test", Version: "v0"}, nil)
+	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "metadata-guidance-test", Version: "v0"}, nil)
 	h := ts.Client()
 	h.Transport = bearerRoundTripper{base: h.Transport, token: "mcp-token"}
 	session, err := client.Connect(context.Background(), &mcpsdk.StreamableClientTransport{Endpoint: ts.URL + cfg.MCPPath, HTTPClient: h}, nil)
@@ -49,6 +49,9 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		out, err := json.Marshal(tool.OutputSchema)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if strings.TrimSpace(tool.Description) == "" {
+			t.Errorf("%s has no tool description", tool.Name)
 		}
 		// Decision-critical guidance must reach the authenticated client, not
 		// merely exist in documentation. Check provenance only where needed.
@@ -144,21 +147,13 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].descriptionBytes > rows[j].descriptionBytes })
-	// Model-facing descriptions should identify the action, critical constraints,
-	// and recovery behavior; long implementation tutorials belong in docs.
-	const maxDescriptionBytes = 750
-	const maxAverageDescriptionBytes = 260
+	// Metadata footprint is observational. Optimize for accurate, useful
+	// decisions, not an arbitrary byte/word count; size alone is not a gate.
 	// Inventory changes require an explicit count update and current
 	// tool-reference contract; installed Stable catalogs remain versioned.
 	const expectedCatalogCount = 69
 	if len(rows) != expectedCatalogCount {
 		t.Fatalf("MCP tools/list count = %d; expected %d (update docs/TOOL-REFERENCE.md on intentional change)", len(rows), expectedCatalogCount)
-	}
-	if rows[0].descriptionBytes > maxDescriptionBytes {
-		t.Errorf("longest MCP tool description %q: %d > %d bytes", rows[0].name, rows[0].descriptionBytes, maxDescriptionBytes)
-	}
-	if totalDescription > len(rows)*maxAverageDescriptionBytes {
-		t.Errorf("MCP tool descriptions average %.1f > %d bytes", float64(totalDescription)/float64(len(rows)), maxAverageDescriptionBytes)
 	}
 
 	t.Logf("TOOLS=%d TOOL_DESC_BYTES=%d TOOL_SCHEMA_BYTES=%d INPUT_BYTES=%d OUTPUT_BYTES=%d TOOL_METADATA_JSON_BYTES=%d INITIALIZE_INSTRUCTIONS_BYTES=%d", len(rows), totalDescription, totalSchema, totalInput, totalOutput, totalMetadata, len(session.InitializeResult().Instructions))

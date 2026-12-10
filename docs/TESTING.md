@@ -139,7 +139,11 @@ outcomes versus output EOF, optional readiness, session recovery, and
 worker/host/guest and protected credential boundaries. Verify public native
 help without allocating resources or starting services. Reuse existing
 behavioral acceptance; assess actual client discovery and independent model
-decisions separately.
+decisions separately. Metadata footprint measurements (description, schema
+and initialization sizes) are informational; verify the quality criteria in
+[Product Specification](PROJECT-SPEC.md#5-client-and-connection-independence)
+rather than asserting fixed authored-text length ceilings. Keep actual bounded
+result-delivery and resource tests.
 
 The mount proof requires native util-linux user/mount namespaces and creates
 its own private namespace and temporary bind mount; no installed cache or

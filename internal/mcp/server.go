@@ -227,9 +227,17 @@ func instructions(cfg config.Config) string {
 	return fmt.Sprintf(`Configured workspace root is persistent.
 Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
 
-Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP); code_project_inspect=execution. Build/test: run_command or start_job with job_status/job_output; scratch-CLI=disposable-output. argv=run_program;downstream=local_mcp. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_open→browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
+Choose by task; hints advisory, no blanket preflight.
+- Git and toolchains: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains.
+- Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP). code_project_inspect performs project execution.
+- Build/test: run_command or start_job with job_status/job_output. %s
+- Use run_program for literal argv, local_mcp for downstream MCP sessions. runtime_list observes existing jobs and terminals.
+- Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY).
+- Browser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright). Use browser_status for readiness when needed.
+- Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login.
+- Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
-Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. approval_required: obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role)
+Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. approval_required: obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role, cachemaintenance.ScratchUsageHint)
 }
 
 func annotations(readOnly, destructive, idempotent, openWorld bool) *mcpsdk.ToolAnnotations {
@@ -380,7 +388,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "run_command",
-		Description: "Worker Bash (aiworker, not root); workspace CWD defaults to configured workspace root. May modify files/external systems; task-local TMPDIR/GOTMPDIR. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription() + " Use start_job for longer/high-output work.",
+		Description: "Run Bash as aiworker (not root); CWD defaults to the configured workspace root. May modify files or external systems; task-local TMPDIR/GOTMPDIR. Recover retained output with job_output; reconcile uncertain effects before retrying. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription() + " Use start_job for longer/high-output work.",
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RunInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "run", Command: input.Command, Workspace: input.Workspace, TimeoutMS: s.commandTimeoutMS()})
@@ -395,7 +403,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "run_root_command",
-		Description: "Run root Bash for authorized host administration. Optional credential_ref passes a same-host protected secret on fd 3; Bash must read fd 3, not put it in argv or script stdin. Native diagnostics remain available with targeted secret redaction. " + s.commandTimeoutDescription() + " For longer/high-output Bash without credential_ref use start_job(root=true); protected credential execution is synchronous only. High-risk or destructive commands may return approval_required; obtain explicit user consent and pass approval=true.",
+		Description: "Run root Bash for authorized host administration. Optional credential_ref passes a same-host protected secret on fd 3; Bash must read fd 3, not put it in argv or script stdin. Native diagnostics remain available with targeted secret redaction. Recover retained output with job_output; reconcile uncertain effects before retrying. " + s.commandTimeoutDescription() + " For longer/high-output Bash without credential_ref use start_job(root=true); protected credential execution is synchronous only. High-risk or destructive commands may return approval_required; obtain explicit user consent and pass approval=true.",
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RootRunInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "run", Command: input.Command, Root: true, CredentialRef: input.CredentialRef, Approval: input.Approval, TimeoutMS: s.commandTimeoutMS()})

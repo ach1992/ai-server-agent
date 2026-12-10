@@ -61,6 +61,8 @@ Protected Browser login must use a fresh, identity-bound isolated session, verif
 
 MCP is the current common protocol, and the core remains AI-provider/client neutral. Any separately authorized client integration must reuse existing Agent capabilities and authorization semantics rather than introduce a duplicate execution stack. Compatibility claims require observed client-side evidence. Independently installed local MCP tools are optional consumers of the same Agent worker/session infrastructure: discover and invoke compatible tools dynamically, reuse their native installation and state ownership, and preserve standalone operation without a second required connector or package-manager framework. Downstream compatibility claims also require actual observed evidence.
 
+AI-facing guidance must fit the capability and its actual use: explain selection, prerequisites, invocation, outcome interpretation and recovery where they matter. Keep simple guidance concise and complex guidance as detailed as useful, with deeper reference material on demand. Optimize for successful AI decisions and total task effort, not arbitrary byte, word or token ceilings on authored instructions, descriptions or hints. Measure metadata size for evidence, not as a standalone pass/fail criterion. Preserve real protocol, diagnostic delivery and resource boundaries.
+
 ## 6. Authority and Security Without Artificial Disability
 
 Authorized capability must remain broad: legitimate user-directed engineering work should not be arbitrarily prohibited under a generic claim of security.

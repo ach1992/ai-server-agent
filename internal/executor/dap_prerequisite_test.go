@@ -18,8 +18,7 @@ func TestOptionalDAPReadinessGivesPerAdapterRecoveryWithoutFalseSupport(t *testi
 			detail := optionalDAPPrerequisite(map[string]any{"installed": false}, false, tc.language)
 			if detail["unavailable_reason"] != tc.reason ||
 				!strings.Contains(detail["operator_hint"].(string), "not verified") ||
-				!strings.Contains(detail["operator_hint"].(string), tc.tool) ||
-				len(detail["operator_hint"].(string)) > 155 {
+				!strings.Contains(detail["operator_hint"].(string), tc.tool) {
 				t.Fatalf("missing adapter lacks actionable recovery: %+v", detail)
 			}
 			available := optionalDAPPrerequisite(map[string]any{"installed": true}, true, tc.language)

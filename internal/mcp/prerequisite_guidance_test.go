@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -33,11 +34,11 @@ func TestPrerequisiteGuidancePreservesFailureIdentity(t *testing.T) {
 				out.ErrorClass != in.ErrorClass {
 				t.Fatalf("guidance lost failure identity: %+v", out)
 			}
-			if len(out.OperatorHint) > 280 || strings.Contains(out.OperatorHint, "SENSITIVE") {
-				t.Fatalf("hint too verbose or copied private native data: %q", out.OperatorHint)
+			if strings.Contains(out.OperatorHint, "SENSITIVE") {
+				t.Fatalf("hint copied private native data: %q", out.OperatorHint)
 			}
 			fallback := diagnosticTextFallback(out, 4096)
-			for _, marker := range []string{"operator_hint=", "prerequisite_code=", "req-123", "error_code="} {
+			for _, marker := range []string{"operator_hint=" + strconv.Quote(out.OperatorHint), "prerequisite_code=", "req-123", "error_code="} {
 				if !strings.Contains(fallback, marker) {
 					t.Fatalf("text-only recovery omitted %q: %s", marker, fallback)
 				}
