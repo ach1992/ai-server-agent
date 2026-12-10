@@ -79,7 +79,7 @@ func (s *Server) registerWorkspaceFileTools() {
 		return s.responseResult(resp)
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
-		Name: "workspace_apply_edits", Description: "Versioned aiworker file edits; preflight all, atomic per file, NOT an all-or-nothing transaction. Inspect partial/unknown outcomes and large receipts via job_output. No Git commit or rollback.",
+		Name: "workspace_apply_edits", Description: "Versioned aiworker file edits; replacements run sequentially against evolving content. Missing or multiple non-overlapping exact matches fail preflight. Preflight all, atomic per file, NOT an all-or-nothing transaction. Inspect partial/unknown outcomes and large receipts via job_output. No Git commit or rollback.",
 		Annotations: annotations(false, true, false, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input WorkspaceApplyEditsInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "workspace_apply_edits", Workspace: input.Workspace, WorkspaceEdits: input.Edits})

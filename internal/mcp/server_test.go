@@ -142,7 +142,7 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 	for _, tool := range res.Tools {
 		switch tool.Name {
 		case "run_command", "run_program", "start_job":
-			if !strings.Contains(tool.Description, "ai-server-agent scratch --help") || !strings.Contains(tool.Description, "For disposable build/test output across calls") {
+			if !strings.Contains(tool.Description, "ai-server-agent scratch --help") || !strings.Contains(tool.Description, "For disposable build/test output across calls") || !strings.Contains(tool.Description, "scratch run --tmpdir sets TMPDIR/GOTMPDIR") || !strings.Contains(tool.Description, "ordinary execution does not automatically set them") {
 				t.Fatalf("%s does not advertise the optional managed scratch workflow: %q", tool.Name, tool.Description)
 			}
 		}
@@ -154,9 +154,6 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 			}
 		case "run_command":
 			foundRunCommand = true
-			if !strings.Contains(tool.Description, "TMPDIR") || !strings.Contains(tool.Description, "GOTMPDIR") {
-				t.Fatalf("run_command does not advertise task-local scratch environment control: %q", tool.Description)
-			}
 			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint {
 				t.Fatal("run_command must advertise potentially destructive arbitrary Bash effects")
 			}
@@ -180,9 +177,6 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 			}
 		case "start_job":
 			foundStartJob = true
-			if !strings.Contains(tool.Description, "TMPDIR") || !strings.Contains(tool.Description, "GOTMPDIR") {
-				t.Fatalf("start_job does not advertise task-local scratch environment control: %q", tool.Description)
-			}
 			b, err := json.Marshal(tool.InputSchema)
 			if err != nil {
 				t.Fatal(err)

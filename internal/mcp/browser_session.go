@@ -34,7 +34,7 @@ type BrowserSessionCaptureInput struct {
 	MaxHeight      int    `json:"max_height,omitempty" jsonschema:"Optional viewport crop height 1..720 CSS pixels (default 720); smaller regions help fit detailed pages within 256 KiB"`
 	CropX          int    `json:"crop_x,omitempty" jsonschema:"Optional nonnegative viewport-relative left offset in CSS pixels, default 0; must be inside the current viewport"`
 	CropY          int    `json:"crop_y,omitempty" jsonschema:"Optional nonnegative viewport-relative top offset in CSS pixels, default 0; must be inside the current viewport"`
-	Representation string `json:"representation,omitempty" jsonschema:"image (default): typed MCP image with small text metadata; base64: text-visible JPEG only when raw JPEG <=64 KiB (Base64 text ~86 KiB at the ceiling), otherwise explicit too_large; prefer image unless the client cannot display typed images"`
+	Representation string `json:"representation,omitempty" jsonschema:"image (default): typed MCP image; base64: JPEG <=64 KiB raw (~86 KiB text), otherwise too_large. Both deliver bytes in content blocks, not structured metadata; if unavailable use browser_session_image"`
 }
 
 // A single private in-process JPEG at a time; no new storage service.
@@ -97,7 +97,7 @@ func (s *Server) registerBrowserSessionTools() {
 		}
 		return s.responseResult(resp)
 	})
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "browser_session_capture", Description: "Viewport JPEG <=1024x720 and 256 KiB. Default typed image; prefer a useful small crop/quality. fit_quality retries up to three lower qualities. Opt-in base64 ONLY for clients without image content (<=64 KiB raw JPEG, ~86 KiB text), never silently truncated. Larger images: typed image or browser_session_image pinned windows. SHA256; no screenshot file. Old runners reject unsupported crop/fitting.", Annotations: annotations(true, false, false, true)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in BrowserSessionCaptureInput) (*mcpsdk.CallToolResult, executor.Response, error) {
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "browser_session_capture", Description: "Viewport JPEG <=1024x720 and 256 KiB. Default typed image; prefer a useful small crop/quality. fit_quality retries up to three lower qualities. Opt-in base64 (<=64 KiB raw JPEG, ~86 KiB text) requires client text content access; neither representation duplicates bytes in structured metadata. If content blocks are unavailable or JPEG exceeds the inline cap, use browser_session_image pinned windows. SHA256; no screenshot file. Old runners reject unsupported crop/fitting.", Annotations: annotations(true, false, false, true)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in BrowserSessionCaptureInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		if in.Representation != "" && in.Representation != "image" && in.Representation != "base64" {
 			resp := executor.Response{Error: "representation must be image or base64", ErrorCode: "invalid_browser_capture", ErrorClass: "validation"}
 			return s.responseResult(resp)
@@ -139,13 +139,13 @@ func (s *Server) registerBrowserSessionTools() {
 		meta := resp
 		meta.Output = ""
 		meta.OutputEncoding = "none"
-		summary := fmt.Sprintf("Browser JPEG screenshot captured: %d bytes, %s, quality=%d, digest %s. If no image is visible in this client, retry with representation=base64, quality=15 and max_width=320 (opt-in text-only JPEG cap 64 KiB raw; ~86 KiB Base64 text). No persistent artifact was created.", len(raw), resp.MIMEType, resp.CaptureQuality, resp.FileVersion)
+		summary := fmt.Sprintf("Browser JPEG screenshot captured: %d bytes, %s, quality=%d, digest %s. If image content is unavailable, use representation=base64 only if the client exposes text content (64 KiB raw cap); otherwise use browser_session_image pinned reads. No persistent artifact was created.", len(raw), resp.MIMEType, resp.CaptureQuality, resp.FileVersion)
 		if resp.RegionVerified {
 			summary = fmt.Sprintf("Browser viewport region x=%d,y=%d,width=%d,height=%d; %s", resp.CaptureCropX, resp.CaptureCropY, resp.CaptureWidth, resp.CaptureHeight, summary)
 		}
 		return &mcpsdk.CallToolResult{Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: summary}, &mcpsdk.ImageContent{Data: raw, MIMEType: "image/jpeg"}}}, meta, nil
 	})
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "browser_session_image", Description: "For a JPEG larger than the 256 KiB inline screenshot cap: stage ONE <=1 MiB viewport JPEG inside the authenticated managed Browser process, retrieve pinned <=8192-byte Base64 windows (limit<=2048 for small text-only fallback) with next_offset/EOF and SHA-256, then explicitly discard or close the session. No public link, full-image broker buffer, persistent file or native ChatGPT download is created. Use smaller regions if >1 MiB; bounded windows remain available within the session lease. Requires compatible installed Agent/Executor; image content remains client-dependent.", Annotations: annotations(false, true, false, true)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in BrowserSessionImageInput) (*mcpsdk.CallToolResult, executor.Response, error) {
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "browser_session_image", Description: "When direct screenshot content is unavailable (even for small JPEGs), or JPEG exceeds the 256 KiB inline cap: stage ONE <=1 MiB viewport JPEG inside the authenticated managed Browser process, retrieve pinned <=8192-byte Base64 windows (limit<=2048 for small text-only fallback) with next_offset/EOF and SHA-256, then explicitly discard or close the session. No public link, full-image broker buffer, persistent file or native ChatGPT download is created. Use smaller regions if >1 MiB; bounded windows remain available within the session lease. Requires compatible installed Agent/Executor; image content remains client-dependent.", Annotations: annotations(false, true, false, true)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in BrowserSessionImageInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := s.browser.SessionImage(ctx, browser.SessionOptions{Workspace: in.Workspace, SessionID: in.SessionID, ImageOperation: in.Operation, ImageOffset: in.Offset, ImageLimit: in.Limit, ImageVersion: in.FileVersion, CaptureQuality: in.Quality, CaptureMaxWidth: in.MaxWidth, CaptureMaxHeight: in.MaxHeight, CaptureCropX: in.CropX, CaptureCropY: in.CropY})
 		if err != nil {
 			return executorTransportErrorResult(err)

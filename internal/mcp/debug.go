@@ -85,7 +85,7 @@ func (s *Server) registerDebugTools() {
 		name, method, description string
 		readOnly                  bool
 	}{
-		{"debug_configure", "configure", "Finish breakpoint configuration and run/stop-on-entry via real DAP configurationDone.", false},
+		{"debug_configure", "configure", "Finish breakpoint configuration via DAP configurationDone. Acknowledgement is not proof of the expected stopped/running state; observe debug_status before state-dependent actions.", false},
 		{"debug_threads", "threads", "Inspect threads of a configured Go/Delve, Rust/LLDB-DAP, PHP/Xdebug-DBGp CLI, Python/debugpy, Bash or Node/js-debug session.", true},
 	} {
 		item := x

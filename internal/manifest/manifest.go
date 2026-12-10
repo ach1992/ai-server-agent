@@ -122,7 +122,7 @@ func Build(c config.Config) Manifest {
 			"Do not stop or disable ai-server-agent.service or ai-server-agent-executor.service during ordinary project work.",
 			"Do not remove the agent users, state directory, executor socket, configuration, token files, or the configured MCP listen endpoint.",
 			"If a requested change could cut the active MCP path (firewall, route, interface, tunnel, DNS, TLS, listen address, agent service), explain the risk and obtain explicit user confirmation first.",
-			"Optional components are inventory, not full readiness; use the relevant capability check when needed. Their lifecycle does not require changing the MCP core.",
+			"Optional components are inventory, not full readiness or an exhaustive list; use debug_adapter_status, browser_status or managed_environment(status) when relevant. Their lifecycle does not require changing the MCP core.",
 			"Prefer reversible changes, backups, and staged validation before destructive production-like operations.",
 		},
 	}

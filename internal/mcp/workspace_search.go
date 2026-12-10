@@ -25,7 +25,7 @@ type WorkspaceSearchInput struct {
 func (s *Server) registerWorkspaceSearchTool() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "workspace_search",
-		Description: "Read-only aiworker source search: mode=text (rg) or mode=structural (ast-grep). Returns bounded source matches; never applies rewrites. Use rg/git grep via run_command for advanced text and LSP for symbols/types. No source symlinks or project ast-grep config. Partial reports can include native failure evidence. Large text-only results use job_output when retained.",
+		Description: "Read-only aiworker source search: mode=text (rg) or mode=structural (ast-grep). Returns bounded matches with zero-based lines and absolute byte offsets; never applies rewrites. Text columns are UTF-8 bytes; structural columns are native ast-grep positions. Convert source offsets to LSP UTF-16 positions, not raw columns. Use rg/git grep via run_command for advanced text and LSP for symbols/types. No source symlinks or project ast-grep config. Partial reports can include native failure evidence. Large text-only results use job_output when retained.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input WorkspaceSearchInput) (*mcpsdk.CallToolResult, executor.WorkspaceSearchResult, error) {
 		action := "workspace_search"

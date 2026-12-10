@@ -233,10 +233,11 @@ Choose by task; hints advisory, no blanket preflight.
 - Build/test: run_command or start_job with job_status/job_output. %s
 - Use run_program for literal argv, local_mcp for downstream MCP sessions. runtime_list observes existing jobs and terminals.
 - Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY).
-- Browser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright). Use browser_status for readiness when needed.
+- Browser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright). Use browser_status for readiness when needed. Use isolated profiles for disposable/concurrent tests; shared for persistent authentication/state.
 - Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login.
 - Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
+Interpret error_code/error_class and native exit evidence rather than client error labels. For output_encoding=json, parse the returned output as JSON when present.
 Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. approval_required: obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role, cachemaintenance.ScratchUsageHint)
 }
 
@@ -376,7 +377,7 @@ func (s *Server) commandTimeoutDescription() string {
 func (s *Server) registerTools() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "agent_environment",
-		Description: "Live Agent/Executor identity, workspace, capabilities and self-preservation; read-only, no approval grant.",
+		Description: "Live Agent/Executor identity, workspace, optional component inventory and self-preservation. Inventory is not exhaustive and does not prove readiness; use capability-specific status when needed. Read-only, no approval grant.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input EmptyInput) (*mcpsdk.CallToolResult, any, error) {
 		b, err := json.MarshalIndent(s.liveManifest(ctx), "", "  ")
@@ -388,7 +389,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "run_command",
-		Description: "Run Bash as aiworker (not root); CWD defaults to the configured workspace root. May modify files or external systems; task-local TMPDIR/GOTMPDIR. Recover retained output with job_output; reconcile uncertain effects before retrying. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription() + " Use start_job for longer/high-output work.",
+		Description: "Run Bash as aiworker (not root); CWD defaults to the configured workspace root. May modify files or external systems. Recover retained output with job_output; reconcile uncertain effects before retrying. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription() + " Use start_job for longer/high-output work.",
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RunInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "run", Command: input.Command, Workspace: input.Workspace, TimeoutMS: s.commandTimeoutMS()})
@@ -415,7 +416,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "start_job",
-		Description: "Start a persistent worker task or labeled service across disconnects: Bash, argv or ordered worker plan; task-local TMPDIR/GOTMPDIR. Root: existing authorization, no worker CWD. No credential_ref. Recover same operation_id; launch is not readiness. " + cachemaintenance.ScratchUsageHint,
+		Description: "Start a persistent worker task or labeled service across disconnects: Bash, argv or ordered worker plan. Root: existing authorization, no worker CWD. No credential_ref. Recover same operation_id; launch is not readiness. " + cachemaintenance.ScratchUsageHint,
 		InputSchema: programSchema[StartJobInput](),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input StartJobInput) (*mcpsdk.CallToolResult, executor.Response, error) {

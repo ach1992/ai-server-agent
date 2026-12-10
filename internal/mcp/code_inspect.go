@@ -13,8 +13,8 @@ type CodeInspectInput struct {
 	Language    string `json:"language,omitempty" jsonschema:"Optional language go, javascript, typescript, python, shell, html, css, sql, rust or php; checked against path extension (never selects project commands)"`
 	FileVersion string `json:"file_version" jsonschema:"Required exact file_version returned by worker workspace_stat/read. Semantic results fail when source changes."`
 	SQLDialect  string `json:"sql_dialect,omitempty" jsonschema:"Required for SQL files: explicit postgres, mysql or mariadb (MariaDB uses MySQL syntax subset); no implicit connections or project dialect fallback"`
-	Line        int    `json:"line,omitempty" jsonschema:"Zero-based source line for definition/references"`
-	Character   int    `json:"character,omitempty" jsonschema:"Zero-based UTF-16 character index for definition/references"`
+	Line        int    `json:"line,omitempty" jsonschema:"Zero-based source line for definition/references; omit for symbols/diagnostics"`
+	Character   int    `json:"character,omitempty" jsonschema:"Zero-based UTF-16 code-unit index for definition/references; omit for symbols/diagnostics"`
 }
 
 func (s *Server) registerCodeTools() {
