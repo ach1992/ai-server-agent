@@ -119,7 +119,7 @@ type JobInput struct {
 	JobID string `json:"job_id" jsonschema:"Persistent job id"`
 }
 type JobStatusInput struct {
-	JobID   string `json:"job_id" jsonschema:"Persistent job id"`
+	JobID   string `json:"job_id" jsonschema:"Exact job or retained artifact ID from a tool result"`
 	StageID string `json:"stage_id,omitempty" jsonschema:"Select one exact plan stage instead of a page"`
 	After   int    `json:"after,omitempty" jsonschema:"Stage ordinal after which to resume the plan page (use job_plan.next_after)"`
 	Limit   int    `json:"limit,omitempty" jsonschema:"Omit for compact summary; positive receipt page size; response budget may yield fewer"`
@@ -127,8 +127,8 @@ type JobStatusInput struct {
 type JobOutputInput struct {
 	StageID string `json:"stage_id,omitempty" jsonschema:"Optional plan stage; offset remains absolute in its logical job stream"`
 	Stream  string `json:"stream,omitempty" jsonschema:"Default stdout (merged log for Bash); stderr selects the separate structured-program log"`
-	JobID   string `json:"job_id" jsonschema:"Persistent job id"`
-	Offset  int64  `json:"offset,omitempty" jsonschema:"Byte offset to start reading at"`
+	JobID   string `json:"job_id" jsonschema:"Exact job or retained artifact ID from a tool result"`
+	Offset  int64  `json:"offset,omitempty" jsonschema:"Absolute byte offset; continue at consumed next_offset"`
 	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum bytes to read; maximum 1048576"`
 }
 type ReadFileInput struct {
@@ -227,7 +227,7 @@ func instructions(cfg config.Config) string {
 	return fmt.Sprintf(`Configured workspace root is persistent.
 Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
 
-Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP); code_project_inspect=execution. Build/test: run_command or start_job with job_status/job_output; scratch-CLI=disposable-output. argv=run_program/local_mcp. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
+Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP); code_project_inspect=execution. Build/test: run_command or start_job with job_status/job_output; scratch-CLI=disposable-output. argv=run_program;downstream=local_mcp. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_open→browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
 Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. approval_required: obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role)
 }
@@ -368,7 +368,7 @@ func (s *Server) commandTimeoutDescription() string {
 func (s *Server) registerTools() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "agent_environment",
-		Description: "Read-only Agent/Executor identity, workspace, capabilities and self-preservation guidance; no approval grant.",
+		Description: "Live Agent/Executor identity, workspace, capabilities and self-preservation; read-only, no approval grant.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input EmptyInput) (*mcpsdk.CallToolResult, any, error) {
 		b, err := json.MarshalIndent(s.liveManifest(ctx), "", "  ")
@@ -380,7 +380,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "run_command",
-		Description: "Worker Bash (aiworker, not root); workspace CWD defaults to configured root. May modify files/external systems; task-local TMPDIR/GOTMPDIR. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription(),
+		Description: "Worker Bash (aiworker, not root); workspace CWD defaults to configured workspace root. May modify files/external systems; task-local TMPDIR/GOTMPDIR. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription(),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RunInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "run", Command: input.Command, Workspace: input.Workspace, TimeoutMS: s.commandTimeoutMS()})
@@ -431,7 +431,7 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Reconcile job or retained artifact. completed has exit evidence; stopped is verified; unknown proves no completion. Plans default to counts; select stage_id or set limit for receipts. artifact_available is non-process data.", Annotations: annotations(false, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Observe/reconcile job or artifact. ok is observation success; completed needs exit evidence, stopped is verified, unknown is inconclusive. Plans: counts or stage_id/limit receipts. artifact_available is non-process data.", Annotations: annotations(false, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobStatusInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			action := "job_status"
 			if input.StageID != "" || input.After != 0 || input.Limit != 0 {
@@ -444,7 +444,7 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_output", Description: "Read retained job/synchronous output by absolute byte offset. Bash merges streams; program stderr is separate. Optional stage_id restricts a plan read to that stage; EOF marks the finalized window.", Annotations: annotations(true, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_output", Description: "Read job/artifact bytes; Bash merges streams, program stderr is separate. Follow next_offset; retention_truncated means loss. stage_id selects plan output. EOF can be current end, not job completion; use job_status.", Annotations: annotations(true, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobOutputInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			action := "job_output"
 			if input.StageID != "" {

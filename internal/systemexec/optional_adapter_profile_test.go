@@ -185,3 +185,18 @@ func TestOptionalAdapterAlternateDebugpyVersion(t *testing.T) {
 		t.Fatal("same resource bytes cannot prove independent version selectability")
 	}
 }
+
+func TestOptionalAdapterHelpListsActualProfileNames(t *testing.T) {
+	var out, stderr bytes.Buffer
+	if code := RunOptionalAdapter([]string{"--help"}, &out, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("help: %d %s", code, stderr.String())
+	}
+	for name := range optionalAdapterRoles {
+		if !strings.Contains(out.String(), name) {
+			t.Errorf("missing supported adapter %s", name)
+		}
+	}
+	if !strings.Contains(out.String(), "without activating") || !strings.Contains(out.String(), "authorized administrator") {
+		t.Fatalf("help obscures lifecycle boundaries: %s", out.String())
+	}
+}

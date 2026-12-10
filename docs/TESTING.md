@@ -21,7 +21,7 @@ Source/CI coverage does not substitute for installed feature proof. Consult the 
 
 Run `TestDirectMCPTransferSourceAcceptance` for the normal unprivileged official MCP SDK integration suite. For an **opt-in existing installed executable**, run `TestDirectMCPTransferInstalledAcceptance` with its absolute executable path and pinned SHA256; this launches isolated real Agent and Executor subprocesses rather than touching protected services. Both modes verify 32 KiB text, 5 MiB+43-byte and 33 MiB+13-byte binary transfers, resumability, exact integrity, versioned ranged egress and atomic commit. Installed mode additionally tests isolated Executor restart, different principals/workspaces, malformed requests, security boundaries, resource budgets, measured HTTP bodies and worker process resources, and runs a **separate compiled example MCP client** that resumes an interrupted upload and reconstructs a new local binary file.
 
-The exact commands, acceptance criteria and honest limitations are maintained once in [WORKSPACE-TRANSFER-ACCEPTANCE.md](WORKSPACE-TRANSFER-ACCEPTANCE.md). The runnable consumer is [`examples/workspace-transfer-client`](../examples/workspace-transfer-client). `-short` omits the expensive real-process suite. Neither mode requires root, service restart or Stable publication. Both modes use disposable same-UID test state; **neither** proves the protected live root/worker split, connected ChatGPT UI attachment presentation or Stable deployment. Native client attachment rendering remains conditional under #99; the extra #59 full-matrix program was closed as not planned.
+The exact commands, acceptance criteria and honest limitations are maintained once in [WORKSPACE-TRANSFER-ACCEPTANCE.md](WORKSPACE-TRANSFER-ACCEPTANCE.md). The runnable consumer is [`examples/workspace-transfer-client`](../examples/workspace-transfer-client). `-short` omits the expensive real-process suite. Neither mode requires root, service restart or Stable publication. On an occupied host, including when the source test itself runs as an Agent Job, global systemd job inventory can conflict with the isolated fixture's job claims and produce pre-action `audit_unavailable`. Use a disposable runner for this real-process acceptance rather than changing audit policy or stopping unrelated work. Both modes use disposable same-UID test state; **neither** proves the protected live root/worker split, connected ChatGPT UI attachment presentation or Stable deployment. Native client attachment rendering remains conditional under #99; the extra #59 full-matrix program was closed as not planned.
 
 ## Operator console / first-run UX acceptance
 
@@ -131,8 +131,15 @@ Agent hosts or prove arbitrary detached native-process quiescence. The native
 scratch help and authenticated MCP discovery tests verify that clients can
 find the optional workflow, get actionable syntax and distinguish inspection,
 preservation, release and maintenance scope without creating resources.
-Protocol metadata delivery is not proof of every model's decision quality;
-verify the actual client catalog and representative decisions separately.
+Protocol metadata delivery is not proof of every model's decision quality.
+For model-facing changes, verify authenticated initialization, actual tool
+metadata/parameter provenance, and representative decision paths: ordinary
+versus recoverable execution, file versions and partial writes, job/stage
+outcomes versus output EOF, optional readiness, session recovery, and
+worker/host/guest and protected credential boundaries. Verify public native
+help without allocating resources or starting services. Reuse existing
+behavioral acceptance; assess actual client discovery and independent model
+decisions separately.
 
 The mount proof requires native util-linux user/mount namespaces and creates
 its own private namespace and temporary bind mount; no installed cache or

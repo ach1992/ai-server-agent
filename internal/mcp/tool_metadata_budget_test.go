@@ -50,6 +50,48 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Decision-critical guidance must reach the authenticated client, not
+		// merely exist in documentation. Check provenance only where needed.
+		switch tool.Name {
+		case "job_output":
+			for _, cue := range []string{"next_offset", "retention_truncated", "not job completion", "job_status"} {
+				if !strings.Contains(tool.Description, cue) {
+					t.Errorf("job_output missing %q", cue)
+				}
+			}
+		case "job_status":
+			for _, cue := range []string{"observation success", "unknown is inconclusive", "artifact_available"} {
+				if !strings.Contains(tool.Description, cue) {
+					t.Errorf("job_status missing %q", cue)
+				}
+			}
+		case "browser_session_credential_login":
+			for _, cue := range []string{"Private secret injection", "page evidence may be sensitive", "browser_session_status"} {
+				if !strings.Contains(tool.Description, cue) {
+					t.Errorf("browser credential guidance missing %q", cue)
+				}
+			}
+		case "workspace_transfer":
+			if !strings.Contains(tool.Description, "status=preparing") || !strings.Contains(tool.Description, "status=committed") {
+				t.Errorf("transfer publication states are unclear")
+			}
+		}
+		if strings.HasPrefix(tool.Name, "debug_") && tool.Name != "debug_launch" && tool.Name != "debug_adapter_status" {
+			var input struct {
+				Properties map[string]struct {
+					Description string `json:"description"`
+				} `json:"properties"`
+			}
+			if err := json.Unmarshal(in, &input); err != nil {
+				t.Fatal(err)
+			}
+			for field, source := range map[string]string{"workspace": "debug_launch", "session_id": "debug_launch", "thread_id": "debug_threads", "frame_id": "debug_stack"} {
+				property, present := input.Properties[field]
+				if present && !strings.Contains(property.Description, source) {
+					t.Errorf("%s.%s missing provenance %q", tool.Name, field, source)
+				}
+			}
+		}
 		schema := len(in) + len(out)
 		totalInput += len(in)
 		totalOutput += len(out)

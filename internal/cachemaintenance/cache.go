@@ -64,16 +64,53 @@ type report struct {
 	SharedDisk           *disk  `json:"shared_filesystem,omitempty"`
 }
 
+// CacheHelpCommand exposes the existing Go-cache and maintenance decisions.
+const CacheHelpCommand = "ai-server-agent cache --help"
+
+const cacheUsage = "usage: ai-server-agent cache [status|run|prune|maintenance] ..."
+
+func helpFlag(args []string) bool {
+	return len(args) == 1 && (args[0] == "--help" || args[0] == "-h")
+}
+
+func printCacheHelp(w io.Writer) {
+	fmt.Fprintf(w, `%s
+
+  status                       Read-only effective shared/private Go-cache and disk report.
+  run -- GO_ARGS...            One foreground Go command with a private GOCACHE; ordinary
+                               Go commands keep the reusable shared cache.
+  prune [--apply] [--force]    Preview/apply abandoned, marked private Go-task caches only.
+                               Force bypasses pressure, not age/ownership/active leases.
+  maintenance --workspace PATH [--apply]
+                               Preview/apply eligible worker caches and released managed
+                               scratch in the configured workspace and worker HOME.
+
+Use the worker account for cleanup. For scratch output across calls see %s.
+Preview before an authorized manual apply; maintenance is not scoped to one
+resource, and partial failure may remove some data. Neither command changes
+timer policy. For host maintenance settings use ai-server-agent-manage help.
+See prune --help and maintenance --help for actual policy flags/defaults.
+`, cacheUsage, ScratchHelpCommand)
+}
+
 func Run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: ai-server-agent cache [status | maintenance [--workspace PATH] [--apply] | run -- GO_ARGS... | prune [--apply] [--force] [--older-than=1h] [--max-used-percent=85] [--min-free-mib=2048]]")
+		fmt.Fprintln(stderr, cacheUsage+"; see "+CacheHelpCommand)
 		return 2
+	}
+	if helpFlag(args) || (len(args) == 1 && args[0] == "help") {
+		printCacheHelp(stdout)
+		return 0
 	}
 	start := time.Now()
 	switch args[0] {
 	case "maintenance":
 		return runMaintenance(args[1:], stdout, stderr)
 	case "status":
+		if helpFlag(args[1:]) {
+			fmt.Fprintln(stdout, "cache status: read-only effective shared/private Go-cache and disk report; no arguments")
+			return 0
+		}
 		if len(args) != 1 {
 			fmt.Fprintln(stderr, "cache status takes no arguments")
 			return 2
@@ -86,6 +123,10 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		r.Operation = "status"
 		return emit(stdout, r)
 	case "run":
+		if helpFlag(args[1:]) {
+			fmt.Fprintln(stdout, "cache run -- GO_ARGS...: optional private GOCACHE for one foreground Go command; ordinary Go commands use the shared cache")
+			return 0
+		}
 		if os.Geteuid() == 0 {
 			fmt.Fprintln(stderr, "cache run must execute as the worker, not root")
 			return 1
@@ -105,10 +146,6 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 		return code
 	case "prune":
-		if os.Geteuid() == 0 {
-			fmt.Fprintln(stderr, "cache prune must execute as the worker, not root")
-			return 1
-		}
 		fs := flag.NewFlagSet("cache prune", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		apply := fs.Bool("apply", false, "actually delete eligible abandoned managed cache entries")
@@ -116,7 +153,19 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		age := fs.Duration("older-than", time.Hour, "minimum age before an abandoned entry is eligible")
 		maxUsed := fs.Int("max-used-percent", 85, "disk usage at which pruning becomes eligible")
 		minFree := fs.Int64("min-free-mib", 2048, "minimum free space in MiB")
+		if helpFlag(args[1:]) {
+			fs.SetOutput(stdout)
+			fs.Usage()
+			return 0
+		}
+		if os.Geteuid() == 0 {
+			fmt.Fprintln(stderr, "cache prune must execute as the worker, not root")
+			return 1
+		}
 		if err := fs.Parse(args[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
 			return 2
 		}
 		if fs.NArg() != 0 || *age < 0 || *maxUsed < 1 || *maxUsed > 100 || *minFree < 0 || *minFree > 1<<30 {
@@ -139,7 +188,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	default:
-		fmt.Fprintln(stderr, "unknown cache action:", args[0])
+		fmt.Fprintln(stderr, "unknown cache action:", args[0], "; see", CacheHelpCommand)
 		return 2
 	}
 }

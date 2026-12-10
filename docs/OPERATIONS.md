@@ -545,7 +545,7 @@ For the current published Stable identity and assets, consult [GitHub Releases](
 
 ## Go build cache lifecycle (optional feature since Stable v0.1.23; closed #219)
 
-Use the installed binary as **`aiworker`**, or call the same commands through the Agent's normal `run_command` worker execution. This feature does **not** require the root service config, a new MCP tool, a daemon, a timer or a privileged management action. It is available in immutable Stable v0.1.23 and later compatible Agent builds, not in v0.1.22 or earlier. The Go toolchain itself is an optional prerequisite for `status` and `run`.
+Use the installed binary as **`aiworker`**, or call the same commands through the Agent's normal `run_command` worker execution. This feature does **not** require the root service config, a new MCP tool, a daemon, a timer or a privileged management action. It is available in immutable Stable v0.1.23 and later compatible Agent builds, not in v0.1.22 or earlier. The Go toolchain itself is an optional prerequisite for `status` and `run`. Discover the native decisions and policy flags with `ai-server-agent cache --help`.
 
 ```bash
 ai-server-agent cache status

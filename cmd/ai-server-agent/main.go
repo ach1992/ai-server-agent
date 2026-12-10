@@ -41,10 +41,23 @@ func main() {
 	}
 
 	cfgPath := flag.String("config", "/etc/ai-server-agent/config.json", "config path")
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: ai-server-agent [-config PATH] COMMAND")
+		fmt.Fprintln(flag.CommandLine.Output(), "Worker: cache --help (Go cache and maintenance), scratch --help (disposable work output).")
+		fmt.Fprintln(flag.CommandLine.Output(), "Optional adapter management: optional-adapter --help.")
+		fmt.Fprintln(flag.CommandLine.Output(), "Operator: runtime-settings, print-config, validate-config; service-access --help (local operator; use protected credential references through MCP).")
+		fmt.Fprintln(flag.CommandLine.Output(), "Host lifecycle: ai-server-agent-manage help. serve/executor are service entrypoints, not ordinary worker tasks.")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 	args := flag.Args()
 	if len(args) == 0 {
-		fatal("usage: ai-server-agent [serve|executor|print-config|validate-config|validate-legacy-job-storage|validate-credential-store|runtime-settings|service-access add|enroll|reveal]")
+		flag.Usage()
+		os.Exit(2)
+	}
+	if len(args) == 2 && args[0] == "service-access" && (args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
+		printServiceCredentialHelp(os.Stdout)
+		return
 	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {

@@ -16,7 +16,7 @@ type RunProgramInput struct {
 	Root          bool                 `json:"root,omitempty" jsonschema:"Run as root rather than aiworker; same authority as run_root_command"`
 	Approval      bool                 `json:"approval,omitempty" jsonschema:"True only after explicit authorization when approval_required is returned"`
 	CredentialRef string               `json:"credential_ref,omitempty" jsonschema:"Optional root-only host-bound protected reference delivered on fd 3; never plaintext in argv or stdin"`
-	Program       executor.ProgramSpec `json:"program"`
+	Program       executor.ProgramSpec `json:"program" jsonschema:"Executable and literal argv; optional stdin, no shell expansion"`
 	Workspace     string               `json:"workspace,omitempty" jsonschema:"Existing worker working directory; forbidden for root execution"`
 	ParseJSON     bool                 `json:"parse_json,omitempty" jsonschema:"Return an additional JSON value only if the complete inline stdout is valid JSON; process success is separate"`
 }

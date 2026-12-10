@@ -1000,7 +1000,7 @@ func RunScratch(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, scratchUsage+"; see "+ScratchHelpCommand)
 		return 2
 	}
-	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+	if helpFlag(args) || (len(args) == 1 && args[0] == "help") {
 		printScratchHelp(stdout)
 		return 0
 	}
@@ -1027,7 +1027,7 @@ func RunScratch(args []string, stdout, stderr io.Writer) int {
 	if action == "run" {
 		f.BoolVar(&tmpdir, "tmpdir", false, "also set command-local TMPDIR and GOTMPDIR")
 	}
-	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+	if helpFlag(args[1:]) {
 		f.SetOutput(stdout)
 		f.Usage()
 		return 0

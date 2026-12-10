@@ -10,6 +10,16 @@ import (
 	"github.com/ach1992/ai-server-agent/internal/serviceaccess"
 )
 
+func TestServiceCredentialHelpExplainsOperatorBoundary(t *testing.T) {
+	var output bytes.Buffer
+	printServiceCredentialHelp(&output)
+	for _, cue := range []string{"add --service", "enroll --ref", "reveal --ref", "root-owned file", "never plaintext command arguments", "never via MCP", "service_access references"} {
+		if !strings.Contains(output.String(), cue) {
+			t.Errorf("missing operator help cue %q", cue)
+		}
+	}
+}
+
 func TestServiceAccessOperatorAddOneCommandAndExistingEnroll(t *testing.T) {
 	add, err := parseServiceCredentialFlags([]string{
 		"add", "--service", "github", "--endpoint", "ssh://git.example.org:22",
