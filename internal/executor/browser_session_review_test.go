@@ -75,7 +75,16 @@ func TestBrowserSessionCreateAuditDegradedRemainsRecoverable(t *testing.T) {
 	if got.OK || got.ErrorCode != "browser_session_start_uncertain" || got.SessionID == "" || !sabotaged {
 		t.Fatalf("post-spawn audit failure not preserved: %+v", got)
 	}
-	stat := s.browserSessionAction(ctx, browserOwnerControl(owner, got.SessionID, "browser_session_status"))
+	// Simulate loss of the start response; recover its exact handle without
+	// repeating the start or relaxing the existing audit/ownership checks.
+	inventory := owner
+	inventory.Action, inventory.Kind = "runtime_list", "browser"
+	listed := s.runtimeList(inventory)
+	if !listed.OK || listed.Truncated || len(listed.RuntimeEntries) != 1 || listed.RuntimeEntries[0].ID != got.SessionID {
+		t.Fatalf("uncertain start handle not discoverable: %+v", listed)
+	}
+	recoveredID := listed.RuntimeEntries[0].ID
+	stat := s.browserSessionAction(ctx, browserOwnerControl(owner, recoveredID, "browser_session_status"))
 	if !stat.OK || stat.Status != "uncertain" {
 		t.Fatalf("degraded Browser ID was lost: %+v", stat)
 	}
@@ -94,7 +103,7 @@ func TestBrowserSessionCreateAuditDegradedRemainsRecoverable(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.audit = audit.New(path)
-	closed := s.browserSessionAction(ctx, browserOwnerControl(owner, got.SessionID, "browser_session_close"))
+	closed := s.browserSessionAction(ctx, browserOwnerControl(owner, recoveredID, "browser_session_close"))
 	if !closed.OK || closed.Status != "closed" {
 		t.Fatalf("cannot reconcile degraded create: %+v", closed)
 	}

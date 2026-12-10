@@ -263,3 +263,20 @@ func TestJobStatusTextFallbackPreservesLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeSessionPageTextFallback(t *testing.T) {
+	resp := executor.Response{OK: true, Status: "observed", RuntimeAfter: "original-cursor"}
+	for i := range 20 {
+		resp.RuntimeEntries = append(resp.RuntimeEntries, executor.RuntimeEntry{
+			Kind: "dap", ID: fmt.Sprintf("stdio_%032x", i), Workspace: "/workspace/" + strings.Repeat("x", 240), Status: "active",
+		})
+	}
+	result, structured, err := responseResultWithLimit(resp, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := result.Content[0].(*mcpsdk.TextContent).Text
+	if len(out) > 4096 || !strings.Contains(out, "runtime page omitted") || !strings.Contains(out, "same filters and after") || len(structured.RuntimeEntries) != len(resp.RuntimeEntries) {
+		t.Fatalf("session page fallback lost recovery instructions or typed page: %s", out)
+	}
+}

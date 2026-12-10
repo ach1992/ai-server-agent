@@ -140,7 +140,7 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 		addQuoted("first_failure_id", p.FirstFailureID, 48)
 		addQuoted("first_unknown_id", p.FirstUnknownID, 48)
 		add("; stage receipts omitted from text fallback: use structuredContent or request job_status with the same after and a smaller limit, or exact stage_id; do not advance over undelivered receipts")
-	} else if resp.RuntimeCapacity != nil {
+	} else if resp.IsRuntimeInventoryPage() {
 		add("; runtime page omitted from text fallback: use structuredContent or retry the same filters and after with smaller limit; do not advance over undelivered items")
 	} else if resp.RepositoryScanRoot != "" {
 		add("; repository page omitted from text fallback: use structuredContent or retry the same path, filter and after with smaller limit; do not advance over undelivered items")

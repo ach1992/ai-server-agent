@@ -92,6 +92,12 @@ func main(){
 		t.Fatalf("real Delve launch: %+v", opened)
 	}
 	owner.SessionID = opened.SessionID
+	defer func() { owner.Action = "debug_stop"; _ = s.debugAction(context.Background(), owner) }()
+	inventory := s.runtimeListContext(ctx, Request{PrincipalID: owner.PrincipalID, PrincipalClass: owner.PrincipalClass, Workspace: workspace, Kind: "dap"})
+	if !inventory.OK || inventory.Truncated || len(inventory.RuntimeEntries) != 1 || inventory.RuntimeEntries[0].ID != opened.SessionID {
+		t.Fatalf("lost DAP handle recovery: %+v", inventory)
+	}
+	owner.SessionID = inventory.RuntimeEntries[0].ID
 	_, backend, backendErr := s.debugEntry(owner)
 	if backendErr != nil {
 		t.Fatal(backendErr)
@@ -100,7 +106,6 @@ func main(){
 	if info, err := os.Lstat(privateSocketDir); err != nil || info.Mode().Perm() != 0710 {
 		t.Fatalf("private DAP socket directory ownership/mode: %v %v", info, err)
 	}
-	defer func() { owner.Action = "debug_stop"; _ = s.debugAction(context.Background(), owner) }()
 	t.Logf("launch: %s %s", opened.SessionID, opened.Output)
 	intruder := owner
 	intruder.PrincipalID = "other-principal"

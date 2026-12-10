@@ -33,6 +33,7 @@ type runtimeCursor struct {
 	LiveDirectory    runtimeDirectoryCursor `json:"live_dir"`
 	ClaimsIncomplete bool                   `json:"claims_incomplete,omitempty"`
 	Membership       string                 `json:"m,omitempty"`
+	SessionAfter     string                 `json:"session_after,omitempty"`
 	Drift            bool                   `json:"drift,omitempty"`
 	Partial          bool                   `json:"partial,omitempty"`
 }
@@ -54,7 +55,7 @@ func runtimePageAfter(prefix, cursor string) (runtimeCursor, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(cursor, prefix))
 	var result runtimeCursor
 	if err != nil || len(raw) > 8192 || json.Unmarshal(raw, &result) != nil ||
-		(result.Phase != "live" && result.Phase != "terminal" && result.Phase != "history") ||
+		(result.Phase != "live" && result.Phase != "terminal" && result.Phase != "history" && result.Phase != "session") ||
 		result.Directory.Offset < 0 || (result.Directory.Offset != 0 && result.Directory.Inode == 0) {
 		return runtimeCursor{}, errors.New("invalid runtime page cursor")
 	}

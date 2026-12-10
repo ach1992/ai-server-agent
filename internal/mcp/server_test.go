@@ -671,7 +671,7 @@ func TestInstructionsRouteToolsConciselyAndPreserveSafety(t *testing.T) {
 			"browser_run (Playwright)",
 			"Choose by task",
 			"no blanket preflight",
-			"runtime_list observes existing jobs and terminals",
+			"runtime_list observes jobs/Terminals; kind=browser or dap recovers existing same-Executor session handles.",
 			"browser_status for readiness",
 			"Workspace labels are not project ACLs",
 			"hints advisory",

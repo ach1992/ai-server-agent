@@ -120,7 +120,7 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		totalMetadata += len(full)
 		totalSchema += schema
 	}
-	for _, cue := range []string{"error_code/error_class", "output_encoding=json", "isolated profiles for disposable/concurrent tests"} {
+	for _, cue := range []string{"error_code/error_class", "output_encoding=json", "isolated profiles for disposable/concurrent tests", "state persists within the session", "shared reuses the profile across sessions", "kind=browser or dap recovers existing"} {
 		if !strings.Contains(session.InitializeResult().Instructions, cue) {
 			t.Errorf("initialize instructions missing decision cue %q", cue)
 		}

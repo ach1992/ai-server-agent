@@ -46,10 +46,16 @@ process.exit(0);`
 	if !opened.OK || !strings.HasPrefix(opened.SessionID, "stdio_") {
 		t.Fatalf("Browser session open failed: %+v", opened)
 	}
-	id := opened.SessionID
 	defer func() {
-		_ = s.browserSessionClose(Request{PrincipalID: owner.PrincipalID, PrincipalClass: owner.PrincipalClass, Workspace: workspace, SessionID: id})
+		_ = s.browserSessionClose(Request{PrincipalID: owner.PrincipalID, PrincipalClass: owner.PrincipalClass, Workspace: workspace, SessionID: opened.SessionID})
 	}()
+	// Simulate losing the successful open reply: recover using only the
+	// original owner/workspace and kind, not the returned opaque handle.
+	inventory := s.runtimeListContext(ctx, Request{PrincipalID: owner.PrincipalID, PrincipalClass: owner.PrincipalClass, Workspace: workspace, Kind: "browser"})
+	if !inventory.OK || inventory.Truncated || len(inventory.RuntimeEntries) != 1 || inventory.RuntimeEntries[0].ID != opened.SessionID {
+		t.Fatalf("lost Browser handle recovery: %+v", inventory)
+	}
+	id := inventory.RuntimeEntries[0].ID
 	if s.browserAdmission.acquireRun() {
 		t.Fatal("one-shot Browser run admitted over live session")
 	}
@@ -111,6 +117,10 @@ process.exit(0);`
 	closed.Action = "browser_session_close"
 	if got := s.browserSessionAction(ctx, closed); !got.OK {
 		t.Fatalf("close failed: %+v", got)
+	}
+	retired := s.runtimeListContext(ctx, Request{PrincipalID: owner.PrincipalID, PrincipalClass: owner.PrincipalClass, Workspace: workspace, Kind: "browser"})
+	if !retired.OK || retired.Truncated || len(retired.RuntimeEntries) != 0 {
+		t.Fatalf("closed Browser handle remains visible: %+v", retired)
 	}
 	if !s.browserAdmission.acquireRun() {
 		t.Fatal("Browser profile remained held after verified close")

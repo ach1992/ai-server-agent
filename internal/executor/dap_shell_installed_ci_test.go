@@ -214,7 +214,13 @@ func TestShellDAPInstalledPrivateCgroupLifecycleCI(t *testing.T) {
 		}
 		t.Fatalf("real installed Shell DAP launch failed: code=%s class=%s reason=%q trusted_bash=%t trusted_installed_agent=%t", start.ErrorCode, start.ErrorClass, start.Error, systemexec.Trusted("/usr/bin/bash"), systemexec.Trusted("/usr/local/bin/ai-server-agent"))
 	}
-	id := start.SessionID
+	// Use a fresh authenticated connection without the returned handle.
+	// The original ID is kept only as a test oracle and cleanup guard.
+	inventory := call(Request{Action: "runtime_list", Kind: "dap", Workspace: workspace})
+	if !inventory.OK || inventory.Truncated || len(inventory.RuntimeEntries) != 1 || inventory.RuntimeEntries[0].ID != start.SessionID || inventory.RuntimeEntries[0].Label != "shell/bash" {
+		t.Fatalf("installed DAP lost-handle recovery: %+v", inventory)
+	}
+	id := inventory.RuntimeEntries[0].ID
 	after, err := groups()
 	if err != nil {
 		t.Fatal(err)
@@ -328,6 +334,10 @@ func TestShellDAPInstalledPrivateCgroupLifecycleCI(t *testing.T) {
 	if e != nil || denied.OK {
 		t.Fatalf("cross-principal session status was not denied: %v %v", e, denied.OK)
 	}
+	foreignList, e := ClientCallContext(otherCtx, cfg.ExecutorSocket, secret, Request{Action: "runtime_list", Kind: "dap", Workspace: workspace})
+	if e != nil || !foreignList.OK || foreignList.Truncated || len(foreignList.RuntimeEntries) != 0 {
+		t.Fatalf("installed cross-principal DAP inventory: %+v %v", foreignList, e)
+	}
 	continued := action("continue", 1)
 	waitFor("breakpoint", continued)
 	vars := call(Request{Action: "debug_action", SessionID: id, Workspace: workspace,
@@ -350,5 +360,9 @@ func TestShellDAPInstalledPrivateCgroupLifecycleCI(t *testing.T) {
 		t.Fatalf("retired Shell DAP session remains addressable or retirement is unverified: code=%s", retired.ErrorCode)
 	}
 	fixture.cleanupVerified = true
+	empty := call(Request{Action: "runtime_list", Kind: "dap", Workspace: workspace})
+	if !empty.OK || empty.Truncated || len(empty.RuntimeEntries) != 0 {
+		t.Fatalf("retired DAP inventory: %+v", empty)
+	}
 	t.Logf("PASS installed Root Executor/private cgroup Shell DAP: original Bash UID, stop, stack/variables, principal denial and verified cleanup")
 }
