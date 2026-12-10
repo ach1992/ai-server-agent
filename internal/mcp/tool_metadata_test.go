@@ -57,13 +57,16 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		// merely exist in documentation. Check provenance only where needed.
 		switch tool.Name {
 		case "job_output":
-			for _, cue := range []string{"next_offset", "retention_truncated", "not job completion", "job_status"} {
+			for _, cue := range []string{"bytes_seen/bytes_returned", "current_end", "next_offset", "retention_truncated", "not job completion", "job_status"} {
 				if !strings.Contains(tool.Description, cue) {
 					t.Errorf("job_output missing %q", cue)
 				}
 			}
 		case "job_status":
-			for _, cue := range []string{"observation success", "unknown is inconclusive", "artifact_available"} {
+			if !strings.Contains(string(out), `"job_state"`) {
+				t.Error("job_status output schema missing job_state")
+			}
+			for _, cue := range []string{"observation success", "job_state", "exit_code=-1", "unknown is inconclusive", "artifact_available"} {
 				if !strings.Contains(tool.Description, cue) {
 					t.Errorf("job_status missing %q", cue)
 				}

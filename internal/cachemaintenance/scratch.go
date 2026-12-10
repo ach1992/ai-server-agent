@@ -922,14 +922,25 @@ func cleanScratch(now time.Time, s *scratchStore, id string, mounts []string, o 
 
 func maintainScratch(now time.Time, mounts []string, o maintenanceOptions, add func(cleanupItem, error)) {
 	s, err := openScratchStore(o.workspace, false, mounts)
-	if errors.Is(err, fs.ErrNotExist) {
-		return
-	}
 	if err != nil {
-		add(cleanupItem{Kind: "managed-scratch", Path: filepath.Join(o.workspace, scratchRootName), Status: "skipped", Reason: err.Error()}, nil)
+		if errors.Is(err, fs.ErrNotExist) && o.scratchID == "" {
+			return
+		}
+		item := cleanupItem{Kind: "managed-scratch", Path: filepath.Join(o.workspace, scratchRootName), Status: "skipped", Reason: err.Error()}
+		if o.scratchID != "" {
+			measured := false
+			item.Path = filepath.Join(item.Path, o.scratchID)
+			item.ResourceID, item.SizeMeasured = o.scratchID, &measured
+		}
+		add(item, nil)
 		return
 	}
 	defer s.root.Close()
+	if o.scratchID != "" {
+		item, err := cleanScratch(now, s, o.scratchID, mounts, o)
+		add(item, err)
+		return
+	}
 	entries, err := fs.ReadDir(s.root.FS(), ".")
 	if err != nil {
 		add(cleanupItem{Kind: "managed-scratch", Path: s.path}, err)
@@ -988,7 +999,10 @@ files; a detached payload is not an intact workspace.
 
 Existing enabled maintenance reclaims eligible resources. Use
 ai-server-agent cache maintenance --workspace PATH for a read-only preview.
---apply acts on ALL eligible targets, including native caches, not one ID.
+For one resource, add --scratch-id ID to preview only that ID; then add
+--apply to retire only that resource if eligible. Existing release, retention,
+pressure, pin, lease and identity checks still apply. Without --scratch-id,
+--apply acts on ALL eligible targets, including native caches.
 Do not adopt old folders. Keep needed source, credentials, backups and databases
 outside disposable payloads. See each action's --help for its flags.
 `, scratchUsage, scratchDefaultRetain, scratchReleaseTimingHelp)

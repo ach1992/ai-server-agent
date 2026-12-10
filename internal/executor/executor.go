@@ -425,8 +425,19 @@ func (s *Server) workerCommandWorkspace(input string) (string, error) {
 func (s *Server) startJob(req Request) Response {
 	return s.startJobBounded(req)
 }
-func (s *Server) jobStatus(req Request) Response {
-	resp := s.jobStatusBase(req)
+func (s *Server) jobStatus(req Request) (resp Response) {
+	// Preserve the legacy status/native diagnostic text while exposing one
+	// machine-readable lifecycle. A successful probe is not a job exit.
+	defer func() {
+		resp.JobState = jobLifecycle(resp)
+		if _, err := safeID(req.JobID); err == nil && resp.JobID == "" {
+			resp.JobID = req.JobID
+		}
+		if resp.JobState != "completed" {
+			resp.ExitCode = -1
+		}
+	}()
+	resp = s.jobStatusBase(req)
 	if _, err := safeID(req.JobID); err != nil || resp.JobPlan != nil {
 		return resp
 	}

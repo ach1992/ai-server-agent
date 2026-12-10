@@ -128,7 +128,7 @@ func TestJobPlanReceiptAndIndexedOutput(t *testing.T) {
 		{"tests", "", "", "utf-8"}, {"cleanup", "", "cleanup", "utf-8"}, {"binary", "", encoded, "base64"},
 	} {
 		a := s.jobOutputBounded(Request{JobID: c.JobID, StageID: tc.id, JobStream: tc.stream, Limit: 1000})
-		if !a.OK || a.Output != tc.output || a.OutputEncoding != tc.encoding || a.EOF == nil || !*a.EOF || a.JobStage == nil || a.JobStage.ID != tc.id || a.StageEffectiveOffset == nil {
+		if !a.OK || a.Output != tc.output || a.OutputEncoding != tc.encoding || a.EOF == nil || !*a.EOF || a.JobStage == nil || a.JobStage.ID != tc.id || a.StageEffectiveOffset == nil || a.NextOffset == nil || a.BytesSeen != *a.NextOffset-*a.StageEffectiveOffset || a.BytesReturned != a.BytesSeen || a.ExitCode != -1 {
 			t.Fatalf("stage output %s %+v", tc.id, a)
 		}
 	}

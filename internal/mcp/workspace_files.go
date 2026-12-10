@@ -99,7 +99,7 @@ func (s *Server) registerWorkspaceFileTools() {
 		return s.responseWindowResult(resp)
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
-		Name: "workspace_write", Description: "Create or replace one regular aiworker source file with must_not_exist or exact file_version. No symlinks, implicit Git commit or silent overwrite.",
+		Name: "workspace_write", Description: "Create or replace one regular aiworker source file with must_not_exist or exact file_version. No symlinks, implicit Git commit or silent overwrite. file_changed/file_exists are conflicts: read fresh state and reconcile rather than replay stale content.",
 		Annotations: annotations(false, true, false, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input WorkspaceWriteInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "workspace_write", Workspace: input.Workspace, Path: input.Path, Content: input.Content, FileVersion: input.FileVersion, MustNotExist: input.MustNotExist})

@@ -97,7 +97,7 @@ func TestJobStorageLegacyAndUnusedAllocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := s.jobOutputBounded(Request{JobID: "125", Limit: 100})
-	if !r.OK || r.Output != "legacy flat output" {
+	if !r.OK || r.Output != "legacy flat output" || r.BytesSeen != int64(len("legacy flat output")) || r.BytesReturned != r.BytesSeen || r.ExitCode != -1 {
 		t.Fatalf("legacy transcript: %+v", r)
 	}
 	if err := ValidateLegacyJobStorage(s.cfg); err != nil {

@@ -933,7 +933,7 @@ func TestScratchHelpIsReadOnlyAndActionable(t *testing.T) {
 			"pressure-only off", "First release starts retention", "Omitted release flags preserve stored settings",
 			"Repeated release keeps the original release timestamp", "Zero or elapsed retention",
 			"before detachment", "cache maintenance --workspace PATH",
-			"--apply acts on ALL eligible targets", "Do not adopt old folders",
+			"--scratch-id ID", "--apply to retire only that resource", "--apply acts on ALL eligible targets", "Do not adopt old folders",
 		} {
 			if !strings.Contains(out.String(), cue) {
 				t.Errorf("scratch help missing decision or invocation cue %q", cue)
@@ -966,4 +966,61 @@ func TestScratchHelpIsReadOnlyAndActionable(t *testing.T) {
 		t.Fatalf("help with workspace: exit=%d stderr=%q", code, stderr.String())
 	}
 	absent(t, filepath.Join(workspace, scratchRootName))
+}
+
+func TestTargetedScratchMaintenance(t *testing.T) {
+	now := time.Now()
+	s, o := scratchFixture(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	target := newScratch(t, s, now, 0, false)
+	peer := newScratch(t, s, now, 0, false)
+	open := newScratch(t, s, now, 0, false)
+	pinned := newScratch(t, s, now, 0, false)
+	for _, v := range []scratchView{target, peer, open, pinned} {
+		fixtureWrite(t, filepath.Join(v.Path, "artifact"), []byte("fixture"))
+	}
+	for _, v := range []scratchView{target, peer, pinned} {
+		scratchChange(t, s, v.ID, "release", now)
+	}
+	scratchChange(t, s, pinned.ID, "pin", now)
+	ordinary := filepath.Join(o.workspace, "ordinary", "keep")
+	fixtureWrite(t, ordinary, []byte("ordinary"))
+	// A separately eligible native cache must not even be visited.
+	shared := filepath.Join(home, "go-build")
+	t.Setenv("GOCACHE", shared)
+	fixtureWrite(t, filepath.Join(shared, "README"), []byte("This directory holds cached build artifacts from the Go build system.\n"))
+	hashed := filepath.Join(shared, "aa", "aa"+strings.Repeat("3", 62)+"-d")
+	fixtureWrite(t, hashed, bytes.Repeat([]byte{1}, 2<<20))
+	ageFixture(t, shared, now.Add(-10*24*time.Hour))
+	check := func(id, want string, apply bool) {
+		t.Helper()
+		o.scratchID, o.apply = id, apply
+		r, err := maintain(now, home, o, idle)
+		if err != nil || r.ScratchID != id || r.Managed != nil || len(r.Items) != 1 || r.Items[0].ResourceID != id || r.Items[0].Status != want {
+			t.Fatalf("target %s: %+v %v", id, r, err)
+		}
+	}
+	check(target.ID, "eligible", false)
+	present(t, target.Path)
+	check(open.ID, "retained", true)
+	check(pinned.ID, "retained", true)
+	check(target.ID, "cleaned", true)
+	absent(t, filepath.Dir(target.Path))
+	check(target.ID, "skipped", true)
+	for _, path := range []string{peer.Path, open.Path, pinned.Path, ordinary, hashed} {
+		present(t, path)
+	}
+	for _, selector := range []string{"", "wrong", "../escape"} {
+		if _, err := maintenanceFlags([]string{"--scratch-id=" + selector, "--apply"}, &bytes.Buffer{}); err == nil {
+			t.Fatalf("invalid selector %q could fall back to global apply", selector)
+		}
+	}
+	if parsed, err := maintenanceFlags([]string{"--scratch-id=" + peer.ID}, &bytes.Buffer{}); err != nil || parsed.scratchID != peer.ID || parsed.apply {
+		t.Fatalf("targeted preview flags: %+v %v", parsed, err)
+	}
+	o.workspace = t.TempDir()
+	check(target.ID, "skipped", true)
+	absent(t, filepath.Join(o.workspace, scratchRootName))
 }

@@ -439,7 +439,7 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Observe/reconcile job or artifact. ok is observation success; completed needs exit evidence, stopped is verified, unknown is inconclusive. Plans: counts or stage_id/limit receipts. artifact_available is non-process data.", Annotations: annotations(false, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Observe/reconcile job or artifact. ok is observation success; job_state identifies lifecycle (on compatible executors), legacy status/output retain native evidence. completed needs exit evidence; exit_code=-1 when no numeric job exit applies, stopped is verified, unknown is inconclusive. Plans: counts or stage_id/limit receipts. artifact_available is non-process data.", Annotations: annotations(false, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobStatusInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			action := "job_status"
 			if input.StageID != "" || input.After != 0 || input.Limit != 0 {
@@ -452,7 +452,7 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_output", Description: "Read job/artifact bytes; Bash merges streams, program stderr is separate. Follow next_offset; retention_truncated means loss. stage_id selects plan output. EOF can be current end, not job completion; use job_status.", Annotations: annotations(true, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_output", Description: "Read job/artifact bytes; Bash merges streams, program stderr is separate. bytes_seen/bytes_returned count raw bytes in this window, current_end is the logical stream end. Follow next_offset; retention_truncated means loss. stage_id selects plan output. EOF can be current end, not job completion; use job_status for exit evidence.", Annotations: annotations(true, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobOutputInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			action := "job_output"
 			if input.StageID != "" {

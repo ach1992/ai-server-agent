@@ -1126,6 +1126,27 @@ func verifiedJobStopResponse(jobID string) Response {
 		BytesSeen: int64(len(detail)), BytesReturned: int64(len(detail))}
 }
 
+// A native unit observation can establish activity, never a terminal
+// command exit. Use exact property values rather than substring matches.
+func jobLifecycle(r Response) string {
+	if !r.OK {
+		return "unknown"
+	}
+	switch r.Status {
+	case "accepted", "running", "completed", "stopped", "unknown", "artifact_available":
+		return r.Status
+	}
+	if !r.Truncated {
+		for _, line := range strings.Split(r.Status, "\n") {
+			switch line {
+			case "ActiveState=active", "ActiveState=activating", "ActiveState=deactivating":
+				return "running"
+			}
+		}
+	}
+	return "unknown"
+}
+
 func terminalJobResponse(status, jobID string) Response {
 	if status == jobStatusUnknown || status == jobStatusStopped {
 		return unknownJobLaunchResponse(jobID, "persistent job ended without a trusted terminal exit status; completion cannot be proven")
@@ -1878,6 +1899,8 @@ func jobStateError(code string, err error) Response {
 
 func (s *Server) jobOutputBounded(req Request) (resp Response) {
 	defer func() {
+		// A byte-window observation is not a process-exit observation.
+		resp.ExitCode = -1
 		if resp.OK {
 			// Legacy flat transcripts also need a recovery identity in
 			// every returned window, not just the original launch result.
@@ -1977,7 +2000,7 @@ func (s *Server) jobOutputBounded(req Request) (resp Response) {
 		}
 		output, encoding := encodeOutputBytes(raw)
 		next := effective + want
-		return Response{OK: true, JobID: id, JobStage: &receipt, Output: output, OutputEncoding: encoding, BytesReturned: want,
+		return Response{OK: true, JobID: id, JobStage: &receipt, Output: output, OutputEncoding: encoding, BytesSeen: int64(len(raw)), BytesReturned: int64(len(raw)),
 			RequestedOffset: requested, Offset: int64Ptr(requested), StageEffectiveOffset: int64Ptr(effective), AvailableFromOffset: available, CurrentEnd: end, NextOffset: int64Ptr(next),
 			EOF: boolPtr(final && next >= end), RetentionTruncated: max(requested, start) < available}
 	}
@@ -2008,6 +2031,7 @@ func (s *Server) jobOutputBounded(req Request) (resp Response) {
 		OK:                  true,
 		Output:              output,
 		OutputEncoding:      encoding,
+		BytesSeen:           int64(len(raw)),
 		BytesReturned:       int64(len(raw)),
 		JobID:               id,
 		RequestedOffset:     requested,
@@ -2037,6 +2061,7 @@ func readLegacyJobOutput(f *os.File, size, requested int64, limit int) Response 
 		OK:                  true,
 		Output:              output,
 		OutputEncoding:      encoding,
+		BytesSeen:           int64(len(raw)),
 		BytesReturned:       int64(len(raw)),
 		RequestedOffset:     requested,
 		AvailableFromOffset: 0,

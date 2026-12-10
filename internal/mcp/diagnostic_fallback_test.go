@@ -234,3 +234,32 @@ func TestDiagnosticTextFallbackNeverClipsValidatedRecoveryIDs(t *testing.T) {
 		t.Fatalf("invalid identity was presented as recoverable: %q", out)
 	}
 }
+
+func TestWorkspaceConflictKeepsMCPToolErrorAndNativeClassification(t *testing.T) {
+	resp := executor.Response{Error: "destination has changed", ErrorCode: "file_changed",
+		ReasonCode: "file_changed", ErrorClass: "conflict", ExitCode: -1, RequestID: "req-conflict"}
+	result, structured, err := responseResult(resp)
+	if err != nil || !result.IsError || structured.OK || structured.ErrorClass != "conflict" || structured.ExitCode != -1 {
+		t.Fatalf("conflict envelope %+v %+v %v", result, structured, err)
+	}
+	for _, want := range []string{`"error_code":"file_changed"`, `"error_class":"conflict"`, `"exit_code":-1`, "req-conflict"} {
+		if !strings.Contains(result.Content[0].(*mcpsdk.TextContent).Text, want) {
+			t.Fatalf("missing conflict evidence %s: %+v", want, result)
+		}
+	}
+}
+
+func TestJobStatusTextFallbackPreservesLifecycle(t *testing.T) {
+	resp := executor.Response{OK: true, JobID: "123", JobState: "running",
+		Status: "ActiveState=active", ExitCode: -1, Output: strings.Repeat("diagnostic", 4096)}
+	result, structured, err := responseResultWithLimit(resp, 4096)
+	if err != nil || result.IsError || structured.JobState != "running" || structured.ExitCode != -1 {
+		t.Fatalf("job lifecycle fallback %+v %+v %v", result, structured, err)
+	}
+	text := result.Content[0].(*mcpsdk.TextContent).Text
+	for _, want := range []string{`job_state="running"`, `job_id="123"`, "exit_code=-1", "ActiveState=active"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %s: %s", want, text)
+		}
+	}
+}

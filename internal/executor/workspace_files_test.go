@@ -51,7 +51,7 @@ func TestWorkerFileReadWritePreconditionsAndNonText(t *testing.T) {
 	if !second.OK || second.FileVersion == first.FileVersion {
 		t.Fatalf("replace: %+v", second)
 	}
-	if stale := writeWorkerWorkspaceFile(op); stale.OK || stale.ErrorCode != "file_changed" {
+	if stale := writeWorkerWorkspaceFile(op); stale.OK || stale.ErrorCode != "file_changed" || stale.ErrorClass != "conflict" || stale.ExitCode != -1 {
 		t.Fatalf("stale overwrite: %+v", stale)
 	}
 	op.Action = "workspace_read"

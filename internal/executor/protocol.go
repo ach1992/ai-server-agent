@@ -167,6 +167,7 @@ type Response struct {
 	JSONStatus                   string                     `json:"json_status,omitempty"`
 	Approval                     interface{}                `json:"approval,omitempty"`
 	JobID                        string                     `json:"job_id,omitempty"`
+	JobState                     string                     `json:"job_state,omitempty"`
 	JobStream                    string                     `json:"job_stream,omitempty"`
 	JobPlan                      *JobPlanStatus             `json:"job_plan,omitempty"`
 	JobStage                     *JobStageReceipt           `json:"job_stage,omitempty"`

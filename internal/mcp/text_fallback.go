@@ -110,6 +110,9 @@ func diagnosticTextFallback(resp executor.Response, maxBytes int) string {
 	if resp.ProcessStarted != nil {
 		add(fmt.Sprintf(" process_started=%t signal=%d", *resp.ProcessStarted, resp.Signal))
 	}
+	if resp.JobState != "" {
+		addQuoted("job_state", resp.JobState, 32)
+	}
 	addQuoted("status", resp.Status, 80)
 	addQuoted("error_code", resp.ErrorCode, 80)
 	addQuoted("reason_code", resp.ReasonCode, 80)
