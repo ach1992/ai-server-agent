@@ -562,15 +562,27 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 		r.ErrorClass = "data"
 	}
 	r.ReasonCode = r.ErrorCode
+	r, aborted = s.captureLocalMCPReply(ctx, e, reply, r)
+	return r
+}
+
+// The observed reply header owns the native outcome. A zero-length body is
+// already fully delivered, even if the request deadline expires immediately
+// after the header is read. Nonempty bodies retain the existing capture and
+// incomplete-delivery contract; the bool reports loss of stream framing.
+func (s *Server) captureLocalMCPReply(ctx context.Context, e *stdioSession, reply localMCPWorkerReply, r Response) (Response, bool) {
 	capture := newSyncOutputCapture(s)
+	if reply.PayloadBytes == 0 {
+		applyOutputResult(&r, capture.preview.Result())
+		return r, false
+	}
 	capture.ctx = ctx
 	budget := s.cfg.EffectiveRuntime().TextFallbackBytes
 	// The helper has already obtained the downstream outcome. A storage or
 	// framing error cannot retroactively erase that observation. Only a
 	// fully consumed body leaves the session framing reusable.
-	incomplete := func(cause error, code string, copied int64, framingLost bool) Response {
+	incomplete := func(cause error, code string, copied int64, framingLost bool) (Response, bool) {
 		if framingLost {
-			aborted = true
 			e.mu.Lock()
 			e.localMCP.uncertain = true
 			e.mu.Unlock()
@@ -595,7 +607,7 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 		if framingLost {
 			r.OperatorHint += " Session framing is incomplete; close this exact session and reopen explicitly if needed."
 		}
-		return r
+		return r, framingLost
 	}
 	if reply.PayloadBytes > capture.max {
 		return incomplete(fmt.Errorf("downstream reply exceeds configured synchronous retention (%d bytes)", capture.max), "output_limit_exceeded", 0, true)
@@ -611,13 +623,11 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 		return incomplete(err, "output_capture_unavailable", copied, true)
 	}
 	applyOutputResult(&r, capture.preview.Result())
-	if reply.PayloadBytes > 0 {
-		setProgramJSONResult(&r)
-	}
+	setProgramJSONResult(&r)
 	// A downstream response is data, not a process exit. Keep the
 	// existing spool identity, but publish it as a non-process artifact.
 	// The preview was already captured while reading the helper pipe.
-	capture.artifact = reply.PayloadBytes > 0
+	capture.artifact = true
 	if err := capture.Finish(&r, budget); err != nil {
 		return incomplete(err, "output_capture_unavailable", copied, false)
 	} else if r.JobID != "" {
@@ -638,5 +648,5 @@ func (s *Server) localMCPExchange(ctx context.Context, e *stdioSession, request 
 			r.OperatorHint = "Complete downstream JSON retained as a non-process artifact. Use job_output with job_id, offset=0 and a bounded limit; continue using next_offset. Do not repeat the downstream call to recover its result."
 		}
 	}
-	return r
+	return r, false
 }

@@ -29,6 +29,7 @@ type TerminalReadInput struct {
 	Cursor       uint64 `json:"cursor,omitempty" jsonschema:"Last successfully consumed output cursor; zero reads from available beginning"`
 	Limit        int    `json:"limit,omitempty" jsonschema:"Bounded decoded output bytes 4096..32768; default 8192"`
 	WaitMS       int    `json:"wait_ms,omitempty" jsonschema:"Optional 0..2000 milliseconds to wait for NEW terminal output at the supplied latest cursor; default 0 reads immediately; at most one waiting reader per session, does not block terminal writes or close"`
+	EventsOnly   bool   `json:"events_only,omitempty" jsonschema:"Opt in to compact terminal_events data_base64 in cursor order, omitting duplicate aggregate output only when verified; default returns both"`
 }
 type TerminalWriteInput struct {
 	SessionEpoch string `json:"session_epoch,omitempty" jsonschema:"Per-attachment output/control epoch from terminal_open/reconnect; reject stale epochs after executor restart"`
@@ -60,7 +61,7 @@ func (s *Server) registerTerminalTools() {
 		return s.responseResult(resp)
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
-		Name: "terminal_read", Description: "Read incremental base64 PTY output with next_cursor, retention_truncated and disconnected markers; optional wait_ms=0..2000 waits once for new output without blocking terminal writes. The process may still run.",
+		Name: "terminal_read", Description: "Read incremental base64 PTY output; consume next_cursor, retention_truncated and disconnected markers. Optional events_only avoids duplicate aggregate output; decode each event once in cursor order. Default returns both. wait_ms=0..2000 waits once without blocking writes. The process may still run.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, input TerminalReadInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		// An old Executor silently discards unknown request fields. Validate
@@ -88,6 +89,9 @@ func (s *Server) registerTerminalTools() {
 		// the exact read input and can preserve it without inventing state.
 		if resp.OK && resp.RequestedCursor == nil && resp.SessionEpoch != "" && resp.SessionEpoch == input.SessionEpoch {
 			resp.RequestedCursor = &input.Cursor
+		}
+		if input.EventsOnly {
+			return terminalEventsOnlyResult(resp, s.cfg.EffectiveRuntime().TextFallbackBytes)
 		}
 		return s.responseResult(resp)
 	})

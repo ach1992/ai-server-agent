@@ -280,3 +280,17 @@ func TestRuntimeSessionPageTextFallback(t *testing.T) {
 		t.Fatalf("session page fallback lost recovery instructions or typed page: %s", out)
 	}
 }
+
+func TestRuntimeSessionSingleLongWorkspaceFallbackKeepsHandle(t *testing.T) {
+	id := "stdio_00000000000000000000000000000001"
+	resp := executor.Response{OK: true, Status: "observed", RuntimeEntries: []executor.RuntimeEntry{{Kind: "browser", ID: id, Workspace: "/workspace/" + strings.Repeat("x/", 2040), Status: "active"}}}
+	result, structured, err := responseResultWithLimit(resp, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := result.Content[0].(*mcpsdk.TextContent).Text
+	if len(out) > 4096 || !strings.Contains(out, "runtime page omitted") || !strings.Contains(out, fmt.Sprintf("session_id=%q", id)) || !strings.Contains(out, "original exact workspace") ||
+		structured.RuntimeEntries[0] != resp.RuntimeEntries[0] {
+		t.Fatalf("single oversized recovery handle lost: %s", out)
+	}
+}

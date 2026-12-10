@@ -35,7 +35,7 @@ func TestTerminalMCPAuthorizationEpochForwarding(t *testing.T) {
 	listenerErr := make(chan error, 1)
 	go func() {
 		defer close(received)
-		for n := 0; n < 7; n++ {
+		for n := 0; n < 8; n++ {
 			conn, err := ln.Accept()
 			if err != nil {
 				listenerErr <- err
@@ -49,7 +49,14 @@ func TestTerminalMCPAuthorizationEpochForwarding(t *testing.T) {
 				return
 			}
 			received <- req
-			_ = json.NewEncoder(conn).Encode(executor.Response{OK: true, Status: "wire_proof", ReadWaitSupported: req.Action == "terminal_read" && req.WaitMS > 0})
+			reply := executor.Response{OK: true, Status: "wire_proof", ReadWaitSupported: req.Action == "terminal_read" && req.WaitMS > 0}
+			if req.Action == "terminal_read" {
+				reply.SessionID, reply.SessionEpoch = req.SessionID, req.SessionEpoch
+				reply.RequestedCursor, reply.NextCursor = &req.Cursor, req.Cursor+1
+				reply.Output, reply.OutputEncoding, reply.BytesReturned, reply.BytesSeen = "YWJj", "base64", 3, 3
+				reply.TerminalEvents = []executor.TerminalOutputEvent{{Cursor: req.Cursor + 1, PaneID: "%0", Data: "YWJj"}}
+			}
+			_ = json.NewEncoder(conn).Encode(reply)
 			_ = conn.Close()
 		}
 	}()
@@ -98,6 +105,7 @@ func TestTerminalMCPAuthorizationEpochForwarding(t *testing.T) {
 	}{
 		{"terminal_open", map[string]any{"columns": 80, "rows": 24}},
 		{"terminal_read", map[string]any{"limit": 8192, "cursor": uint64(0), "wait_ms": 350}},
+		{"terminal_read", map[string]any{"limit": 8192, "cursor": uint64(0), "wait_ms": 350, "events_only": true}},
 		{"terminal_write", map[string]any{"content": largePaste}},
 		{"terminal_interrupt", nil},
 		{"terminal_resize", map[string]any{"columns": 65, "rows": 20}},
@@ -121,6 +129,21 @@ func TestTerminalMCPAuthorizationEpochForwarding(t *testing.T) {
 		}
 		if result.IsError {
 			t.Fatalf("%s returned tool error: %+v", task.name, result)
+		}
+		if task.name == "terminal_read" {
+			wire, err := json.Marshal(result.StructuredContent)
+			var got executor.Response
+			if err != nil || json.Unmarshal(wire, &got) != nil || len(got.TerminalEvents) != 1 ||
+				got.TerminalEvents[0].Data != "YWJj" || got.NextCursor != 1 || got.BytesReturned != 3 {
+				t.Fatalf("terminal MCP lost native event bytes: %s %v", wire, err)
+			}
+			want := "YWJj"
+			if task.extra["events_only"] == true {
+				want = ""
+			}
+			if got.Output != want {
+				t.Fatalf("default/opt-in aggregate contract: %s", wire)
+			}
 		}
 		select {
 		case req, ok := <-received:
