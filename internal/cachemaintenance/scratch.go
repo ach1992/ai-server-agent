@@ -951,6 +951,10 @@ const ScratchUsageHint = "For disposable build/test output across calls, see " +
 
 const scratchUsage = "usage: ai-server-agent scratch [create|list|status|run|release|resume|pin|unpin] --workspace PATH ..."
 
+const scratchReleaseTimingHelp = `First release starts retention. Omitted release flags preserve stored settings.
+Repeated release keeps the original release timestamp. Zero or elapsed retention
+can make the resource eligible on the next maintenance pass.`
+
 func printScratchHelp(w io.Writer) {
 	fmt.Fprintf(w, `%s
 
@@ -974,8 +978,9 @@ Run supplies AI_SERVER_AGENT_SCRATCH and holds a cooperating foreground lease;
 
 Copy required evidence out or pin it. Release only after all consumers finish;
 disconnect or elapsed time is not completion, and detached native consumers
-are not fully tracked. Retention starts at release (default %s; 0s: next
-eligible pass). Pressure-only also requires pressure before retirement begins.
+are not fully tracked. Creation defaults: retention %s, pressure-only off.
+%s
+Pressure-only also requires pressure before retirement begins.
 Resume reopens released work before detachment. Pin prevents reclamation;
 unpin removes that protection, not other eligibility conditions. Preserve
 unknown or busy state. If retirement is partial, pin and recover needed
@@ -986,7 +991,7 @@ ai-server-agent cache maintenance --workspace PATH for a read-only preview.
 --apply acts on ALL eligible targets, including native caches, not one ID.
 Do not adopt old folders. Keep needed source, credentials, backups and databases
 outside disposable payloads. See each action's --help for its flags.
-`, scratchUsage, scratchDefaultRetain)
+`, scratchUsage, scratchDefaultRetain, scratchReleaseTimingHelp)
 }
 
 // Scratch uses the existing worker CLI/Job transports; no new MCP family
@@ -1020,9 +1025,20 @@ func RunScratch(args []string, stdout, stderr io.Writer) int {
 	default:
 		return fail(errors.New("unknown scratch action; see " + ScratchHelpCommand))
 	}
-	if action == "create" || action == "release" {
-		f.DurationVar(&retain, "retain", scratchDefaultRetain, "retention after explicit release (0s: next eligible pass)")
-		f.BoolVar(&pressureOnly, "pressure-only", false, "clean only under configured filesystem pressure")
+	switch action {
+	case "create":
+		f.DurationVar(&retain, "retain", scratchDefaultRetain, "initial retention after explicit release (0s: next eligible pass)")
+		f.BoolVar(&pressureOnly, "pressure-only", false, "clean only under configured filesystem pressure (off unless enabled)")
+	case "release":
+		// Omitted flags are not applied: Visit below supplies only explicit
+		// overrides. Use zero parser placeholders, not misleading defaults
+		// in flag help for settings whose values belong to the resource.
+		f.DurationVar(&retain, "retain", 0, "override stored retention (omit to preserve; 0s: next eligible pass)")
+		f.BoolVar(&pressureOnly, "pressure-only", false, "override stored pressure-only policy (omit to preserve; use =false to disable)")
+		f.Usage = func() {
+			fmt.Fprintf(f.Output(), "Usage of %s:\n%s\n", f.Name(), scratchReleaseTimingHelp)
+			f.PrintDefaults()
+		}
 	}
 	if action == "run" {
 		f.BoolVar(&tmpdir, "tmpdir", false, "also set command-local TMPDIR and GOTMPDIR")

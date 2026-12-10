@@ -362,7 +362,7 @@ func (s *Server) commandTimeoutMS() int64 {
 func (s *Server) commandTimeoutDescription() string {
 	// Tool metadata is part of the client contract. The value advertised to
 	// the model must match the timeout effective for this Agent instance.
-	return fmt.Sprintf("Sync limited to %d seconds (operator-configured, default 300 seconds, supported 10..1800 seconds); start_job for longer/high-output work.", s.cfg.EffectiveRuntime().CommandTimeoutSeconds)
+	return fmt.Sprintf("Sync limited to %d seconds (operator-configured, default 300 seconds, supported 10..1800 seconds).", s.cfg.EffectiveRuntime().CommandTimeoutSeconds)
 }
 
 func (s *Server) registerTools() {
@@ -380,7 +380,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "run_command",
-		Description: "Worker Bash (aiworker, not root); workspace CWD defaults to configured workspace root. May modify files/external systems; task-local TMPDIR/GOTMPDIR. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription(),
+		Description: "Worker Bash (aiworker, not root); workspace CWD defaults to configured workspace root. May modify files/external systems; task-local TMPDIR/GOTMPDIR. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription() + " Use start_job for longer/high-output work.",
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RunInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "run", Command: input.Command, Workspace: input.Workspace, TimeoutMS: s.commandTimeoutMS()})
@@ -395,7 +395,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "run_root_command",
-		Description: "Run root Bash for authorized host administration. Optional credential_ref passes a same-host protected secret on fd 3; Bash must read fd 3, not put it in argv or script stdin. Native diagnostics remain available with targeted secret redaction. " + s.commandTimeoutDescription() + " High-risk or destructive commands may return approval_required; obtain explicit user consent and pass approval=true.",
+		Description: "Run root Bash for authorized host administration. Optional credential_ref passes a same-host protected secret on fd 3; Bash must read fd 3, not put it in argv or script stdin. Native diagnostics remain available with targeted secret redaction. " + s.commandTimeoutDescription() + " For longer/high-output Bash without credential_ref use start_job(root=true); protected credential execution is synchronous only. High-risk or destructive commands may return approval_required; obtain explicit user consent and pass approval=true.",
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RootRunInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "run", Command: input.Command, Root: true, CredentialRef: input.CredentialRef, Approval: input.Approval, TimeoutMS: s.commandTimeoutMS()})
@@ -407,7 +407,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "start_job",
-		Description: "Start a persistent worker task or labeled service across disconnects: Bash, argv or ordered worker plan; task-local TMPDIR/GOTMPDIR. Root: existing authorization, no worker CWD. Recover same operation_id; launch is not readiness. " + cachemaintenance.ScratchUsageHint,
+		Description: "Start a persistent worker task or labeled service across disconnects: Bash, argv or ordered worker plan; task-local TMPDIR/GOTMPDIR. Root: existing authorization, no worker CWD. No credential_ref. Recover same operation_id; launch is not readiness. " + cachemaintenance.ScratchUsageHint,
 		InputSchema: programSchema[StartJobInput](),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input StartJobInput) (*mcpsdk.CallToolResult, executor.Response, error) {

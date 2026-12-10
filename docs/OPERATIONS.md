@@ -610,11 +610,12 @@ detached consumer still needs the resource. Uncoordinated native processes
 are not globally tracked; observed worker cwd/exe and the cooperating lease
 are conservative safeguards, not a proof of global quiescence.
 
-Release starts the per-resource retention interval (default 24h; configurable
-with `--retain` at create or release, including `0s` for the next eligible
-pass). `--pressure-only` additionally requires the existing maintenance
-pressure trigger before committing retirement; it may be changed explicitly
-at release. A previously committed retirement may finish after pressure
+Creation defaults to 24h retention and pressure-only off. First release starts
+the per-resource retention interval. Omitted release flags preserve the stored
+settings; explicit `--retain` and `--pressure-only=true|false` may override
+them. Zero or already elapsed retention can make a released resource eligible
+on the next maintenance pass. Pressure-only additionally requires the existing
+maintenance pressure trigger before committing retirement. A previously committed retirement may finish after pressure
 clears, even if interrupted before detaching the payload. Pin still prevents
 cleanup, and resume can cancel an undetached intent. Repeated release does
 not reset the original completion time. `pin`/`unpin` preserve or

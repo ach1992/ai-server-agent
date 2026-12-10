@@ -39,7 +39,7 @@ func programSchema[T any]() *jsonschema.Schema {
 func (s *Server) registerProgramTool() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:         "run_program",
-		Description:  "Exact argv as aiworker or authorized root, no shell expansion; text/JSON/base64 stdin. Root: existing approval policy; credential_ref on private fd 3. Separate stdout/stderr; job_output recovery. Bash: run_command/run_root_command. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription(),
+		Description:  "Exact argv as aiworker or authorized root, no shell expansion; text/JSON/base64 stdin. Root: existing approval policy; credential_ref on private fd 3. Separate stdout/stderr; job_output recovery. Bash: run_command/run_root_command. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription() + " For longer/high-output argv without credential_ref use start_job (root=true for root; job_output instead of parse_json). Protected credential execution is synchronous only.",
 		InputSchema:  programSchema[RunProgramInput](),
 		OutputSchema: programSchema[executor.Response](),
 		Annotations:  annotations(false, true, false, true),

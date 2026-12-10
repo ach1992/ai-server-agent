@@ -16,7 +16,7 @@ type LocalMCPInput struct {
 func (s *Server) registerLocalMCPTool() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:         "local_mcp",
-		Description:  "Use an independently installed downstream MCP server as aiworker. open selects a stdio executable/argv or local HTTP/Unix socket; sessions/status inspect owned connections with transport and server-declared name; status returns bounded native stderr diagnostics; list_tools returns live definitions and cursor; call uses exact tool and JSON arguments; close disconnects. No implicit install or replay. Downstream results retain their own application status; recover large JSON via job_output. " + s.commandTimeoutDescription(),
+		Description:  "Use an independently installed downstream MCP server as aiworker. open selects a stdio executable/argv or local HTTP/Unix socket; sessions/status inspect owned connections with transport and server-declared name; status returns bounded native stderr diagnostics; list_tools returns live definitions and cursor; call uses exact tool and JSON arguments; close disconnects. No implicit install or replay. Downstream results retain their own application status; recover large JSON via job_output. " + s.commandTimeoutDescription() + " No start_job equivalent for session/tool calls; reconcile uncertain effects via status and downstream state.",
 		InputSchema:  programSchema[LocalMCPInput](),
 		OutputSchema: programSchema[executor.Response](),
 		Annotations:  annotations(false, true, false, true),
