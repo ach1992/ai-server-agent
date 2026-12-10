@@ -210,11 +210,12 @@ func auditUnavailableResponse(err error) Response {
 		}
 	}
 	return Response{
-		Error:      detail,
-		ReasonCode: "audit_unavailable",
-		ErrorCode:  "audit_unavailable",
-		ErrorClass: "audit",
-		Status:     "degraded_safety",
+		Error:        detail,
+		ReasonCode:   "audit_unavailable",
+		ErrorCode:    "audit_unavailable",
+		ErrorClass:   "audit",
+		Status:       "degraded_safety",
+		OperatorHint: "Inspect the native audit/storage error and Agent health; resolve the actual cause before retrying. The requested action did not start.",
 	}
 }
 

@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -19,6 +21,17 @@ const optionalAdapterManagementLock = "/run/lock/ai-server-agent/management.lock
 // separate package manager. Installation of upstream artifacts remains an
 // explicit operator step. No project or PATH-supplied executable is launched.
 func RunOptionalAdapter(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+		names := make([]string, 0, len(optionalAdapterRoles))
+		for name := range optionalAdapterRoles {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		fmt.Fprintln(stdout, optionalAdapterUsage)
+		fmt.Fprintln(stdout, "Inspect staged trees, verify profiles or inspect selected status without activating. Activate, rollback, deactivate and recover are authorized administrator lifecycle operations; no upstream installation is implicit.")
+		fmt.Fprintln(stdout, "Adapter names:", strings.Join(names, ", "))
+		return 0
+	}
 	if err := optionalAdapterCommand(args, stdout); err != nil {
 		fmt.Fprintln(stderr, "optional-adapter:", err)
 		return 2
@@ -26,9 +39,11 @@ func RunOptionalAdapter(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+const optionalAdapterUsage = "usage: ai-server-agent optional-adapter [inspect-tree PATH MAX_BYTES|verify NAME [CANDIDATE]|activate NAME CANDIDATE|rollback NAME|deactivate NAME|recover NAME|status NAME]"
+
 func optionalAdapterCommand(args []string, out io.Writer) error {
 	if len(args) < 1 {
-		return errors.New("usage: optional-adapter [inspect-tree PATH MAX_BYTES|verify NAME [CANDIDATE]|activate NAME CANDIDATE|rollback NAME|deactivate NAME|recover NAME|status NAME]")
+		return errors.New(optionalAdapterUsage)
 	}
 	switch args[0] {
 	case "inspect-tree":

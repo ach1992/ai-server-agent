@@ -81,7 +81,14 @@ func runMaintenance(args []string, stdout, stderr io.Writer) int {
 	if check {
 		args = args[1:]
 	}
-	o, err := maintenanceFlags(args, stderr)
+	helpOut := stderr
+	if helpFlag(args) {
+		helpOut = stdout
+	}
+	o, err := maintenanceFlags(args, helpOut)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2

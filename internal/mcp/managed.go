@@ -119,7 +119,7 @@ type BrowserCredentialLoginInput struct {
 
 func (s *Server) registerBrowserCredentialTool() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "browser_session_credential_login",
-		Description: "Use a protected target-service credential reference inside an existing isolated managed Playwright session; first navigate via browser_session_flow to the actual registered origin and inspect page locators. No secret argument, response or trace. Checks native guest UUID, exact page/form origin, credential expiry/revocation and a concrete success selector or URL; reports MFA/manual intervention without bypass. Do not assume preexisting Browser sessions survive chat changes. Credential-derived sessions deny further actions after expiry/revocation.",
+		Description: "Protected login in an isolated Browser session: navigate to registered origin and inspect locators via browser_session_flow. Checks guest UUID, page/form origin, expiry/revocation and success selector/URL; reports MFA/manual intervention without bypass. Private secret injection; later page evidence may be sensitive. Reconcile known sessions via browser_session_status; expiry/revocation blocks credential-derived actions.",
 		Annotations: annotations(false, true, false, true)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in BrowserCredentialLoginInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		opts := map[string]string{"username_selector": in.UsernameSelector, "secret_selector": in.SecretSelector, "submit_selector": in.SubmitSelector, "success_selector": in.SuccessSelector, "success_url": in.SuccessURL, "challenge_selector": in.ChallengeSelector, "login_error_selector": in.LoginErrorSelector}
 		data, err := json.Marshal(opts)

@@ -54,7 +54,7 @@ type WorkspaceTransferInput struct {
 func (s *Server) registerWorkspaceFileTools() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "workspace_transfer",
-		Description: "Stage binary/UTF-8 file transfers as aiworker. begin: stable transfer_key, size, SHA256, must_not_exist/file_version; chunk: <=256 KiB base64 at exact offset with SHA256. commit: <=4 MiB preparation per call; repeat the SAME handle while status=preparing. status reports progress, expiry and conflicts; abort drops uncommitted data. Staging counts against quota. If completion is uncertain, check status before retrying. No root access.",
+		Description: "Worker binary/UTF-8 file transfers. begin: stable transfer_key, size, SHA256, must_not_exist/file_version; chunk: <=256 KiB base64 at exact offset with SHA256. commit: <=4 MiB preparation/call; repeat same handle while status=preparing; published at status=committed. status: progress/expiry/conflict; abort non-publishing staging. Check status before uncertain retry. Quota applies; no root.",
 		Annotations: annotations(false, true, false, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input WorkspaceTransferInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{
@@ -89,7 +89,7 @@ func (s *Server) registerWorkspaceFileTools() {
 		return s.responseResult(resp)
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
-		Name: "workspace_read", Description: "Read bounded bytes from an aiworker workspace, not root; returns file_version. For unknown/large files use workspace_stat and explicit limit; default 1 MiB may overwhelm context. No source symlinks or Git administrative reads.",
+		Name: "workspace_read", Description: "Read bounded file bytes as aiworker, not root. Use workspace_stat/small limit for large files; follow next_offset with file_version across windows. No symlinks or Git admin reads.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input WorkspaceReadInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "workspace_read", Workspace: input.Workspace, Path: input.Path, Offset: input.Offset, Limit: input.Limit, FileVersion: input.FileVersion})

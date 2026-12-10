@@ -879,7 +879,7 @@ func TestScratchCLIReadOnlyAndOptions(t *testing.T) {
 		t.Fatalf("empty list: %d %s %s", code, out.String(), stderr.String())
 	}
 	absent(t, filepath.Join(workspace, scratchRootName))
-	if code := run("create", "--workspace", workspace, "--project", "fixture", "--retain", "5m"); code != 0 {
+	if code := run("create", "--workspace", workspace, "--project", "fixture", "--retain", "5m", "--pressure-only"); code != 0 {
 		t.Fatalf("create: %d %s", code, stderr.String())
 	}
 	var v scratchView
@@ -889,13 +889,81 @@ func TestScratchCLIReadOnlyAndOptions(t *testing.T) {
 	if code := run("release", "--workspace", workspace, "--id", v.ID); code != 0 {
 		t.Fatalf("release: %s", stderr.String())
 	}
-	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v.Record.Retain != 5*time.Minute {
-		t.Fatalf("release reset retention: %+v %v", v, err)
+	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v.Record.Retain != 5*time.Minute || !v.Record.PressureOnly {
+		t.Fatalf("first release reset stored policy: %+v %v", v, err)
 	}
+	if v.Record.Released == nil {
+		t.Fatal("first release did not establish the retention timestamp")
+	}
+	firstRelease := *v.Record.Released
 	if code := run("release", "--workspace", workspace, "--id", v.ID, "--retain=0s", "--pressure-only"); code != 0 {
 		t.Fatalf("release options: %s", stderr.String())
 	}
-	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v.Record.Retain != 0 || !v.Record.PressureOnly {
-		t.Fatalf("release options: %+v %v", v, err)
+	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v.Record.Retain != 0 || !v.Record.PressureOnly || v.Record.Released == nil || !v.Record.Released.Equal(firstRelease) {
+		t.Fatalf("release options changed original timestamp: %+v %v", v, err)
 	}
+	if code := run("release", "--workspace", workspace, "--id", v.ID); code != 0 {
+		t.Fatalf("repeated release: %s", stderr.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v.Record.Retain != 0 || !v.Record.PressureOnly || v.Record.Released == nil || !v.Record.Released.Equal(firstRelease) {
+		t.Fatalf("omitted release options or repeated release reset policy/time: %+v %v", v, err)
+	}
+	if code := run("release", "--workspace", workspace, "--id", v.ID, "--pressure-only=false"); code != 0 {
+		t.Fatalf("explicit pressure policy override: %s", stderr.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v.Record.Retain != 0 || v.Record.PressureOnly || v.Record.Released == nil || !v.Record.Released.Equal(firstRelease) {
+		t.Fatalf("explicit false changed unrelated release policy/time: %+v %v", v, err)
+	}
+}
+
+func TestScratchHelpIsReadOnlyAndActionable(t *testing.T) {
+	workspace := t.TempDir()
+	for _, arg := range []string{"--help", "-h", "help"} {
+		var out, stderr bytes.Buffer
+		if code := RunScratch([]string{arg}, &out, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("scratch %s: exit=%d stderr=%q", arg, code, stderr.String())
+		}
+		for _, cue := range []string{
+			"Ordinary", "agent_environment.workspace_dir", "create --workspace",
+			"list --workspace", "status|resume|pin|unpin", "run --workspace",
+			"-- COMMAND", "release --workspace", "AI_SERVER_AGENT_SCRATCH",
+			"reconcile the ID before creating again", "state, busy and reason",
+			"Release only after all consumers finish", "disconnect or elapsed time is not completion",
+			"Copy required evidence out or pin it", "Creation defaults: retention " + scratchDefaultRetain.String(),
+			"pressure-only off", "First release starts retention", "Omitted release flags preserve stored settings",
+			"Repeated release keeps the original release timestamp", "Zero or elapsed retention",
+			"before detachment", "cache maintenance --workspace PATH",
+			"--apply acts on ALL eligible targets", "Do not adopt old folders",
+		} {
+			if !strings.Contains(out.String(), cue) {
+				t.Errorf("scratch help missing decision or invocation cue %q", cue)
+			}
+		}
+	}
+	for _, action := range []string{"create", "list", "status", "run", "release", "resume", "pin", "unpin"} {
+		var out, stderr bytes.Buffer
+		if code := RunScratch([]string{action, "--help"}, &out, &stderr); code != 0 || stderr.Len() != 0 || !strings.Contains(out.String(), "-workspace") {
+			t.Fatalf("scratch %s --help: exit=%d stdout=%q stderr=%q", action, code, out.String(), stderr.String())
+		}
+		switch action {
+		case "create":
+			if !strings.Contains(out.String(), "(default "+scratchDefaultRetain.String()+")") || !strings.Contains(out.String(), "off unless enabled") {
+				t.Errorf("create help omits actual initial policy: %s", out.String())
+			}
+		case "release":
+			for _, cue := range []string{"First release starts retention", "Omitted release flags preserve stored settings", "Repeated release keeps the original release timestamp", "Zero or elapsed retention", "override stored retention (omit to preserve", "override stored pressure-only policy (omit to preserve", "use =false to disable"} {
+				if !strings.Contains(out.String(), cue) {
+					t.Errorf("release help missing %q: %s", cue, out.String())
+				}
+			}
+			if strings.Contains(out.String(), "(default") || strings.Contains(out.String(), scratchDefaultRetain.String()) {
+				t.Errorf("release help invents a default rather than preserving stored settings: %s", out.String())
+			}
+		}
+	}
+	var out, stderr bytes.Buffer
+	if code := RunScratch([]string{"create", "--workspace", workspace, "--help"}, &out, &stderr); code != 0 {
+		t.Fatalf("help with workspace: exit=%d stderr=%q", code, stderr.String())
+	}
+	absent(t, filepath.Join(workspace, scratchRootName))
 }

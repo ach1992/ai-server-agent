@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -104,27 +105,82 @@ func TestConfiguredSynchronousTimeoutExposedInRealMCPToolCatalog(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			// The shared timeout is an instance setting, not an interchangeable
+			// execution transport. Inspect the real schemas alongside routing cues.
+			routes := map[string][]string{
+				"run_command":      {"Use start_job for longer/high-output work"},
+				"run_root_command": {"without credential_ref use start_job(root=true)", "protected credential execution is synchronous only", "fd 3"},
+				"run_program":      {"without credential_ref use start_job", "root=true for root", "job_output instead of parse_json", "Protected credential execution is synchronous only"},
+				"local_mcp":        {"No start_job equivalent for session/tool calls", "reconcile uncertain effects via status and downstream state", "recover large JSON via job_output"},
+			}
 			found := map[string]bool{}
 			for _, tool := range tools.Tools {
-				if tool.Name != "run_command" && tool.Name != "run_root_command" {
+				cues, applies := routes[tool.Name]
+				if !applies && tool.Name != "start_job" {
+					continue
+				}
+				var schema struct {
+					Properties map[string]json.RawMessage `json:"properties"`
+				}
+				raw, err := json.Marshal(tool.InputSchema)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(raw, &schema); err != nil {
+					t.Fatal(err)
+				}
+				if tool.Name == "start_job" {
+					found[tool.Name] = true
+					if !strings.Contains(tool.Description, "No credential_ref") {
+						t.Error("start_job must disclose the lack of a protected credential channel")
+					}
+					for _, field := range []string{"credential_ref", "session_id", "tool", "parse_json"} {
+						if _, exists := schema.Properties[field]; exists {
+							t.Errorf("unexpected persistent Job field %q", field)
+						}
+					}
+					for _, field := range []string{"command", "program", "root", "approval"} {
+						if _, exists := schema.Properties[field]; !exists {
+							t.Errorf("ordinary persistent execution field %q missing", field)
+						}
+					}
 					continue
 				}
 				found[tool.Name] = true
-				for _, expected := range []string{
+				for _, expected := range append([]string{
 					fmt.Sprintf("limited to %d seconds", seconds),
-					"operator-configured", "default 300 seconds",
-					"supported 10..1800 seconds", "start_job",
-				} {
+					"operator-configured", "default 300 seconds", "supported 10..1800 seconds",
+				}, cues...) {
 					if !strings.Contains(tool.Description, expected) {
-						t.Fatalf("%s tool description does not reflect configured timeout (%d): missing %q in %q", tool.Name, seconds, expected, tool.Description)
+						t.Errorf("%s missing timeout/routing cue %q: %s", tool.Name, expected, tool.Description)
 					}
 				}
 				if strings.Contains(tool.Description, "bounded to five minutes") {
-					t.Fatalf("%s still advertises obsolete fixed five-minute timeout", tool.Name)
+					t.Errorf("%s still advertises obsolete fixed five-minute timeout", tool.Name)
+				}
+				if tool.Name != "run_command" && strings.Contains(tool.Description, "start_job for longer/high-output work") {
+					t.Errorf("%s advertises unqualified Job substitution", tool.Name)
+				}
+				if tool.Name == "local_mcp" {
+					for _, field := range []string{"session_id", "operation", "tool"} {
+						if _, exists := schema.Properties[field]; !exists {
+							t.Errorf("local_mcp missing session/tool field %q", field)
+						}
+					}
+				}
+				if tool.Name == "run_root_command" || tool.Name == "run_program" {
+					if _, exists := schema.Properties["credential_ref"]; !exists {
+						t.Errorf("%s missing existing synchronous credential reference", tool.Name)
+					}
 				}
 			}
-			if !found["run_command"] || !found["run_root_command"] {
-				t.Fatalf("tool catalog lacks command tools: %v", found)
+			for name := range routes {
+				if !found[name] {
+					t.Errorf("tool catalog lacks %s", name)
+				}
+			}
+			if !found["start_job"] {
+				t.Error("tool catalog lacks start_job")
 			}
 		})
 	}

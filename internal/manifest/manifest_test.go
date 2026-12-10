@@ -84,6 +84,9 @@ func TestBuildReportsWorkspaceFilesystemAndWorkspaceHygiene(t *testing.T) {
 		"temporary resources",
 		"prefer git worktree",
 		"Dirty, untracked, ambiguous, or unknown workspace state is not safe to delete",
+		"inventory, not full readiness",
+		"ai-server-agent cache --help",
+		"ai-server-agent scratch --help",
 	} {
 		if !strings.Contains(rules, want) {
 			t.Fatalf("rules_for_ai missing %q", want)

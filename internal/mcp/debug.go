@@ -25,34 +25,34 @@ type DebugLaunchInput struct {
 }
 type DebugOwnerInput struct {
 	Workspace string `json:"workspace" jsonschema:"Exact absolute workspace used at debug_launch"`
-	SessionID string `json:"session_id" jsonschema:"Opaque authenticated debug session ID"`
+	SessionID string `json:"session_id" jsonschema:"Opaque authenticated session ID from debug_launch"`
 }
 type DebugBreakpointsInput struct {
-	Workspace   string `json:"workspace"`
-	SessionID   string `json:"session_id"`
+	Workspace   string `json:"workspace" jsonschema:"Exact workspace used at debug_launch"`
+	SessionID   string `json:"session_id" jsonschema:"Opaque session ID from debug_launch"`
 	Path        string `json:"path" jsonschema:"Workspace-relative .go/.rs/.php/.py/.sh/.bash/.js/.mjs/.cjs or pinned TypeScript .ts; exact file_version required"`
 	FileVersion string `json:"file_version" jsonschema:"Exact current source version from workspace_stat"`
 	Lines       []int  `json:"lines" jsonschema:"1-based source lines, max 32; an empty array removes breakpoints"`
 }
 type DebugThreadInput struct {
-	Workspace string `json:"workspace"`
-	SessionID string `json:"session_id"`
-	ThreadID  int    `json:"thread_id" jsonschema:"Adapter-reported thread ID: Go/Python positive, Node/js-debug may return 0"`
+	Workspace string `json:"workspace" jsonschema:"Exact workspace used at debug_launch"`
+	SessionID string `json:"session_id" jsonschema:"Opaque session ID from debug_launch"`
+	ThreadID  int    `json:"thread_id" jsonschema:"Thread ID from debug_threads: Go/Python positive, Node/js-debug may return 0"`
 }
 type DebugFrameInput struct {
-	Workspace string `json:"workspace"`
-	SessionID string `json:"session_id"`
-	FrameID   int    `json:"frame_id" jsonschema:"Frame ID returned by debug_stack"`
+	Workspace string `json:"workspace" jsonschema:"Exact workspace used at debug_launch"`
+	SessionID string `json:"session_id" jsonschema:"Opaque session ID from debug_launch"`
+	FrameID   int    `json:"frame_id" jsonschema:"Frame ID from debug_stack"`
 }
 type DebugVariablesInput struct {
-	Workspace          string `json:"workspace"`
-	SessionID          string `json:"session_id"`
+	Workspace          string `json:"workspace" jsonschema:"Exact workspace used at debug_launch"`
+	SessionID          string `json:"session_id" jsonschema:"Opaque session ID from debug_launch"`
 	VariablesReference int    `json:"variables_reference" jsonschema:"Positive variable reference returned by debug_scopes/variables"`
 }
 type DebugEvaluateInput struct {
-	Workspace  string `json:"workspace"`
-	SessionID  string `json:"session_id"`
-	FrameID    int    `json:"frame_id"`
+	Workspace  string `json:"workspace" jsonschema:"Exact workspace used at debug_launch"`
+	SessionID  string `json:"session_id" jsonschema:"Opaque session ID from debug_launch"`
+	FrameID    int    `json:"frame_id" jsonschema:"Frame ID from debug_stack"`
 	Expression string `json:"expression" jsonschema:"Bounded expression in the selected debug language (1..512 bytes). Evaluation may execute target code and cause side effects; never automatic read-only inspection"`
 }
 
@@ -62,7 +62,7 @@ func (s *Server) registerDebugTools() {
 		return s.callDebug(ctx, executor.Request{Action: "debug_adapter_status", Language: in.Language})
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
-		Name: "debug_launch", Description: "Launch worker-only DAP for Go/Rust, bounded Bash script, PHP CLI or separately service-owned local PHP HTTP, Python, Node/TypeScript or local Chromium. PHP HTTP requires verified existing start_job Service, predeclared Xdebug Unix socket/trigger and explicit one-shot debug_http_request. Only debugger resources are owned by DAP; no remote/production/PHP-FPM/Apache or extension-host attach; Bash has no remote attach.", Annotations: annotations(false, true, false, true),
+		Name: "debug_launch", Description: "Launch worker-only DAP for Go/Rust, bounded Bash script, PHP CLI or separately service-owned local PHP HTTP, Python, Node/TypeScript or local Chromium. PHP HTTP requires verified existing start_job Service, predeclared Xdebug Unix socket/trigger and explicit one-shot debug_http_request. Set any breakpoints before debug_configure. DAP owns only debugger resources; no remote/production/PHP-FPM/Apache or extension-host attach.", Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in DebugLaunchInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		return s.callDebug(ctx, executor.Request{Action: "debug_launch", Workspace: in.Workspace, DebugProgram: in.Program, FileVersion: in.FileVersion, DebugStopOnEntry: in.StopOnEntry, Language: in.Language, DebugMode: in.Mode, JobID: in.ServiceJobID, DebugHTTPPort: in.HTTPPort, DebugHTTPTrigger: in.HTTPTrigger})
 	})
@@ -72,7 +72,7 @@ func (s *Server) registerDebugTools() {
 		return s.callDebug(ctx, executor.Request{Action: "debug_action", DebugMethod: "breakpoints", Workspace: in.Workspace, SessionID: in.SessionID, Path: in.Path, FileVersion: in.FileVersion, DebugLines: in.Lines})
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
-		Name: "debug_evaluate", Description: "Evaluate expression in stopped DAP target; may execute code or have side effects and requires user approval. Never auto-retry an uncertain outcome.", Annotations: annotations(false, true, false, true),
+		Name: "debug_evaluate", Description: "Evaluate in stopped DAP target; may execute code or cause effects. Requires user approval (client-side; no approval field). Never auto-retry uncertain effects.", Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in DebugEvaluateInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		return s.callDebug(ctx, executor.Request{Action: "debug_action", DebugMethod: "evaluate", Workspace: in.Workspace, SessionID: in.SessionID, DebugFrameID: in.FrameID, DebugExpression: in.Expression})
 	})
@@ -110,7 +110,7 @@ func (s *Server) registerDebugTools() {
 			return s.callDebug(ctx, executor.Request{Action: "debug_action", DebugMethod: item.method, Workspace: in.Workspace, SessionID: in.SessionID, DebugThreadID: in.ThreadID})
 		})
 	}
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "debug_scopes", Description: "Inspect variable scopes of a stopped Go/Rust/PHP/Python/Bash stack frame.", Annotations: annotations(true, false, true, false)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in DebugFrameInput) (*mcpsdk.CallToolResult, executor.Response, error) {
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "debug_scopes", Description: "Inspect scopes of a stopped debug stack frame.", Annotations: annotations(true, false, true, false)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in DebugFrameInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		return s.callDebug(ctx, executor.Request{Action: "debug_action", DebugMethod: "scopes", Workspace: in.Workspace, SessionID: in.SessionID, DebugFrameID: in.FrameID})
 	})
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "debug_status", Description: "Inspect debug state and actual-size DAP events (128 KiB max, explicit dropped-event count). Disconnect does not mean the debuggee exited.", Annotations: annotations(true, false, false, false)}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in DebugOwnerInput) (*mcpsdk.CallToolResult, executor.Response, error) {

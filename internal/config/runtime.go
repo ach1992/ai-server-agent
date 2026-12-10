@@ -67,10 +67,10 @@ func (r RuntimeSettings) EffectiveJobRetainedSets() int {
 var runtimeSettingSpecs = []RuntimeSettingSpec{
 	{Key: "http_read_header_timeout_seconds", Default: 10, Minimum: 2, Maximum: 120, Unit: "seconds", Description: "Time allowed for an HTTP client to send request headers; not a long-lived session lifetime"},
 	{Key: "http_idle_timeout_seconds", Default: 90, Minimum: 10, Maximum: 3600, Unit: "seconds", Description: "Idle HTTP keep-alive timeout; does not affect MCP credential or terminal session expiry"},
-	{Key: "command_timeout_seconds", Default: 300, Minimum: 10, Maximum: 1800, Unit: "seconds", Description: "Maximum synchronous worker/root command duration; use start_job for longer work"},
+	{Key: "command_timeout_seconds", Default: 300, Minimum: 10, Maximum: 1800, Unit: "seconds", Description: "Maximum synchronous command duration; use start_job for longer ordinary Bash/argv work without protected credentials. Downstream MCP calls have no equivalent Job session operation"},
 	{Key: "workspace_file_timeout_seconds", Default: 30, Minimum: 5, Maximum: 300, Unit: "seconds", Description: "Per-call worker workspace file helper timeout; large files use version-pinned windows"},
 	{Key: "text_fallback_bytes", Default: 32768, Minimum: 4096, Maximum: 262144, Unit: "bytes", Description: "Maximum serialized text-only MCP fallback; structuredContent and model context have separate budgets"},
-	{Key: "sync_output_spool_mib", Default: 64, Minimum: 8, Maximum: 1024, Unit: "MiB", Description: "Maximum complete recoverable synchronous command output; excess fails explicitly, use start_job for unbounded streams"},
+	{Key: "sync_output_spool_mib", Default: 64, Minimum: 8, Maximum: 1024, Unit: "MiB", Description: "Maximum complete recoverable synchronous command output; excess fails explicitly. Use start_job for high-output ordinary Bash/argv work without protected credentials"},
 	{Key: "transfer_staging_mib", Default: 512, Minimum: 16, Maximum: 1048576, Unit: "MiB", Description: "Cumulative declared bytes for concurrent staged worker transfers; not a permanent file-size limit"},
 	{Key: "transfer_session_ttl_seconds", Default: 3600, Minimum: 60, Maximum: 86400, Unit: "seconds", Description: "Idle lifetime for resumable worker transfers, including final status receipts"},
 	{Key: "transfer_active_sessions", Default: 8, Minimum: 1, Maximum: 64, Unit: "sessions", Description: "Maximum simultaneous durable worker transfer sessions"},

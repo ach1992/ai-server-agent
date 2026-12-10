@@ -545,7 +545,7 @@ For the current published Stable identity and assets, consult [GitHub Releases](
 
 ## Go build cache lifecycle (optional feature since Stable v0.1.23; closed #219)
 
-Use the installed binary as **`aiworker`**, or call the same commands through the Agent's normal `run_command` worker execution. This feature does **not** require the root service config, a new MCP tool, a daemon, a timer or a privileged management action. It is available in immutable Stable v0.1.23 and later compatible Agent builds, not in v0.1.22 or earlier. The Go toolchain itself is an optional prerequisite for `status` and `run`.
+Use the installed binary as **`aiworker`**, or call the same commands through the Agent's normal `run_command` worker execution. This feature does **not** require the root service config, a new MCP tool, a daemon, a timer or a privileged management action. It is available in immutable Stable v0.1.23 and later compatible Agent builds, not in v0.1.22 or earlier. The Go toolchain itself is an optional prerequisite for `status` and `run`. Discover the native decisions and policy flags with `ai-server-agent cache --help`.
 
 ```bash
 ai-server-agent cache status
@@ -567,7 +567,10 @@ The standalone `cache prune` remains manual and dry-run by default. The optional
 On builds containing this capability, use the existing worker command or Job
 transport to allocate temporary test/build output explicitly. Ordinary commands
 and worktrees do not need registration. Use the configured absolute workspace,
-not a project worktree, for the scratch store.
+not a project worktree, for the scratch store. The worker execution tools and
+environment manifest point AI clients to `ai-server-agent scratch --help`,
+which provides a read-only command and decision guide without requiring a
+pasted prompt.
 
 ```bash
 workspace=/srv/ai-workspace # substitute the configured workspace
@@ -607,11 +610,12 @@ detached consumer still needs the resource. Uncoordinated native processes
 are not globally tracked; observed worker cwd/exe and the cooperating lease
 are conservative safeguards, not a proof of global quiescence.
 
-Release starts the per-resource retention interval (default 24h; configurable
-with `--retain` at create or release, including `0s` for the next eligible
-pass). `--pressure-only` additionally requires the existing maintenance
-pressure trigger before committing retirement; it may be changed explicitly
-at release. A previously committed retirement may finish after pressure
+Creation defaults to 24h retention and pressure-only off. First release starts
+the per-resource retention interval. Omitted release flags preserve the stored
+settings; explicit `--retain` and `--pressure-only=true|false` may override
+them. Zero or already elapsed retention can make a released resource eligible
+on the next maintenance pass. Pressure-only additionally requires the existing
+maintenance pressure trigger before committing retirement. A previously committed retirement may finish after pressure
 clears, even if interrupted before detaching the payload. Pin still prevents
 cleanup, and resume can cancel an undetached intent. Repeated release does
 not reset the original completion time. `pin`/`unpin` preserve or

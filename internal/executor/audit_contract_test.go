@@ -44,6 +44,9 @@ func TestPreActionAuditFailureBlocksRunSideEffect(t *testing.T) {
 	if resp.OK || resp.ErrorCode != "audit_unavailable" || resp.Status != "degraded_safety" {
 		t.Fatalf("unexpected audit failure response: %+v", resp)
 	}
+	if !strings.Contains(resp.Error, "forced pre-action audit failure") || !strings.Contains(resp.OperatorHint, "did not start") || !strings.Contains(resp.OperatorHint, "before retrying") || resp.Retryable {
+		t.Fatalf("audit failure lost actionable pre-dispatch evidence: %+v", resp)
+	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("command side effect occurred despite missing pre-action audit; err=%v", err)
 	}

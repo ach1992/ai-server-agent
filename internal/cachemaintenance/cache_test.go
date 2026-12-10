@@ -596,3 +596,29 @@ func TestPrunePartialFailureReturnsStructuredReport(t *testing.T) {
 		t.Fatalf("failed candidate unexpectedly removed: %v", err)
 	}
 }
+
+func TestCacheHelpDoesNotAllocateOrClean(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	for _, args := range [][]string{
+		{"--help"}, {"-h"}, {"help"}, {"status", "--help"},
+		{"run", "--help"}, {"prune", "--help"}, {"maintenance", "--help"},
+	} {
+		var out, stderr bytes.Buffer
+		if code := Run(args, &out, &stderr); code != 0 || out.Len() == 0 || stderr.Len() != 0 {
+			t.Fatalf("cache %v: exit=%d stdout=%q stderr=%q", args, code, out.String(), stderr.String())
+		}
+		if len(args) == 1 {
+			for _, cue := range []string{"private GOCACHE", "marked private Go-task caches only", "not age/ownership/active leases", "configured workspace", "partial failure", ScratchHelpCommand} {
+				if !strings.Contains(out.String(), cue) {
+					t.Errorf("cache help missing %q", cue)
+				}
+			}
+		}
+	}
+	entries, err := os.ReadDir(home)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("help mutated worker HOME: %v %v", entries, err)
+	}
+}

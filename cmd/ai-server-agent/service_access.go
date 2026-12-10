@@ -33,9 +33,17 @@ type serviceCredentialFlags struct {
 	never      bool
 }
 
+const serviceCredentialUsage = "usage: service-access add --service NAME [--endpoint URI] [--kind KIND] [--secret-file ROOT_ONLY_FILE] | service-access enroll --ref svc_ID [--kind KIND] [--secret-file ROOT_ONLY_FILE]"
+
+func printServiceCredentialHelp(w io.Writer) {
+	fmt.Fprintln(w, serviceCredentialUsage)
+	fmt.Fprintln(w, "Local authorized root operator: add creates a reference and secret; enroll replaces the secret for an existing reference. Input is private operator terminal or protected root-owned file, never plaintext command arguments.")
+	fmt.Fprintln(w, "reveal --ref svc_ID: authorized human operator's real local terminal only; never via MCP. AI uses service_access references and authorized service consumers.")
+}
+
 func parseServiceCredentialFlags(argv []string) (serviceCredentialFlags, error) {
 	if len(argv) < 1 || (argv[0] != "enroll" && argv[0] != "add") {
-		return serviceCredentialFlags{}, errors.New("usage: service-access add --service NAME [--endpoint URI] [--kind KIND] [--secret-file ROOT_ONLY_FILE] | service-access enroll --ref svc_ID [--kind KIND] [--secret-file ROOT_ONLY_FILE]")
+		return serviceCredentialFlags{}, errors.New(serviceCredentialUsage)
 	}
 	mode := argv[0]
 	flags := flag.NewFlagSet("service-access "+mode, flag.ContinueOnError)
