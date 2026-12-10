@@ -567,7 +567,10 @@ The standalone `cache prune` remains manual and dry-run by default. The optional
 On builds containing this capability, use the existing worker command or Job
 transport to allocate temporary test/build output explicitly. Ordinary commands
 and worktrees do not need registration. Use the configured absolute workspace,
-not a project worktree, for the scratch store.
+not a project worktree, for the scratch store. The worker execution tools and
+environment manifest point AI clients to `ai-server-agent scratch --help`,
+which provides a read-only command and decision guide without requiring a
+pasted prompt.
 
 ```bash
 workspace=/srv/ai-workspace # substitute the configured workspace

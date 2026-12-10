@@ -899,3 +899,38 @@ func TestScratchCLIReadOnlyAndOptions(t *testing.T) {
 		t.Fatalf("release options: %+v %v", v, err)
 	}
 }
+
+func TestScratchHelpIsReadOnlyAndActionable(t *testing.T) {
+	workspace := t.TempDir()
+	for _, arg := range []string{"--help", "-h", "help"} {
+		var out, stderr bytes.Buffer
+		if code := RunScratch([]string{arg}, &out, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("scratch %s: exit=%d stderr=%q", arg, code, stderr.String())
+		}
+		for _, cue := range []string{
+			"Ordinary", "agent_environment.workspace_dir", "create --workspace",
+			"list --workspace", "status|resume|pin|unpin", "run --workspace",
+			"-- COMMAND", "release --workspace", "AI_SERVER_AGENT_SCRATCH",
+			"reconcile the ID before creating again", "state, busy and reason",
+			"Release only after all consumers finish", "disconnect or elapsed time is not completion",
+			"Copy required evidence out or pin it", scratchDefaultRetain.String(),
+			"before detachment", "cache maintenance --workspace PATH",
+			"--apply acts on ALL eligible targets", "Do not adopt old folders",
+		} {
+			if !strings.Contains(out.String(), cue) {
+				t.Errorf("scratch help missing decision or invocation cue %q", cue)
+			}
+		}
+	}
+	for _, action := range []string{"create", "list", "status", "run", "release", "resume", "pin", "unpin"} {
+		var out, stderr bytes.Buffer
+		if code := RunScratch([]string{action, "--help"}, &out, &stderr); code != 0 || stderr.Len() != 0 || !strings.Contains(out.String(), "-workspace") {
+			t.Fatalf("scratch %s --help: exit=%d stdout=%q stderr=%q", action, code, out.String(), stderr.String())
+		}
+	}
+	var out, stderr bytes.Buffer
+	if code := RunScratch([]string{"create", "--workspace", workspace, "--help"}, &out, &stderr); code != 0 {
+		t.Fatalf("help with workspace: exit=%d stderr=%q", code, stderr.String())
+	}
+	absent(t, filepath.Join(workspace, scratchRootName))
+}

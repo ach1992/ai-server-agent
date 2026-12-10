@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ach1992/ai-server-agent/internal/browser"
+	"github.com/ach1992/ai-server-agent/internal/cachemaintenance"
 	"github.com/ach1992/ai-server-agent/internal/config"
 	"github.com/ach1992/ai-server-agent/internal/credential"
 	"github.com/ach1992/ai-server-agent/internal/executor"
@@ -226,9 +227,9 @@ func instructions(cfg config.Config) string {
 	return fmt.Sprintf(`Configured workspace root is persistent.
 Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
 
-Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP); code_project_inspect=execution. Build/test: run_command or start_job with job_status/job_output. argv=run_program/local_mcp. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
+Git: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains. Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP); code_project_inspect=execution. Build/test: run_command or start_job with job_status/job_output; scratch-CLI=disposable-output. argv=run_program/local_mcp. Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY). Browser: browser_e2e (one call), browser_session_flow (cross-call), browser_run (Playwright). Choose by task; hints advisory, no blanket preflight. runtime_list passive; browser_status readiness. Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login. Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
-Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. On approval_required obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role)
+Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. approval_required: obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role)
 }
 
 func annotations(readOnly, destructive, idempotent, openWorld bool) *mcpsdk.ToolAnnotations {
@@ -361,13 +362,13 @@ func (s *Server) commandTimeoutMS() int64 {
 func (s *Server) commandTimeoutDescription() string {
 	// Tool metadata is part of the client contract. The value advertised to
 	// the model must match the timeout effective for this Agent instance.
-	return fmt.Sprintf("Synchronous execution is limited to %d seconds for this Agent (operator-configured, default 300 seconds, supported 10..1800 seconds); use start_job for longer or high-output work.", s.cfg.EffectiveRuntime().CommandTimeoutSeconds)
+	return fmt.Sprintf("Sync limited to %d seconds (operator-configured, default 300 seconds, supported 10..1800 seconds); start_job for longer/high-output work.", s.cfg.EffectiveRuntime().CommandTimeoutSeconds)
 }
 
 func (s *Server) registerTools() {
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "agent_environment",
-		Description: "Read live Agent/Executor identity and self-preservation details for safe host-wide changes. Read-only; does not grant approval.",
+		Description: "Read-only Agent/Executor identity, workspace, capabilities and self-preservation guidance; no approval grant.",
 		Annotations: annotations(true, false, true, false),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input EmptyInput) (*mcpsdk.CallToolResult, any, error) {
 		b, err := json.MarshalIndent(s.liveManifest(ctx), "", "  ")
@@ -379,7 +380,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "run_command",
-		Description: "Run Bash as aiworker (not root) with optional workspace CWD (default: configured workspace root); may modify files or external systems. The command can select its own temporary environment (TMPDIR/GOTMPDIR) without changing Agent-wide settings. " + s.commandTimeoutDescription(),
+		Description: "Worker Bash (aiworker, not root); workspace CWD defaults to configured root. May modify files/external systems; task-local TMPDIR/GOTMPDIR. " + cachemaintenance.ScratchUsageHint + " " + s.commandTimeoutDescription(),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input RunInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 		resp, err := executor.ClientCallContext(ctx, s.cfg.ExecutorSocket, s.executorToken, executor.Request{Action: "run", Command: input.Command, Workspace: input.Workspace, TimeoutMS: s.commandTimeoutMS()})
@@ -406,7 +407,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "start_job",
-		Description: "Start a persistent worker task or labeled service; survives disconnect. Bash, argv program or ordered worker plan. Task-local TMPDIR/GOTMPDIR supported. Root: existing authorization, no worker CWD. Recover with same operation_id; launch is not readiness.",
+		Description: "Start a persistent worker task or labeled service across disconnects: Bash, argv or ordered worker plan; task-local TMPDIR/GOTMPDIR. Root: existing authorization, no worker CWD. Recover same operation_id; launch is not readiness. " + cachemaintenance.ScratchUsageHint,
 		InputSchema: programSchema[StartJobInput](),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input StartJobInput) (*mcpsdk.CallToolResult, executor.Response, error) {

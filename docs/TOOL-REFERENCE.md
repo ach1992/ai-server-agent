@@ -112,6 +112,11 @@ Use `run_command` for normal development work, builds, tests, Git, project packa
 
 `/srv/ai-workspace` is persistent. Connected models are instructed to inspect and reuse existing repositories, worktrees and task environments before creating duplicates, prefer `git worktree` when another checkout of the same repository is appropriate, and never treat dirty, untracked, ambiguous or unknown workspace state as safe to delete.
 
+For explicitly disposable output that must survive across calls, discover the
+[managed scratch CLI](OPERATIONS.md#managed-disposable-work-resources) with
+`ai-server-agent scratch --help` on compatible builds. It is optional and uses
+the existing worker execution tools.
+
 ### Structured program execution
 
 For an existing program with a known argument vector, `run_program` uses the same worker identity, CWD/HOME, sanitized PATH, admission, timeout and audit machinery as `run_command`, without Bash expansion. Select `program.executable` and optional `program.args`; executable names use the worker PATH and explicit relative paths resolve against the selected workspace. At most one of `program.stdin` (text), `program.stdin_json` (arbitrary JSON value), or `program.stdin_base64` (binary) supplies standard input. For example, use `{"program":{"executable":"cat","stdin_json":{"id":9007199254740993}},"parse_json":true}`. The transport frame and OS argv constraints still apply. Set `root=true` for authorized root execution (no worker workspace), using the existing root approval policy and audit. Root may also pass a host-bound `credential_ref` on private fd 3, with the existing targeted redaction applied independently to stdout and stderr. Do not supply secrets as argv or stdin. This is not a new filesystem sandbox.

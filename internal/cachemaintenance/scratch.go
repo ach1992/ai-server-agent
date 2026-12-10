@@ -943,6 +943,52 @@ func maintainScratch(now time.Time, mounts []string, o maintenanceOptions, add f
 	}
 }
 
+// ScratchHelpCommand is the native CLI entrypoint for model-facing discovery.
+const ScratchHelpCommand = "ai-server-agent scratch --help"
+
+// ScratchUsageHint is shared by the worker tools and environment guidance.
+const ScratchUsageHint = "For disposable build/test output across calls, see " + ScratchHelpCommand + " (worker; optional)."
+
+const scratchUsage = "usage: ai-server-agent scratch [create|list|status|run|release|resume|pin|unpin] --workspace PATH ..."
+
+func printScratchHelp(w io.Writer) {
+	fmt.Fprintf(w, `%s
+
+For explicitly disposable output needed across commands or chats. Ordinary
+commands and worktrees need no registration. Use the configured absolute
+worker workspace (agent_environment.workspace_dir), not the project CWD.
+
+  create --workspace PATH [--project LABEL] [--work LABEL] [--retain DURATION] [--pressure-only]
+  list --workspace PATH [--project LABEL] [--work LABEL]
+  status|resume|pin|unpin --workspace PATH --id ID
+  run --workspace PATH --id ID [--tmpdir] -- COMMAND [ARGS...]
+  release --workspace PATH --id ID [--retain DURATION] [--pressure-only=true|false]
+
+Run as the worker, not root. Create returns JSON id/path. If its response is
+lost, list by project/work and reconcile the ID before creating again; labels
+are non-secret descriptions, not unique keys or authority. List/status are
+read-only. Check state, busy and reason, not just exit status; unfiltered
+list also reports unknown entries.
+Run supplies AI_SERVER_AGENT_SCRATCH and holds a cooperating foreground lease;
+--tmpdir additionally sets command-local TMPDIR/GOTMPDIR.
+
+Copy required evidence out or pin it. Release only after all consumers finish;
+disconnect or elapsed time is not completion, and detached native consumers
+are not fully tracked. Retention starts at release (default %s; 0s: next
+eligible pass). Pressure-only also requires pressure before retirement begins.
+Resume reopens released work before detachment. Pin prevents reclamation;
+unpin removes that protection, not other eligibility conditions. Preserve
+unknown or busy state. If retirement is partial, pin and recover needed
+files; a detached payload is not an intact workspace.
+
+Existing enabled maintenance reclaims eligible resources. Use
+ai-server-agent cache maintenance --workspace PATH for a read-only preview.
+--apply acts on ALL eligible targets, including native caches, not one ID.
+Do not adopt old folders. Keep needed source, credentials, backups and databases
+outside disposable payloads. See each action's --help for its flags.
+`, scratchUsage, scratchDefaultRetain)
+}
+
 // Scratch uses the existing worker CLI/Job transports; no new MCP family
 // or background scheduler. The maintenance CLI remains the sole cleaner.
 func RunScratch(args []string, stdout, stderr io.Writer) int {
@@ -951,11 +997,12 @@ func RunScratch(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: ai-server-agent scratch [create|list|status|run|release|resume|pin|unpin] --workspace PATH ...")
+		fmt.Fprintln(stderr, scratchUsage+"; see "+ScratchHelpCommand)
 		return 2
 	}
-	if os.Geteuid() == 0 {
-		return fail(errors.New("scratch must run as the worker, not root"))
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+		printScratchHelp(stdout)
+		return 0
 	}
 	action := args[0]
 	f := flag.NewFlagSet("scratch "+action, flag.ContinueOnError)
@@ -971,7 +1018,7 @@ func RunScratch(args []string, stdout, stderr io.Writer) int {
 	case "status", "run", "release", "resume", "pin", "unpin":
 		f.StringVar(&id, "id", "", "scratch ID from create/list")
 	default:
-		return fail(errors.New("unknown scratch action"))
+		return fail(errors.New("unknown scratch action; see " + ScratchHelpCommand))
 	}
 	if action == "create" || action == "release" {
 		f.DurationVar(&retain, "retain", scratchDefaultRetain, "retention after explicit release (0s: next eligible pass)")
@@ -980,8 +1027,19 @@ func RunScratch(args []string, stdout, stderr io.Writer) int {
 	if action == "run" {
 		f.BoolVar(&tmpdir, "tmpdir", false, "also set command-local TMPDIR and GOTMPDIR")
 	}
+	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+		f.SetOutput(stdout)
+		f.Usage()
+		return 0
+	}
 	if err := f.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
+	}
+	if os.Geteuid() == 0 {
+		return fail(errors.New("scratch must run as the worker, not root"))
 	}
 	if !filepath.IsAbs(*workspace) || retain < 0 || (action == "run" && f.NArg() == 0) || (action != "run" && f.NArg() != 0) ||
 		(action != "create" && action != "list" && !validScratchID(id)) {

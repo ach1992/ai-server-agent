@@ -106,7 +106,7 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 	if got := session.InitializeResult().ServerInfo.Version; got != ImplementationVersion() || (strings.HasSuffix(version, "-dev") && got == version) {
 		t.Fatalf("MCP initialize serverInfo.Version = %q, want truthful build identity, not stale development marker %q", got, version)
 	}
-	if got := session.InitializeResult().Instructions; got != instructions(cfg) {
+	if got := session.InitializeResult().Instructions; got != instructions(cfg) || !strings.Contains(got, "scratch-CLI=disposable-output") {
 		t.Fatalf("MCP initialize instructions did not expose server tool-routing guidance: got %q", got)
 	}
 
@@ -140,6 +140,12 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 	foundWorktreeRemove := false
 	foundWorkspaceSearch := false
 	for _, tool := range res.Tools {
+		switch tool.Name {
+		case "run_command", "run_program", "start_job":
+			if !strings.Contains(tool.Description, "ai-server-agent scratch --help") || !strings.Contains(tool.Description, "For disposable build/test output across calls") {
+				t.Fatalf("%s does not advertise the optional managed scratch workflow: %q", tool.Name, tool.Description)
+			}
+		}
 		switch tool.Name {
 		case "agent_environment":
 			foundEnvironment = true

@@ -127,7 +127,12 @@ real unprivileged removal failure/retry and interrupted retirement. The
 installed maintenance acceptance uses the actual candidate worker CLI,
 manager preview and timer oneshot to reclaim a released fixture and preserve
 a pinned fixture until explicitly unpinned. These tests do not change occupied
-Agent hosts or prove arbitrary detached native-process quiescence.
+Agent hosts or prove arbitrary detached native-process quiescence. The native
+scratch help and authenticated MCP discovery tests verify that clients can
+find the optional workflow, get actionable syntax and distinguish inspection,
+preservation, release and maintenance scope without creating resources.
+Protocol metadata delivery is not proof of every model's decision quality;
+verify the actual client catalog and representative decisions separately.
 
 The mount proof requires native util-linux user/mount namespaces and creates
 its own private namespace and temporary bind mount; no installed cache or

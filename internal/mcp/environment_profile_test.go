@@ -56,6 +56,10 @@ func TestMCPEnvironmentPurposeKeepsToolInventory(t *testing.T) {
 			if err := json.Unmarshal([]byte(out.Text), &data); err != nil {
 				t.Fatal(err)
 			}
+			rules, err := json.Marshal(data["rules_for_ai"])
+			if err != nil || !strings.Contains(string(rules), "ai-server-agent scratch --help") || !strings.Contains(string(rules), "For disposable build/test output across calls") {
+				t.Fatalf("authenticated environment does not advertise managed scratch: %s (%v)", rules, err)
+			}
 			if data["environment_profile"] != role || data["server_label"] != "Agent QA آزمایش" {
 				t.Fatalf("role and label missing from manifest: %+v", data)
 			}
