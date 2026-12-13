@@ -238,7 +238,7 @@ Choose by task; hints advisory, no blanket preflight.
 - Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
 Interpret error_code/error_class and native exit evidence rather than client error labels. For output_encoding=json, parse the returned output as JSON when present.
-Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. approval_required: obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role, cachemaintenance.ScratchUsageHint)
+Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. approval_required: obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role, cachemaintenance.ScratchLifecycleHint)
 }
 
 func annotations(readOnly, destructive, idempotent, openWorld bool) *mcpsdk.ToolAnnotations {

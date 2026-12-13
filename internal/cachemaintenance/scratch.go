@@ -1021,8 +1021,11 @@ func maintainScratch(now time.Time, mounts []string, o maintenanceOptions, add f
 // ScratchHelpCommand is the native CLI entrypoint for model-facing discovery.
 const ScratchHelpCommand = "ai-server-agent scratch --help"
 
-// ScratchUsageHint is shared by the worker tools and environment guidance.
-const ScratchUsageHint = "For disposable build/test output across calls, see " + ScratchHelpCommand + " (worker; optional). scratch run --tmpdir sets TMPDIR/GOTMPDIR; ordinary execution does not automatically set them."
+// ScratchUsageHint is shared by the worker execution tools.
+const ScratchUsageHint = "Prefer managed Scratch for disposable artifacts across calls; see " + ScratchHelpCommand + ". scratch run --tmpdir sets TMPDIR/GOTMPDIR; ordinary execution does not automatically set them."
+
+// ScratchLifecycleHint is shared by MCP instructions and environment guidance.
+const ScratchLifecycleHint = "Use workspaces for persistent project files and prefer managed Scratch for disposable artifacts. Preserve required evidence and release Scratch when no longer needed. See " + ScratchHelpCommand + "."
 
 const scratchUsage = "usage: ai-server-agent scratch [create|list|status|run|release|resume|pin|unpin] --workspace PATH ..."
 

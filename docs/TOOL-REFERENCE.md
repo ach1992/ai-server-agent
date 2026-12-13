@@ -112,10 +112,10 @@ Use `run_command` for normal development work, builds, tests, Git, project packa
 
 `/srv/ai-workspace` is persistent. Connected models are instructed to inspect and reuse existing repositories, worktrees and task environments before creating duplicates, prefer `git worktree` when another checkout of the same repository is appropriate, and never treat dirty, untracked, ambiguous or unknown workspace state as safe to delete.
 
-For explicitly disposable output that must survive across calls, discover the
-[managed scratch CLI](OPERATIONS.md#managed-disposable-work-resources) with
-`ai-server-agent scratch --help` on compatible builds. It is optional and uses
-the existing worker execution tools.
+Prefer the [managed Scratch CLI](OPERATIONS.md#managed-disposable-work-resources)
+for disposable artifacts across calls; see `ai-server-agent scratch --help`.
+Preserve required evidence and release Scratch when no longer needed. Ordinary
+commands and worktrees do not require Scratch.
 
 ### Structured program execution
 
