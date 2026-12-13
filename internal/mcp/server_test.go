@@ -106,7 +106,7 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 	if got := session.InitializeResult().ServerInfo.Version; got != ImplementationVersion() || (strings.HasSuffix(version, "-dev") && got == version) {
 		t.Fatalf("MCP initialize serverInfo.Version = %q, want truthful build identity, not stale development marker %q", got, version)
 	}
-	if got := session.InitializeResult().Instructions; got != instructions(cfg) || !strings.Contains(got, "ai-server-agent scratch --help") {
+	if got := session.InitializeResult().Instructions; got != instructions(cfg) || !strings.Contains(got, "ai-server-agent scratch --help") || !strings.Contains(got, "Use workspaces for persistent project files and prefer managed Scratch for disposable artifacts.") || !strings.Contains(got, "Preserve required evidence and release Scratch when no longer needed.") {
 		t.Fatalf("MCP initialize instructions did not expose server tool-routing guidance: got %q", got)
 	}
 
@@ -142,8 +142,8 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 	for _, tool := range res.Tools {
 		switch tool.Name {
 		case "run_command", "run_program", "start_job":
-			if !strings.Contains(tool.Description, "ai-server-agent scratch --help") || !strings.Contains(tool.Description, "For disposable build/test output across calls") || !strings.Contains(tool.Description, "scratch run --tmpdir sets TMPDIR/GOTMPDIR") || !strings.Contains(tool.Description, "ordinary execution does not automatically set them") {
-				t.Fatalf("%s does not advertise the optional managed scratch workflow: %q", tool.Name, tool.Description)
+			if !strings.Contains(tool.Description, "ai-server-agent scratch --help") || !strings.Contains(tool.Description, "Prefer managed Scratch for disposable artifacts across calls") || !strings.Contains(tool.Description, "scratch run --tmpdir sets TMPDIR/GOTMPDIR") || !strings.Contains(tool.Description, "ordinary execution does not automatically set them") {
+				t.Fatalf("%s does not advertise the preferred managed Scratch workflow: %q", tool.Name, tool.Description)
 			}
 		}
 		switch tool.Name {

@@ -57,7 +57,7 @@ func TestMCPEnvironmentPurposeKeepsToolInventory(t *testing.T) {
 				t.Fatal(err)
 			}
 			rules, err := json.Marshal(data["rules_for_ai"])
-			if err != nil || !strings.Contains(string(rules), "ai-server-agent scratch --help") || !strings.Contains(string(rules), "For disposable build/test output across calls") {
+			if err != nil || !strings.Contains(string(rules), "ai-server-agent scratch --help") || !strings.Contains(string(rules), "prefer managed Scratch for disposable artifacts") || !strings.Contains(string(rules), "Preserve required evidence and release Scratch when no longer needed") {
 				t.Fatalf("authenticated environment does not advertise managed scratch: %s (%v)", rules, err)
 			}
 			if data["environment_profile"] != role || data["server_label"] != "Agent QA آزمایش" {
