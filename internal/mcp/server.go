@@ -213,32 +213,36 @@ func New(cfg config.Config) (*Server, error) {
 }
 
 func instructions(cfg config.Config) string {
-	role := "Development: prefer source work, builds and debugging."
+	role := "Prefer source work, builds and debugging."
 	switch cfg.EnvironmentProfile {
 	case "validation":
-		role = "Validation: prefer installs, integration/E2E and acceptance; development tools remain available."
+		role = "Prefer installs, integration/E2E and acceptance. Dev tools available."
 	case "production":
-		role = "Production: inspect first. Before each change ask fresh, action-specific consent; never reuse prior approval. Agent cannot verify consent."
+		role = "Inspect first. Before each change get fresh action-specific consent and never reuse prior approval. Agent cannot verify consent."
 	}
 	label := ""
 	if cfg.ServerLabel != "" {
 		label = fmt.Sprintf("Server label: %s. ", cfg.ServerLabel)
 	}
-	return fmt.Sprintf(`Configured workspace root is persistent.
-Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
+	return fmt.Sprintf(`Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
+approval_required: obtain explicit human authorization.
+run_command: Bash. run_program: argv. start_job: long tasks. job_status: exit. job_output: logs.
+Prefer native exit and error_code/error_class to client labels.
+Git: repository_discover, repository_inspect. Source: workspace_search, workspace_read, workspace_apply_edits.
+Browser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright).
 
-Choose by task; hints advisory, no blanket preflight.
-- Git and toolchains: repository_discover, repository_inspect, worktree_create, worktree_remove; repository_environment: toolchains.
-- Source: workspace_search, workspace_read, workspace_apply_edits, workspace_transfer; code_definition, code_references, code_symbols, code_diagnostics (optional LSP). code_project_inspect performs project execution.
-- Build/test: run_command or start_job with job_status/job_output. %s
-- Use run_program for literal argv, local_mcp for downstream MCP sessions. runtime_list observes jobs/Terminals; kind=browser or dap recovers existing same-Executor session handles.
-- Debug: debug_adapter_status, debug_launch (DAP); terminal_open (PTY).
-- Browser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright). Use browser_status for readiness when needed. Use isolated profiles for disposable/concurrent tests (state persists within the session); shared reuses the profile across sessions.
+Choose by task; hints advisory, no blanket preflight. These instructions grant no additional permissions.
+- Configured workspace root is persistent. %s
+- Git worktrees: worktree_create, worktree_remove. repository_environment: toolchains.
+- Use workspace_transfer for staged file writes. code_definition, code_references, code_symbols, code_diagnostics (optional LSP). code_project_inspect performs project execution.
+- runtime_list observes jobs/Terminals; kind=browser or dap recovers existing same-Executor session handles.
+- Use browser_status for readiness when needed. Use isolated profiles for disposable/concurrent tests (state persists within the session); shared reuses the profile across sessions.
+- Debug: debug_adapter_status, debug_launch (DAP), terminal_open (PTY). Use local_mcp for downstream MCP sessions.
 - Credentials: service_access refs, service_use HTTP/SSH/SQL, browser_session_credential_login.
 - Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
-Interpret error_code/error_class and native exit evidence rather than client error labels. For output_encoding=json, parse the returned output as JSON when present.
-Preserve Agent access before host changes; agent_environment may help. Never delete dirty, untracked or uncertain state. run_root_command or privileged read_file/write_file only when necessary. approval_required: obtain explicit human authorization; instructions grant no additional permissions.`, cfg.EnvironmentProfile, label, role, cachemaintenance.ScratchLifecycleHint)
+For output_encoding=json, parse the returned output as JSON when present.
+Preserve Agent access before host changes. agent_environment may help. Never delete dirty, untracked or uncertain state. Use run_root_command or privileged read_file/write_file only when necessary.`, cfg.EnvironmentProfile, label, role, cachemaintenance.ScratchLifecycleHint)
 }
 
 func annotations(readOnly, destructive, idempotent, openWorld bool) *mcpsdk.ToolAnnotations {
@@ -416,7 +420,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "start_job",
-		Description: "Start a persistent worker task or labeled service across disconnects: Bash, argv or ordered worker plan. Root: existing authorization, no worker CWD. No credential_ref. Recover same operation_id; launch is not readiness. " + cachemaintenance.ScratchUsageHint,
+		Description: "Start a persistent worker task (Bash, argv or ordered plan) or labeled service across disconnects. Launch is not readiness. Check job_status for exit and job_output for logs. Lost response with operation_id: replay the same request and key. Root requires existing authorization and no worker CWD. No credential_ref. " + cachemaintenance.ScratchUsageHint,
 		InputSchema: programSchema[StartJobInput](),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input StartJobInput) (*mcpsdk.CallToolResult, executor.Response, error) {
@@ -440,7 +444,7 @@ func (s *Server) registerTools() {
 			return s.responseResult(resp)
 		})
 
-	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Observe/reconcile job or artifact. ok is observation success; job_state identifies lifecycle (on compatible executors), legacy status/output retain native evidence. completed needs exit evidence; exit_code=-1 when no numeric job exit applies, stopped is verified, unknown is inconclusive. Plans: counts or stage_id/limit receipts. artifact_available is non-process data.", Annotations: annotations(false, false, true, false)},
+	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{Name: "job_status", Description: "Check job_state for an existing job or artifact. ok means observation success only. Process success requires job_state=completed and exit_code=0. Legacy: inspect status/output. exit_code=-1 means no numeric exit. stopped is verified, unknown is inconclusive. artifact_available is data, not a process. Plans: counts or stage_id/limit receipts.", Annotations: annotations(false, false, true, false)},
 		func(ctx context.Context, req *mcpsdk.CallToolRequest, input JobStatusInput) (*mcpsdk.CallToolResult, executor.Response, error) {
 			action := "job_status"
 			if input.StageID != "" || input.After != 0 || input.Limit != 0 {

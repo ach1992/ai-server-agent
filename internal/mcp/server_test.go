@@ -611,6 +611,45 @@ func TestOfficialSDKCanDiscoverTools(t *testing.T) {
 	}
 }
 
+// A connected client showed only the first 512 characters of initialize
+// instructions alongside each tool. Replay that view, without limiting the
+// server response or assuming other clients have the same projection.
+func TestInstructionPreviewKeepsDecisionCues(t *testing.T) {
+	for _, tc := range []struct{ profile, label string }{
+		{"development", "Dev Server"},
+		{"validation", "Test Server"},
+		{"production", strings.Repeat("ب", 80)},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.EnvironmentProfile, cfg.ServerLabel = tc.profile, tc.label
+			if err := cfg.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			all := []rune(instructions(cfg))
+			preview := string(all[:min(512, len(all))])
+			cues := []string{
+				"Environment purpose: " + tc.profile, "Server label: " + tc.label,
+				"not an authorization boundary", "approval_required: obtain explicit human authorization",
+				"run_command: Bash", "run_program: argv", "start_job: long tasks",
+				"job_status: exit", "job_output: logs", "native exit", "error_code/error_class",
+			}
+			if tc.profile == "production" {
+				cues = append(cues, "Before each change", "fresh action-specific consent",
+					"never reuse prior approval", "Agent cannot verify consent")
+			} else {
+				cues = append(cues, "repository_discover", "repository_inspect",
+					"workspace_search", "workspace_read", "workspace_apply_edits")
+			}
+			for _, cue := range cues {
+				if !strings.Contains(preview, cue) {
+					t.Errorf("missing %q in client preview", cue)
+				}
+			}
+		})
+	}
+}
+
 func TestInstructionsRouteToolsConciselyAndPreserveSafety(t *testing.T) {
 	maxLabel := strings.TrimSpace(strings.Repeat("a ", 40)) // 79 characters, 40 words.
 	for _, tc := range []struct {
@@ -660,14 +699,13 @@ func TestInstructionsRouteToolsConciselyAndPreserveSafety(t *testing.T) {
 			"code_references",
 			"code_symbols",
 			"code_diagnostics (optional LSP)",
-			"Build/test: run_command or start_job with job_status/job_output",
 			"ai-server-agent scratch --help",
 			"code_project_inspect performs project execution",
 			"debug_adapter_status, debug_launch (DAP)",
 			"terminal_open (PTY)",
 			"browser_e2e (one call)",
 			"browser_session_open followed by browser_session_flow (cross-call)",
-			"run_program for literal argv, local_mcp for downstream MCP sessions",
+			"local_mcp for downstream MCP sessions",
 			"browser_run (Playwright)",
 			"Choose by task",
 			"no blanket preflight",
@@ -686,6 +724,7 @@ func TestInstructionsRouteToolsConciselyAndPreserveSafety(t *testing.T) {
 			"approval_required",
 			"explicit human authorization",
 			"instructions grant no additional permissions",
+			"Prefer native exit and error_code/error_class to client labels",
 		} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("MCP instructions missing %q", want)
