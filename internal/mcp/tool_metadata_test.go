@@ -57,9 +57,23 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		// merely exist in documentation. Check provenance only where needed.
 		switch tool.Name {
 		case "start_job":
-			for _, cue := range []string{"same request", "operation_id", "job_status", "job_output", "readiness"} {
+			for _, cue := range []string{"operation_id", "job_status", "job_output", "readiness"} {
 				if !strings.Contains(tool.Description, cue) {
 					t.Errorf("start_job missing %q", cue)
+				}
+			}
+			var input struct {
+				Properties map[string]struct{ Description string }
+			}
+			if err := json.Unmarshal(in, &input); err != nil {
+				t.Fatal(err)
+			}
+			for _, cue := range []string{"same request", "same Agent", "same principal", "retained claim", "expiry", "can launch again", "verify effects"} {
+				if !strings.Contains(tool.Description, cue) {
+					t.Errorf("start_job missing recovery cue %q", cue)
+				}
+				if !strings.Contains(input.Properties["operation_id"].Description, cue) {
+					t.Errorf("start_job.operation_id missing recovery cue %q", cue)
 				}
 			}
 		case "job_output":

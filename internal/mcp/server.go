@@ -107,7 +107,7 @@ type StartJobInput struct {
 	Plan        *executor.JobPlan     `json:"plan,omitempty" jsonschema:"Versioned ordered worker task; exclusive with command/program/root/service"`
 	Root        bool                  `json:"root,omitempty" jsonschema:"Run as root instead of aiworker"`
 	Approval    bool                  `json:"approval,omitempty" jsonschema:"Set true only after explicit user approval when a previous call returned approval_required"`
-	OperationID string                `json:"operation_id,omitempty" jsonschema:"Optional caller-generated idempotency key; retry the same material request with the same key after a lost response"`
+	OperationID string                `json:"operation_id,omitempty" jsonschema:"Optional idempotency key for the same request. Only a retained claim on the same Agent under the same principal protects retries. A retry after expiry can launch again. If unsure verify effects first."`
 }
 type RuntimeListInput struct {
 	After     string `json:"after,omitempty" jsonschema:"Opaque runtime_next_after from a consumed page; reuse the same filters"`
@@ -420,7 +420,7 @@ func (s *Server) registerTools() {
 
 	mcpsdk.AddTool(s.mcp, &mcpsdk.Tool{
 		Name:        "start_job",
-		Description: "Start a persistent worker task (Bash, argv or ordered plan) or labeled service across disconnects. Launch is not readiness. Check job_status for exit and job_output for logs. Lost response with operation_id: replay the same request and key. Root requires existing authorization and no worker CWD. No credential_ref. " + cachemaintenance.ScratchUsageHint,
+		Description: "Start a persistent worker task (Bash, argv or ordered plan) or labeled service across disconnects. Launch is not readiness. Check job_status for exit and job_output for logs. Lost reply? If uncertain, verify effects first. Only a retained claim on the same Agent under the same principal deduplicates the same request and operation_id. After expiry a retry can launch again. Root requires existing authorization and no worker CWD. No credential_ref. " + cachemaintenance.ScratchUsageHint,
 		InputSchema: programSchema[StartJobInput](),
 		Annotations: annotations(false, true, false, true),
 	}, func(ctx context.Context, req *mcpsdk.CallToolRequest, input StartJobInput) (*mcpsdk.CallToolResult, executor.Response, error) {
