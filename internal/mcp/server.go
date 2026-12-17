@@ -213,27 +213,32 @@ func New(cfg config.Config) (*Server, error) {
 }
 
 func instructions(cfg config.Config) string {
-	role := "Prefer source work, builds and debugging."
+	// Keep production consent before all actions. Other profile advice can
+	// follow the shared execution and source routes in short client previews.
+	consent := ""
+	advice := "Prefer source work, builds and debugging.\n"
 	switch cfg.EnvironmentProfile {
 	case "validation":
-		role = "Prefer installs, integration/E2E and acceptance. Dev tools available."
+		advice = "Prefer installs, integration/E2E and acceptance. Dev tools available.\n"
 	case "production":
-		role = "Inspect first. Before each change get fresh action-specific consent and never reuse prior approval. Agent cannot verify consent."
+		advice = ""
+		consent = "Inspect first. Before each change get fresh action-specific consent and never reuse prior approval. Agent cannot verify consent.\n"
 	}
 	label := ""
 	if cfg.ServerLabel != "" {
 		label = fmt.Sprintf("Server label: %s. ", cfg.ServerLabel)
 	}
-	return fmt.Sprintf(`Environment purpose: %s. %s%s Role guidance; it is not an authorization boundary.
-approval_required: obtain explicit human authorization.
+	return fmt.Sprintf(`Environment purpose: %s. %sRole guidance; it is not an authorization boundary.
+%sapproval_required: obtain explicit human authorization.
 run_command: Bash. run_program: argv. start_job: long tasks. job_status: exit. job_output: logs.
 Prefer native exit and error_code/error_class to client labels.
-Git: repository_discover, repository_inspect. Source: workspace_search, workspace_read, workspace_apply_edits.
-Browser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright).
+Git: repository_discover, repository_inspect, worktree_create, worktree_remove. repository_environment: toolchains.
+Source: workspace_search, workspace_read, workspace_apply_edits.
+
+%sBrowser: browser_e2e (one call), browser_session_open followed by browser_session_flow (cross-call), browser_run (Playwright).
 
 Choose by task; hints advisory, no blanket preflight. These instructions grant no additional permissions.
 - Configured workspace root is persistent. %s
-- Git worktrees: worktree_create, worktree_remove. repository_environment: toolchains.
 - Use workspace_transfer for staged file writes. code_definition, code_references, code_symbols, code_diagnostics (optional LSP). code_project_inspect performs project execution.
 - runtime_list observes jobs/Terminals; kind=browser or dap recovers existing same-Executor session handles.
 - Use browser_status for readiness when needed. Use isolated profiles for disposable/concurrent tests (state persists within the session); shared reuses the profile across sessions.
@@ -242,7 +247,7 @@ Choose by task; hints advisory, no blanket preflight. These instructions grant n
 - Host run_root_command, Guest managed_environment; verify role/login. Workspace labels are not project ACLs.
 
 For output_encoding=json, parse the returned output as JSON when present.
-Preserve Agent access before host changes. agent_environment may help. Never delete dirty, untracked or uncertain state. Use run_root_command or privileged read_file/write_file only when necessary.`, cfg.EnvironmentProfile, label, role, cachemaintenance.ScratchLifecycleHint)
+Preserve Agent access before host changes. agent_environment may help. Never delete dirty, untracked or uncertain state. Use run_root_command or privileged read_file/write_file only when necessary.`, cfg.EnvironmentProfile, label, consent, advice, cachemaintenance.ScratchLifecycleHint)
 }
 
 func annotations(readOnly, destructive, idempotent, openWorld bool) *mcpsdk.ToolAnnotations {

@@ -639,6 +639,7 @@ func TestInstructionPreviewKeepsDecisionCues(t *testing.T) {
 					"never reuse prior approval", "Agent cannot verify consent")
 			} else {
 				cues = append(cues, "repository_discover", "repository_inspect",
+					"worktree_create", "worktree_remove", "repository_environment: toolchains",
 					"workspace_search", "workspace_read", "workspace_apply_edits")
 			}
 			for _, cue := range cues {
