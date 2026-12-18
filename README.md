@@ -4,7 +4,7 @@ AI Server Agent connects an authorized AI client to a Linux server through **MCP
 
 Regular project work runs as the unprivileged `aiworker` account. Explicitly authorized host administration can use the separate **root-capable** executor. This is intended for a server you control, **not** as a sandbox for mutually untrusted users.
 
-The Agent exposes its MCP tools directly to compatible AI clients. ChatGPT has a dedicated connection guide.
+The Agent exposes its MCP tools directly to compatible AI clients.
 
 ## Requirements
 
@@ -63,7 +63,7 @@ Use the [ChatGPT connection guide](docs/CONNECT_CHATGPT.md) to set up a custom M
 | Server operations | Run worker commands, request authorized root operations, inspect files and services |
 | Local tools and structured execution | Direct executable/argv/stdin as worker or authorized root, including persistent programs; connect to independently installed MCP servers as worker when supported by the installed build ([tool contracts](docs/TOOL-REFERENCE.md#local-mcp-servers)) |
 | Projects and Git | Discover repositories/worktrees, search and edit source safely, use Git CLI |
-| Longer tasks | Run persistent jobs and bounded interactive worker/root terminals; newer installed builds support longer pastes and optional output waiting |
+| Longer tasks | Run persistent jobs and bounded worker/root terminals. After a lost reply, [check the job and its effects](docs/TOOL-REFERENCE.md#persistent-jobs) before retrying. Compatible terminals support longer pastes and optional output waiting |
 | Testing and browsers | Run tests, managed Browser sessions, isolated profiles, bounded screenshots and private traces when supported by the installed build |
 | Disposable test environments | Discover and manage optional local Incus containers/VMs with verified identity and recoverable operations; Incus remains an optional host dependency |
 | Protected service access | Keep service credentials private for Host, Guest, HTTP, SSH, SQL and Browser operations. The human owner can retrieve a stored ready secret from a local root terminal (see [Operations](docs/OPERATIONS.md#service-credentials-provisioning-and-operator-retrieval)); MCP credential records expose metadata, not secrets |

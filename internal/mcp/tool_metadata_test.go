@@ -56,6 +56,26 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 		// Decision-critical guidance must reach the authenticated client, not
 		// merely exist in documentation. Check provenance only where needed.
 		switch tool.Name {
+		case "start_job":
+			for _, cue := range []string{"operation_id", "job_status", "job_output", "readiness"} {
+				if !strings.Contains(tool.Description, cue) {
+					t.Errorf("start_job missing %q", cue)
+				}
+			}
+			var input struct {
+				Properties map[string]struct{ Description string }
+			}
+			if err := json.Unmarshal(in, &input); err != nil {
+				t.Fatal(err)
+			}
+			for _, cue := range []string{"same request", "same Agent", "same principal", "retained claim", "expiry", "can launch again", "verify effects"} {
+				if !strings.Contains(tool.Description, cue) {
+					t.Errorf("start_job missing recovery cue %q", cue)
+				}
+				if !strings.Contains(input.Properties["operation_id"].Description, cue) {
+					t.Errorf("start_job.operation_id missing recovery cue %q", cue)
+				}
+			}
 		case "job_output":
 			for _, cue := range []string{"bytes_seen/bytes_returned", "current_end", "next_offset", "retention_truncated", "not job completion", "job_status"} {
 				if !strings.Contains(tool.Description, cue) {
@@ -66,7 +86,7 @@ func TestMCPToolMetadataFootprint(t *testing.T) {
 			if !strings.Contains(string(out), `"job_state"`) {
 				t.Error("job_status output schema missing job_state")
 			}
-			for _, cue := range []string{"observation success", "job_state", "exit_code=-1", "unknown is inconclusive", "artifact_available"} {
+			for _, cue := range []string{"observation success", "job_state", "exit_code=0", "exit_code=-1", "unknown is inconclusive", "artifact_available"} {
 				if !strings.Contains(tool.Description, cue) {
 					t.Errorf("job_status missing %q", cue)
 				}
